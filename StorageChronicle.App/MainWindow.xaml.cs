@@ -53,18 +53,38 @@ public partial class MainWindow : Window
         InitializeComponent();
         RootPathInput.Text = System.IO.Path.GetPathRoot(
             Environment.GetFolderPath(Environment.SpecialFolder.Windows)) ?? @"C:\";
+        // Opening the database and counting files per snapshot can take a long
+        // time on a large database or a cold disk. Show the window first and
+        // load in the background so the app never sits there invisibly.
+        ScanButton.IsEnabled = CompareButton.IsEnabled = MeasureShadowButton.IsEnabled = false;
+        string dbPath = DetermineDatabasePath();
+        DatabaseLocationText.Text = "Metadata database (local only): " + dbPath;
+        StatusText.Text = "Opening snapshot database …";
+        Loaded += async (_, _) => await InitializeDatabaseAsync(dbPath);
+    }
+
+    private async Task InitializeDatabaseAsync(string dbPath)
+    {
         try
         {
-            string dbPath = DetermineDatabasePath();
-            _repository = new SqliteSnapshotRepository(dbPath);
-            DatabaseLocationText.Text = "Metadata database (local only): " + dbPath;
-            RefreshChoices();
-            RefreshShadowHistory();
+            var (repository, choices, shadowChoices) = await Task.Run(() =>
+            {
+                var r = new SqliteSnapshotRepository(dbPath);
+                return (r, LoadChoices(r), LoadShadowChoices(r));
+            });
+            _repository = repository;
+            ApplyChoices(choices);
+            ApplyShadowChoices(shadowChoices);
+            ScanButton.IsEnabled = MeasureShadowButton.IsEnabled = true;
+            StatusText.Text = "Ready.";
         }
         catch (Exception ex)
         {
             StatusText.Text = "Could not initialize database: " + ex.Message;
-            ScanButton.IsEnabled = CompareButton.IsEnabled = false;
+            ScanButton.IsEnabled = CompareButton.IsEnabled = MeasureShadowButton.IsEnabled = false;
+            MessageBox.Show(this,
+                "Could not open the snapshot database:\n" + dbPath + "\n\n" + ex.Message,
+                "StorageChronicle", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
@@ -86,9 +106,16 @@ public partial class MainWindow : Window
     private void RefreshChoices()
     {
         if (_repository is null) return;
-        var choices = _repository.List()
+        ApplyChoices(LoadChoices(_repository));
+    }
+
+    private static List<SnapshotChoice> LoadChoices(SqliteSnapshotRepository repository) =>
+        repository.List()
             .Select(s => new SnapshotChoice(s.Id, s.RootPath, s.StartedUtc, s.FileCount))
             .ToList();
+
+    private void ApplyChoices(List<SnapshotChoice> choices)
+    {
         ClearComparisonView();
         _updatingChoices = true;
         try
@@ -665,9 +692,16 @@ public partial class MainWindow : Window
     private void RefreshShadowHistory()
     {
         if (_repository is null) return;
-        var choices = _repository.ListShadowStorageMeasurements(100)
+        ApplyShadowChoices(LoadShadowChoices(_repository));
+    }
+
+    private static ShadowChoice[] LoadShadowChoices(SqliteSnapshotRepository repository) =>
+        repository.ListShadowStorageMeasurements(100)
             .Select(x => new ShadowChoice(x.Id, x.ObservedUtc, x.Status))
             .ToArray();
+
+    private void ApplyShadowChoices(ShadowChoice[] choices)
+    {
         _shadowHistoryUpdating = true;
         try
         {
