@@ -103,12 +103,6 @@ public partial class MainWindow : Window
             "StorageChronicle", "snapshots.db");
     }
 
-    private void RefreshChoices()
-    {
-        if (_repository is null) return;
-        ApplyChoices(LoadChoices(_repository));
-    }
-
     private static List<SnapshotChoice> LoadChoices(SqliteSnapshotRepository repository) =>
         repository.List()
             .Select(s => new SnapshotChoice(s.Id, s.RootPath, s.StartedUtc, s.FileCount))
@@ -247,12 +241,24 @@ public partial class MainWindow : Window
             SavedScanResult saved = await Task.Run(
                 () => store.CaptureAndSave(root, token, progress));
             scanRunning = false;
-            RefreshChoices();
+            // Listing snapshots counts every file per snapshot, which can take a
+            // while on a large database; keep the window responsive meanwhile.
+            StatusText.Text = $"Saved snapshot #{saved.Id}. Refreshing snapshot list …";
+            string refreshNote = "";
+            try
+            {
+                ApplyChoices(await Task.Run(() => LoadChoices(store)));
+            }
+            catch (Exception ex)
+            {
+                refreshNote = " Snapshot list could not be refreshed: " + ex.Message;
+            }
             var summary = saved.Summary;
             StatusText.Text = $"Saved snapshot #{saved.Id}: {summary.FileCount:N0} files, " +
                 $"{summary.ErrorCount:N0} read failures, " +
                 $"{summary.NoticeCount:N0} total notices. " +
-                $"Elapsed: {(summary.FinishedUtc - summary.StartedUtc).TotalSeconds:F1}s.";
+                $"Elapsed: {(summary.FinishedUtc - summary.StartedUtc).TotalSeconds:F1}s." +
+                refreshNote;
             SummaryText.Text = string.Join(Environment.NewLine,
                 saved.FirstIssues.Select(i =>
                     $"[{i.Severity}] {i.Code}: {i.Path} — {i.Detail}"));
