@@ -1,8 +1,10 @@
 #Requires -Version 5.1
 # DiskJanitor capability: ordered-cleanup-v1
 # DiskJanitor capability: selected-cleanup-v1
+# DiskJanitor capability: custom-folders-v1
 [CmdletBinding()]
-param([switch]$WhatIf, [switch]$Force, [switch]$Scheduled, [string]$TestRoot, [switch]$Manual, [string]$ExpectedThresholds, [string]$ExpectedPriorities)
+param([switch]$WhatIf, [switch]$Force, [switch]$Scheduled, [string]$TestRoot, [switch]$Manual,
+    [string]$ExpectedThresholds, [string]$ExpectedPriorities, [string]$PreviewFolder)
 
 $ErrorActionPreference = 'Stop'
 $profileRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
@@ -12,6 +14,7 @@ $windowsRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows
 if (-not $profileRoot -or -not $localRoot -or -not $roamingRoot -or -not $windowsRoot) {
     throw 'Could not resolve the current Windows user folders or system volume.'
 }
+if ($Manual) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
 $systemRoot = [IO.Path]::GetPathRoot($windowsRoot)
 if ($systemRoot -notmatch '^[A-Za-z]:\\$') { throw 'Could not resolve a local Windows system volume.' }
 $volumeLabel = $systemRoot.TrimEnd('\')
@@ -29,6 +32,8 @@ $statePath = Join-Path $installRoot 'state.json'
 $settingsPath = Join-Path $installRoot 'settings.json'
 $priorityRoot = Join-Path $localRoot 'DiskJanitor'
 $priorityPath = Join-Path $priorityRoot 'priorities.json'
+$folderApprovalPattern = '\Afolder:(?<identity>[0-9a-f]{64}):(?<path>[A-Za-z0-9+/]+={0,2})\z'
+$strictUtf8 = [Text.UTF8Encoding]::new($false, $true)
 $hour = [DateTime]::UtcNow.AddHours(-1)
 $day = [DateTime]::UtcNow.AddDays(-1)
 $installerProcess = '^(setup|vs_installer.*|vs_setup.*|msiexec|devenv|visualstudiosetup.*)$'
@@ -245,7 +250,7 @@ function Preview([IO.FileSystemInfo]$Item, [string]$Root) {
     $previewFolders[$key].Bytes += $length
     $previewSteps[$stepName].Count++
     $previewSteps[$stepName].Bytes += $length
-    if ($showAll) { Log 'WHATIF' "$($Item.FullName) | $(Size $length)" }
+    if ($showAll -or $PreviewFolder) { Log 'WHATIF' "$($Item.FullName) | $(Size $length)" }
     else { $previewItems.Add([pscustomobject]@{ Path = $Item.FullName; Bytes = $length }) }
 }
 
@@ -343,6 +348,85 @@ function Clear-Tree([string]$Path, [datetime]$Cutoff, [scriptblock]$ToolBusy,
         if ($deferral) { Skip $Path $deferral; return }
         Clear-Inventory $tree $Cutoff $Path
     } catch { Skip $Path $_.Exception.Message }
+}
+
+function ConvertFrom-FolderPath([string]$Encoded) {
+    $path = $strictUtf8.GetString([Convert]::FromBase64String($Encoded))
+    if ([Convert]::ToBase64String($strictUtf8.GetBytes($path)) -cne $Encoded -or
+        $path -cnotmatch '\A[A-Za-z]:\\[^\x00-\x1f:*?"<>|/]+\z' -or
+        $path -cne [IO.Path]::GetFullPath($path).TrimEnd('\')) {
+        throw 'Use a full Windows folder path.'
+    }
+    return $path
+}
+
+function Read-FolderApproval([string]$Id) {
+    $match = [regex]::Match($Id, $folderApprovalPattern)
+    if (-not $match.Success) { throw 'Invalid DiskJanitor folder approval.' }
+    return @{ Path = (ConvertFrom-FolderPath $match.Groups['path'].Value); Identity = $match.Groups['identity'].Value }
+}
+
+function Confirm-CustomFolder([string]$Path) {
+    $problem = Get-PathProblem $Path
+    if ($problem) { throw $problem }
+    $appData = [IO.Path]::GetDirectoryName($localRoot)
+    if ($Path -in @($profileRoot, $appData, $localRoot, $roamingRoot, $tempRoot)) {
+        throw 'Choose a dedicated cleanup subfolder.'
+    }
+    $personalRoots = @(foreach ($name in @('DesktopDirectory', 'MyDocuments', 'MyPictures', 'MyMusic', 'MyVideos', 'Favorites')) {
+        [Environment]::GetFolderPath($name)
+    }) + @([DiskJanitor.Native]::DownloadsPath(), $env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial)
+    foreach ($root in $personalRoots) {
+        if ($root -and [IO.Path]::IsPathRooted($root) -and
+            ((Test-UnderPath $Path $root) -or (Test-UnderPath $root $Path))) { throw 'protected personal or synced folder' }
+    }
+    $managedRoots = @("$profileRoot\.gradle", "$profileRoot\.opam", "$profileRoot\.nuget", "$profileRoot\.cache",
+        "$localRoot\pip", "$localRoot\opam", "$localRoot\NuGet", "$localRoot\npm-cache", "$localRoot\Yarn\Cache",
+        "$localRoot\SquirrelTemp") + @($updaters | ForEach-Object { $_.Root })
+    foreach ($root in $managedRoots) {
+        if ((Test-UnderPath $Path $root) -or (Test-UnderPath $root $Path)) { throw 'folder is managed by a built-in cleanup step' }
+    }
+    if (-not [IO.Directory]::Exists($Path)) { throw 'folder absent' }
+    for ($part = [IO.DirectoryInfo]::new($Path); $part -and $part.FullName -ne $profileRoot; $part = $part.Parent) {
+        if ($part.Name -match $projectNames -or $part.Name -match $installerDenylist) { throw 'protected folder name' }
+        if ($part.Parent.FullName -eq $tempRoot -and $part.Name -match '^(Diagnostics|DiagOutputDir|codex-[\w.-]+|tdsi-[\w.-]+)$') {
+            throw 'folder is managed by a built-in Temp cleanup step'
+        }
+        if ($part.FullName -eq $Path) { continue } # The inventory validates the selected folder and its contents.
+        foreach ($entry in $part.EnumerateFileSystemInfos()) {
+            if (-not (Test-InventoryBudget $Path)) { throw 'folder validation exceeded the time limit' }
+            if ($entry.Name -match $projectNames) { throw "project marker in $($part.FullName)" }
+        }
+    }
+}
+
+function Invoke-CustomFolder([string]$Path, [string]$ExpectedIdentity) {
+    Confirm-CustomFolder $Path
+    $folderIdentity = ''
+    $handle = [DiskJanitor.Native]::HoldDirectory($Path, [ref]$folderIdentity)
+    try {
+        if ($ExpectedIdentity -and $folderIdentity -cne $ExpectedIdentity) { throw 'folder replaced since approval; preview and add it again' }
+        $tree = Get-Inventory $Path $day -Installer
+        if (-not $tree.Complete -or $tree.Protected) { throw 'folder could not be fully verified or contains protected items' }
+        $underTemp = Test-UnderPath $Path $tempRoot
+        if ($underTemp) {
+            $reason = Busy $installerProcess
+            if ($reason) { throw $reason }
+        }
+        foreach ($item in $tree.Entries) {
+            if (-not (Test-InventoryBudget $Path)) { throw 'folder cleanup exceeded the time limit' }
+            if ($item -isnot [IO.FileInfo] -or $item.Extension -notin @('.tmp', '.log', '.dmp', '.cache')) { continue }
+            if ($underTemp -and $item.Name -match '^(dd_|wct)') {
+                $reason = Busy $installerProcess
+                if ($reason) { Skip $item.FullName $reason; continue }
+            }
+            $deferral = Get-CleanupDeferral
+            if ($deferral) { throw $deferral }
+            Remove-Entry $item $day $Path
+            if (-not $WhatIf -and -not $ignoreTarget -and (Free) -ge $target) { break }
+        }
+        if ($PreviewFolder) { return $folderIdentity }
+    } finally { $handle.Dispose() }
 }
 
 function Find-Tool([string]$Name) {
@@ -709,6 +793,7 @@ function Read-CleanupPriority {
     if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'DiskJanitor priorities must be a regular file.'
     }
+    if ($item.Length -gt 65536) { throw 'DiskJanitor priorities file is too large.' }
     $json = [IO.File]::ReadAllText($item.FullName)
     # Windows PowerShell accepts single quotes in JSON. Enforce standard JSON string syntax.
     $jsonString = '"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"'
@@ -718,19 +803,36 @@ function Read-CleanupPriority {
     if ($json -cnotmatch $jsonArray) { throw 'DiskJanitor priorities must be a JSON array of strings.' }
     $parsed = ConvertFrom-Json -InputObject $json
     $ids = @($parsed)
-    if ($ids.Count -gt $defaultPriorityIds.Count) {
-        throw 'DiskJanitor priorities contain too many cleanup steps.'
-    }
     $remaining = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $folders = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($id in $defaultPriorityIds) { $null = $remaining.Add($id) }
     foreach ($id in $ids) {
-        if ($id -isnot [string] -or -not $remaining.Remove($id)) { throw 'Unknown or repeated DiskJanitor cleanup step.' }
+        if ($id -is [string] -and $id.StartsWith('folder:', [StringComparison]::Ordinal)) {
+            $approval = Read-FolderApproval $id
+            if (-not $folders.Add($approval.Path)) { throw 'Repeated DiskJanitor cleanup folder.' }
+        } elseif ($id -isnot [string] -or -not $remaining.Remove($id)) { throw 'Unknown or repeated DiskJanitor cleanup step.' }
     }
     return $ids
 }
 
 function Get-OrderedCleanupStep([string[]]$Ids) {
-    foreach ($id in $Ids) { $cleanupSteps | Where-Object { [string]::Equals($_.Id, $id, [StringComparison]::Ordinal) } }
+    foreach ($id in $Ids) {
+        if ($id.StartsWith('folder:', [StringComparison]::Ordinal)) {
+            $folder = Read-FolderApproval $id
+            @{ Name = $folder.Path; Folder = $folder }
+        } else {
+            $cleanupSteps | Where-Object { [string]::Equals($_.Id, $id, [StringComparison]::Ordinal) }
+        }
+    }
+}
+
+function Get-PriorityToken([string[]]$Ids) {
+    if (-not $Ids.Count) { return 'none' }
+    $token = $Ids -join ','
+    if ($token.IndexOf(':') -lt 0) { return $token }
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { return 'sha256:' + [BitConverter]::ToString($hash.ComputeHash($strictUtf8.GetBytes($token))).Replace('-', '').ToLowerInvariant() }
+    finally { $hash.Dispose() }
 }
 
 function Read-ThresholdConfiguration {
@@ -854,7 +956,7 @@ function Write-PreviewSummary {
         $stats = $previewFolders[$key]
         Log 'WHATIF' "$key | $($stats.Count) candidates, $(Size $stats.Bytes)"
     }
-    if (-not $showAll) {
+    if (-not $showAll -and -not $PreviewFolder) {
         foreach ($item in @($previewItems | Sort-Object Bytes -Descending | Select-Object -First 20)) {
             Log 'WHATIF' "largest item | $($item.Path) | $(Size $item.Bytes)"
         }
@@ -872,11 +974,14 @@ if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Pri
 if ($ExpectedThresholds -and (-not $Manual -or $ExpectedThresholds -notmatch '^\d+:\d+:\d+$')) {
     throw 'ExpectedThresholds requires manual mode and three whole GiB values.'
 }
-if ($ExpectedPriorities -and (-not $Manual -or $ExpectedPriorities -cnotmatch '^[a-z-]+(,[a-z-]+)*$')) {
+if ($ExpectedPriorities -and (-not $Manual -or $ExpectedPriorities -cnotmatch '\A(?:[a-z-]+(?:,[a-z-]+)*|sha256:[0-9a-f]{64})\z')) {
     throw 'ExpectedPriorities requires manual mode and a list of cleanup step IDs.'
 }
 if ($Manual -and ($Scheduled -or $Force -or $TestRoot)) {
     throw 'Use -Manual by itself or with -WhatIf.'
+}
+if ($PreviewFolder -and (-not $Manual -or -not $WhatIf -or $ExpectedThresholds -or $ExpectedPriorities)) {
+    throw 'PreviewFolder requires an isolated manual dry run.'
 }
 if ($TestRoot) {
     $TestRoot = [IO.Path]::GetFullPath($TestRoot).TrimEnd('\')
@@ -916,10 +1021,10 @@ try {
     $before = Free
     Log 'INFO' "$volumeLabel free before: $(Size $before). Force=$Force WhatIf=$WhatIf Scheduled=$Scheduled Manual=$Manual"
     $priorityIds = @('installer-temp')
-    if (-not $TestRoot) {
+    if (-not $TestRoot -and -not $PreviewFolder) {
         try {
             $priorityIds = @(Read-CleanupPriority)
-            $priorityToken = if ($priorityIds.Count) { $priorityIds -join ',' } else { 'none' }
+            $priorityToken = Get-PriorityToken $priorityIds
             if (($ExpectedPriorities -and -not [string]::Equals($ExpectedPriorities, $priorityToken, [StringComparison]::Ordinal)) -or
                 ($Manual -and $ExpectedThresholds -and -not $ExpectedPriorities -and -not [string]::Equals($priorityToken, ($defaultPriorityIds -join ','), [StringComparison]::Ordinal))) {
                 throw 'Cleanup priorities changed. Preview again from the updated DiskJanitor tab.'
@@ -941,7 +1046,7 @@ try {
         }
     }
     foreach ($log in @(Get-ChildItem -LiteralPath $logRoot -Filter '*.log' -File -Force)) {
-        if ($TestRoot) { break }
+        if ($TestRoot -or $PreviewFolder) { break }
         if ($log.BaseName -notmatch '^\d{4}-\d{2}-\d{2}$' -or
             ($log.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
         $logDate = [datetime]::MinValue
@@ -976,7 +1081,9 @@ try {
         Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
@@ -1009,24 +1116,65 @@ namespace DiskJanitor {
         static extern bool GetSystemPowerStatus(out PowerStatus status);
         [DllImport("user32.dll")]
         static extern bool GetLastInputInfo(ref LastInput input);
+        [DllImport("shell32.dll")]
+        static extern int SHGetKnownFolderPath(ref Guid folder, uint flags, IntPtr token, out IntPtr path);
 
         static long Combine(uint high, uint low) { return ((long)high << 32) | low; }
         static string Failure() { return new Win32Exception(Marshal.GetLastWin32Error()).Message; }
+        const uint openReparsePointAndDirectory = 0x02200000;
+        const uint readOnlySystemReparseOffline = 0x00001405;
+
+        public static string DownloadsPath() {
+            var downloads = new Guid("374DE290-123F-4565-9164-39C4925E467B");
+            IntPtr path;
+            int result = SHGetKnownFolderPath(ref downloads, 0x4000, IntPtr.Zero, out path);
+            try {
+                Marshal.ThrowExceptionForHR(result);
+                return Marshal.PtrToStringUni(path);
+            } finally { Marshal.FreeCoTaskMem(path); }
+        }
+
+        static bool MatchesPath(SafeFileHandle handle, string path) {
+            var finalPath = new StringBuilder(32768);
+            uint count = GetFinalPathNameByHandle(handle, finalPath, (uint)finalPath.Capacity, 0);
+            return count != 0 && count < finalPath.Capacity &&
+                String.Equals(finalPath.ToString(), @"\\?\" + path, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static SafeFileHandle HoldDirectory(string path, out string identity) {
+            // Keep the selected directory open without delete sharing until this step finishes.
+            var handle = CreateFile(@"\\?\" + path, 0x81, 3, IntPtr.Zero,
+                3, openReparsePointAndDirectory, IntPtr.Zero);
+            try {
+                if (handle.IsInvalid) throw new IOException("cannot open cleanup folder: " + Failure());
+                FileInfo info;
+                if (!MatchesPath(handle, path) || !GetFileInformationByHandle(handle, out info) ||
+                    (info.Attributes & (readOnlySystemReparseOffline | 16)) != 16 ||
+                    (info.IndexHigh == 0 && info.IndexLow == 0))
+                    throw new IOException("cannot verify regular cleanup folder");
+
+                string key = path.ToUpperInvariant() + "|" + info.Volume.ToString("x8") + "|" +
+                    info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8") + "|" +
+                    info.CreatedHigh.ToString("x8") + info.CreatedLow.ToString("x8");
+                using (var hash = SHA256.Create()) {
+                    identity = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(key)))
+                        .Replace("-", "").ToLowerInvariant();
+                }
+                return handle;
+            } catch {
+                handle.Dispose();
+                throw;
+            }
+        }
 
         public static string Check(string path, long cutoff, long written, long length, bool delete, bool updatedDirectory) {
             const uint deleteAndReadAttributes = 0x10080;
-            const uint openReparsePointAndDirectory = 0x02200000;
             using (var handle = CreateFile(@"\\?\" + path, deleteAndReadAttributes, 0, IntPtr.Zero,
                     3, openReparsePointAndDirectory, IntPtr.Zero)) {
                 if (handle.IsInvalid) return "exclusive access failed: " + Failure();
-                var finalPath = new StringBuilder(32768);
-                uint count = GetFinalPathNameByHandle(handle, finalPath, (uint)finalPath.Capacity, 0);
-                if (count == 0 || count >= finalPath.Capacity ||
-                    !String.Equals(finalPath.ToString(), @"\\?\" + path, StringComparison.OrdinalIgnoreCase))
-                    return "opened path differs from the candidate";
+                if (!MatchesPath(handle, path)) return "opened path differs from the candidate";
                 FileInfo info;
                 if (!GetFileInformationByHandle(handle, out info)) return "cannot verify item: " + Failure();
-                const uint readOnlySystemReparseOffline = 0x00001405;
                 if ((info.Attributes & readOnlySystemReparseOffline) != 0)
                     return "read-only, system, offline or reparse item";
                 bool directory = (info.Attributes & 16) != 0;
@@ -1065,6 +1213,18 @@ namespace DiskJanitor {
         Log 'DEFER' "$deferralLabel | $deferral. Free after check: $(Size (Free))."
         return
     }
+    if ($PreviewFolder) {
+        $folderPath = ConvertFrom-FolderPath $PreviewFolder
+        $stepName = $folderPath
+        $stepClock = [Diagnostics.Stopwatch]::StartNew()
+        $previewSteps[$stepName] = @{ Count = 0; Bytes = 0L }
+        Log 'STEP' $stepName
+        try { $approval = Invoke-CustomFolder $folderPath }
+        catch { Log 'ERROR' "Folder preview failed. $($_.Exception.Message)"; throw }
+        Write-PreviewSummary
+        Log 'WHATIF' "Folder approval folder:${approval}:$PreviewFolder"
+        return
+    }
     $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
     $env:DOTNET_NOLOGO = '1'
     $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = '0'
@@ -1101,7 +1261,10 @@ namespace DiskJanitor {
             $script:reportedBudget = $false
             $prior = $removedCount
             Log 'STEP' $step.Name
-            try { & $step.Run } catch { Log 'ERROR' "$($step.Name) | $($_.Exception.Message)" }
+            try {
+                if ($step.Folder) { Invoke-CustomFolder $step.Folder.Path $step.Folder.Identity }
+                else { & $step.Run }
+            } catch { Log 'ERROR' "$($step.Name) | $($_.Exception.Message)" }
             finally {
                 if ($step.Cache -and -not $WhatIf -and $removedCount -gt $prior) {
                     $cacheState[$stepName] = [DateTimeOffset]::UtcNow.ToString('o')

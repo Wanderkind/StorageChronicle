@@ -45,6 +45,12 @@
             <DockPanel Margin="12,6,0,0" LastChildFill="True">
                 <TextBlock DockPanel.Dock="Bottom" x:Name="PriorityStatusText" Margin="0,6,0,0" Foreground="DimGray"
                            Text="Steps run from top to bottom. Save the order to apply it." TextWrapping="Wrap"/>
+                <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,8,0,0">
+                    <Button x:Name="ChooseFolderButton" Content="Choose folder to preview…" Padding="12,3"
+                            Click="ChooseFolder_Click" IsEnabled="False"/>
+                    <Button x:Name="AddFolderButton" Content="Add previewed folder" Padding="12,3" Margin="8,0,0,0"
+                            Click="AddFolder_Click" IsEnabled="False"/>
+                </StackPanel>
                 <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
                     <Label DockPanel.Dock="Left" Content="Available steps" Target="{Binding ElementName=AvailablePriorityChoice}"/>
                     <Button DockPanel.Dock="Right" x:Name="AddPriorityButton" Content="Add step" Padding="12,3"
@@ -64,7 +70,8 @@
                     <Button x:Name="SavePriorityButton" Content="Save order" Padding="12,3"
                             Click="SavePriority_Click" IsEnabled="False"/>
                 </StackPanel>
-                <ListBox x:Name="PriorityList" DisplayMemberPath="Label" SelectionChanged="Priority_SelectionChanged"
+                <ListBox x:Name="PriorityList" DisplayMemberPath="Label" SelectionChanged="Priority_SelectionChanged" MaxHeight="150"
+                         ScrollViewer.HorizontalScrollBarVisibility="Auto"
                          AutomationProperties.Name="Cleanup priority order"/>
             </DockPanel>
         </Expander>

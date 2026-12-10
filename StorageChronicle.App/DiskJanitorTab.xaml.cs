@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
@@ -20,6 +21,9 @@ public partial class DiskJanitorTab : UserControl
     private static readonly Regex CandidateSummary = new(
         @"^\[[^\]\r\n]+\] WHATIF (?<count>[0-9]+) candidates totaling (?<bytes>[0-9]+) bytes \([^\r\n]+\)\.\r?$",
         RegexOptions.Multiline);
+    private static readonly Regex FolderApproval = new(
+        @"^\[[^\]\r\n]+\] WHATIF Folder approval (?<id>folder:[0-9a-f]{64}:[A-Za-z0-9+/]+={0,2})\r?$",
+        RegexOptions.Multiline);
     private readonly DispatcherTimer _refreshTimer = new() { Interval = TimeSpan.FromSeconds(30) };
     private readonly ObservableCollection<DiskJanitorPriority> _priorityOrder = [];
     private string? _priorityDirectory;
@@ -28,12 +32,14 @@ public partial class DiskJanitorTab : UserControl
     private DiskJanitorSettings? _savedSettings;
     private DiskJanitorSettings? _previewSettings;
     private string? _previewSummary;
+    private DiskJanitorPriority? _previewedFolder;
     private bool _busy;
     private bool _refreshing;
     private bool _initialized;
     private bool _available;
     private bool _supportsPriorities;
     private bool _supportsStepSelection;
+    private bool _supportsCustomFolders;
 
     public DiskJanitorTab()
     {
@@ -74,12 +80,12 @@ public partial class DiskJanitorTab : UserControl
             {
                 try
                 {
-                    (_supportsPriorities, _supportsStepSelection) = ReadEngineCapabilities();
+                    (_supportsPriorities, _supportsStepSelection, _supportsCustomFolders) = ReadEngineCapabilities();
                     LoadPriorityEditor();
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    _supportsPriorities = _supportsStepSelection = false;
+                    _supportsPriorities = _supportsStepSelection = _supportsCustomFolders = false;
                     PriorityStatusText.Text = ex.Message;
                 }
             }
@@ -147,11 +153,12 @@ public partial class DiskJanitorTab : UserControl
         UpdateButtons();
     }
 
-    private (bool Order, bool Selection) ReadEngineCapabilities()
+    private (bool Order, bool Selection, bool CustomFolders) ReadEngineCapabilities()
     {
         var header = File.ReadLines(EnginePath).Take(8).ToArray();
         return (header.Contains("# DiskJanitor capability: ordered-cleanup-v1", StringComparer.Ordinal),
-                header.Contains("# DiskJanitor capability: selected-cleanup-v1", StringComparer.Ordinal));
+                header.Contains("# DiskJanitor capability: selected-cleanup-v1", StringComparer.Ordinal),
+                header.Contains("# DiskJanitor capability: custom-folders-v1", StringComparer.Ordinal));
     }
 
     private DiskJanitorPriority[] ReadSupportedOrder()
@@ -159,6 +166,8 @@ public partial class DiskJanitorTab : UserControl
         var order = DiskJanitorPriorities.Read(_priorityDirectory!);
         if (!_supportsStepSelection && order.Length != DiskJanitorPriorities.Defaults.Count)
             throw new InvalidDataException("Update the DiskJanitor engine to use an order with disabled steps.");
+        if (!_supportsCustomFolders && order.Any(DiskJanitorPriorities.IsFolder))
+            throw new InvalidDataException("Update the DiskJanitor engine to use custom folders.");
         return order;
     }
 
@@ -189,11 +198,14 @@ public partial class DiskJanitorTab : UserControl
         RemovePriorityButton.IsEnabled = canSelect && selected >= 0;
         AvailablePriorityChoice.IsEnabled = canSelect && AvailablePriorityChoice.Items.Count > 0;
         AddPriorityButton.IsEnabled = AvailablePriorityChoice.IsEnabled && AvailablePriorityChoice.SelectedItem is DiskJanitorPriority;
+        ChooseFolderButton.IsEnabled = canSelect && _supportsCustomFolders;
+        AddFolderButton.IsEnabled = ChooseFolderButton.IsEnabled && _previewedFolder is not null;
         MovePriorityUpButton.IsEnabled = editable && selected > 0;
         MovePriorityDownButton.IsEnabled = editable && selected >= 0 && selected < _priorityOrder.Count - 1;
         RestorePriorityButton.IsEnabled = editable && !_priorityOrder.SequenceEqual(DiskJanitorPriorities.Defaults);
         SavePriorityButton.IsEnabled = editable &&
             (_supportsStepSelection || _priorityOrder.Count == DiskJanitorPriorities.Defaults.Count) &&
+            (_supportsCustomFolders || !_priorityOrder.Any(DiskJanitorPriorities.IsFolder)) &&
             _savedPriorityToken != DiskJanitorPriorities.Token(_priorityOrder);
     }
 
@@ -267,11 +279,94 @@ public partial class DiskJanitorTab : UserControl
         PriorityEdited();
     }
 
-    private void PriorityEdited()
+    private async void ChooseFolder_Click(object sender, RoutedEventArgs e)
+    {
+        if (_busy || !_supportsCustomFolders)
+            return;
+        var dialog = new OpenFolderDialog
+        {
+            Title = "Choose a disposable folder to preview",
+            InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+        };
+        if (dialog.ShowDialog(Window.GetWindow(this)) != true)
+            return;
+
+        await PreviewFolderAsync(dialog.FolderName);
+    }
+
+    private async Task PreviewFolderAsync(string folder)
+    {
+        _busy = true;
+        _previewSettings = null;
+        _previewPriorityToken = null;
+        _previewedFolder = null;
+        UpdateButtons();
+        OutputBox.Clear();
+        OperationText.Text = "Previewing the selected folder…";
+        try
+        {
+            EnsureEnginePath();
+            var capabilities = ReadEngineCapabilities();
+            if (capabilities != (_supportsPriorities, _supportsStepSelection, _supportsCustomFolders))
+            {
+                (_supportsPriorities, _supportsStepSelection, _supportsCustomFolders) = capabilities;
+                LoadPriorityEditor();
+                OperationText.Text = "DiskJanitor was updated. Choose the folder again.";
+                return;
+            }
+
+            string path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+            if (_priorityOrder.Any(step => DiskJanitorPriorities.IsFolder(step) &&
+                string.Equals(step.Label, path, StringComparison.OrdinalIgnoreCase)))
+            {
+                OperationText.Text = "This folder is already in the order. Remove its step first to approve it again.";
+                return;
+            }
+
+            var run = await RunEngineAsync(["-WhatIf", "-PreviewFolder", DiskJanitorPriorities.FolderPreviewArgument(path)]);
+            var approval = FolderApproval.Match(run.Output);
+            OutputBox.Text = FormatEngineOutput(FolderApproval.Replace(run.Output, ""), run.Errors);
+            if (run.ExitCode != 0 || !approval.Success || !CandidateSummary.IsMatch(run.Output))
+            {
+                OperationText.Text = "The folder preview could not be approved. See the output below.";
+                return;
+            }
+
+            var step = DiskJanitorPriorities.ApprovedFolder(approval.Groups["id"].Value);
+            if (!string.Equals(step.Label, path, StringComparison.Ordinal))
+                throw new InvalidDataException("DiskJanitor returned a preview for a different folder.");
+            _previewedFolder = step;
+            PriorityStatusText.Text = "Review the preview below. Add the folder and save the order to enable scheduled cleanup.";
+            OperationText.Text = "Future runs check for .tmp, .log, .dmp, and .cache files older than 24 hours.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException or System.ComponentModel.Win32Exception)
+        {
+            OperationText.Text = ex.Message;
+        }
+        finally
+        {
+            _busy = false;
+            UpdateButtons();
+        }
+    }
+
+    private void AddFolder_Click(object sender, RoutedEventArgs e)
+    {
+        if (_busy || !_supportsCustomFolders || _previewedFolder is not { } folder)
+            return;
+        _priorityOrder.Add(folder);
+        PriorityList.SelectedItem = folder;
+        PriorityList.ScrollIntoView(folder);
+        PriorityEdited(keepFolderPreview: true);
+        PriorityStatusText.Text = "Save the order to allow future runs to permanently delete eligible files in this folder.";
+    }
+
+    private void PriorityEdited(bool keepFolderPreview = false)
     {
         _previewSettings = null;
         _previewPriorityToken = null;
-        OutputBox.Clear();
+        _previewedFolder = null;
+        if (!keepFolderPreview) OutputBox.Clear();
         OperationText.Text = "Preview cleanup with the saved order.";
         PriorityStatusText.Text = DiskJanitorPriorities.Token(_priorityOrder) == _savedPriorityToken
             ? (_priorityOrder.Count == 0 ? "All cleanup steps are disabled." : "Steps run from top to bottom.")
@@ -283,12 +378,15 @@ public partial class DiskJanitorTab : UserControl
     {
         _previewSettings = null;
         _previewPriorityToken = null;
+        _previewedFolder = null;
         try
         {
             EnsureEnginePath();
-            (_supportsPriorities, _supportsStepSelection) = ReadEngineCapabilities();
+            (_supportsPriorities, _supportsStepSelection, _supportsCustomFolders) = ReadEngineCapabilities();
             if (!_supportsPriorities || (!_supportsStepSelection && _priorityOrder.Count != DiskJanitorPriorities.Defaults.Count))
                 throw new IOException("Update the DiskJanitor engine to save a list with disabled steps.");
+            if (!_supportsCustomFolders && _priorityOrder.Any(DiskJanitorPriorities.IsFolder))
+                throw new IOException("Update the DiskJanitor engine to save custom folders.");
 
             DiskJanitorPriorities.Save(_priorityDirectory!, _priorityOrder);
             _savedPriorityToken = DiskJanitorPriorities.Token(_priorityOrder);
@@ -351,6 +449,32 @@ public partial class DiskJanitorTab : UserControl
 
     private static string FormatGiB(long bytes) => $"{bytes / 1073741824d:N2} GiB";
 
+    private async Task<(int ExitCode, string Output, string Errors)> RunEngineAsync(IEnumerable<string> arguments)
+    {
+        var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = _supportsCustomFolders ? Encoding.UTF8 : null,
+            StandardErrorEncoding = _supportsCustomFolders ? Encoding.UTF8 : null,
+            WorkingDirectory = JanitorDirectory
+        };
+        foreach (string argument in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                     "-File", EnginePath, "-Manual" }.Concat(arguments))
+            start.ArgumentList.Add(argument);
+
+        using var process = Process.Start(start) ?? throw new IOException("Windows could not start DiskJanitor.");
+        var output = process.StandardOutput.ReadToEndAsync();
+        var errors = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        return (process.ExitCode, await output, await errors);
+    }
+
+    private static string FormatEngineOutput(string output, string errors) =>
+        (output + (errors.Length == 0 ? "" : Environment.NewLine + errors)).Trim();
+
     private async void Preview_Click(object sender, RoutedEventArgs e) => await RunJanitorAsync(preview: true);
 
     private async void Run_Click(object sender, RoutedEventArgs e)
@@ -374,6 +498,7 @@ public partial class DiskJanitorTab : UserControl
         var previewedPriorities = _previewPriorityToken;
         _previewSettings = null;
         _previewPriorityToken = null;
+        _previewedFolder = null;
         UpdateButtons();
         OutputBox.Clear();
         OperationText.Text = preview ? "Scanning for eligible cleanup items…" : "DiskJanitor is running…";
@@ -381,9 +506,9 @@ public partial class DiskJanitorTab : UserControl
         {
             EnsureEnginePath();
             var capabilities = ReadEngineCapabilities();
-            if (capabilities != (_supportsPriorities, _supportsStepSelection))
+            if (capabilities != (_supportsPriorities, _supportsStepSelection, _supportsCustomFolders))
             {
-                (_supportsPriorities, _supportsStepSelection) = capabilities;
+                (_supportsPriorities, _supportsStepSelection, _supportsCustomFolders) = capabilities;
                 LoadPriorityEditor();
                 OperationText.Text = "DiskJanitor was updated. Preview again.";
                 return;
@@ -411,38 +536,21 @@ public partial class DiskJanitorTab : UserControl
                 return;
             }
 
-            var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                WorkingDirectory = JanitorDirectory
-            };
-            foreach (string argument in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                         "-File", EnginePath, "-Manual" })
-                start.ArgumentList.Add(argument);
-            start.ArgumentList.Add("-ExpectedThresholds");
-            start.ArgumentList.Add(FormattableString.Invariant(
-                $"{currentSettings.UrgentGiB}:{currentSettings.PreventiveGiB}:{currentSettings.TargetGiB}"));
+            List<string> arguments = ["-ExpectedThresholds", FormattableString.Invariant(
+                $"{currentSettings.UrgentGiB}:{currentSettings.PreventiveGiB}:{currentSettings.TargetGiB}")];
             if (currentOrderToken is not null)
             {
-                start.ArgumentList.Add("-ExpectedPriorities");
-                start.ArgumentList.Add(currentOrderToken);
+                arguments.Add("-ExpectedPriorities");
+                arguments.Add(currentOrderToken);
             }
             if (preview)
-                start.ArgumentList.Add("-WhatIf");
+                arguments.Add("-WhatIf");
 
-            using var process = Process.Start(start) ?? throw new IOException("Windows could not start DiskJanitor.");
-            var outputTask = process.StandardOutput.ReadToEndAsync();
-            var errorTask = process.StandardError.ReadToEndAsync();
-            await process.WaitForExitAsync();
-            string output = await outputTask;
-            string errors = await errorTask;
-            OutputBox.Text = (output + (errors.Length == 0 ? "" : Environment.NewLine + errors)).Trim();
+            var (exitCode, output, errors) = await RunEngineAsync(arguments);
+            OutputBox.Text = FormatEngineOutput(output, errors);
 
-            if (process.ExitCode != 0)
-                OperationText.Text = $"DiskJanitor exited with code {process.ExitCode}. See the output below.";
+            if (exitCode != 0)
+                OperationText.Text = $"DiskJanitor exited with code {exitCode}. See the output below.";
             else if (output.Contains("Another DiskJanitor session is running", StringComparison.Ordinal))
                 OperationText.Text = "DiskJanitor is already running. Try again after it finishes.";
             else if (output.Contains("] DEFER ", StringComparison.Ordinal))

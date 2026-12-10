@@ -5,6 +5,33 @@ namespace StorageChronicle.Tests;
 public sealed class DiskJanitorPriorityTests
 {
     [Fact]
+    public void PersistsAnApprovedFolderBetweenBuiltInSteps()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        const string folder = @"C:\Users\Example\Build cache α";
+        try
+        {
+            string encoded = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(folder));
+            var custom = DiskJanitorPriorities.ApprovedFolder($"folder:{new string('a', 64)}:{encoded}");
+            DiskJanitorPriority[] order = [DiskJanitorPriorities.Defaults[0], custom, DiskJanitorPriorities.Defaults[4]];
+            DiskJanitorPriorities.Save(root.FullName, order);
+            Assert.Equal(order, DiskJanitorPriorities.Read(root.FullName));
+            Assert.Equal(folder, custom.Label);
+            Assert.Matches("^sha256:[0-9a-f]{64}$", DiskJanitorPriorities.Token(order));
+            Assert.NotEqual(DiskJanitorPriorities.Token(order), DiskJanitorPriorities.Token(order.Reverse()));
+            Assert.Throws<ArgumentException>(() => DiskJanitorPriorities.Save(root.FullName,
+                [custom, DiskJanitorPriorities.ApprovedFolder($"folder:{new string('b', 64)}:{encoded}")]));
+            string traversal = DiskJanitorPriorities.FolderPreviewArgument(@"C:\Users\Example\Cache\..\Other");
+            Assert.Throws<ArgumentException>(() => DiskJanitorPriorities.ApprovedFolder($"folder:{new string('a', 64)}:{traversal}"));
+        }
+        finally
+        {
+            File.Delete(Path.Combine(root.FullName, "priorities.json"));
+            root.Delete();
+        }
+    }
+
+    [Fact]
     public void UsesExistingCleanupOrderWhenNoUserFileExists()
     {
         var absent = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
