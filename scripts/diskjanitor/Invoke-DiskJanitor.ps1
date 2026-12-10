@@ -1,0 +1,1072 @@
+#Requires -Version 5.1
+[CmdletBinding()]
+param([switch]$WhatIf, [switch]$Force, [switch]$Scheduled, [string]$TestRoot, [switch]$Manual, [string]$ExpectedThresholds)
+
+$ErrorActionPreference = 'Stop'
+$profileRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+$localRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+$roamingRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
+$windowsRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
+if (-not $profileRoot -or -not $localRoot -or -not $roamingRoot -or -not $windowsRoot) {
+    throw 'Could not resolve the current Windows user folders or system volume.'
+}
+$systemRoot = [IO.Path]::GetPathRoot($windowsRoot)
+if ($systemRoot -notmatch '^[A-Za-z]:\\$') { throw 'Could not resolve a local Windows system volume.' }
+$volumeLabel = $systemRoot.TrimEnd('\')
+$tempRoot = Join-Path $localRoot 'Temp'
+$claudeTemp = Join-Path $tempRoot 'claude'
+$localPrograms = Join-Path $localRoot 'Programs'
+$installRoot = [IO.Path]::GetFullPath($PSScriptRoot)
+$logRoot = Join-Path $installRoot 'logs'
+$threshold = 15GB
+$target = 20GB
+$urgentThreshold = 8GB
+$stepBudget = [TimeSpan]::FromMinutes(5)
+$runBudget = [TimeSpan]::FromMinutes(20)
+$statePath = Join-Path $installRoot 'state.json'
+$settingsPath = Join-Path $installRoot 'settings.json'
+$hour = [DateTime]::UtcNow.AddHours(-1)
+$day = [DateTime]::UtcNow.AddDays(-1)
+$installerProcess = '^(setup|vs_installer.*|vs_setup.*|msiexec|devenv|visualstudiosetup.*)$'
+$preventiveWorkNames = '^(setup|vs_installer.*|vs_setup.*|visualstudiosetup.*|msiexec|winget|onedrivesetup|zoominstaller.*|msbuild|ninja|nmake|make|cl|rustc|cargo|dune|xcodebuild|javac|mvn|mvnw)$'
+$preventiveWorkCommand = 'GradleWrapperMain|org\.gradle\.launcher\.GradleMain|org\.codehaus\.plexus\.classworlds\.launcher\.Launcher|(?:^|[\\/"\s])dotnet(?:\.exe)?["'']?\s+(?:build|publish|restore|test|msbuild|tool\s+(?:install|update))\b|(?:npm-cli\.js|yarn\.js|pnpm\.cjs)["'']?\s+(?:ci|install|add|run\s+build)\b'
+$packagePattern = '\.(vsix|msi|cab)$|\.Manifest-|SharedFramework'
+$primaryPackagePattern = '\.(vsix|msi|cab)$'
+$extraPackagePattern = '\.(nupkg|zip|exe)$'
+$installerDenylist = '^(claude|_MEI.*|WinGet|NuGetScratch|node-compile-cache|ccd-ssh-.*|scoped_dir.*|system-commandline-sentinel-files)$'
+$protectedNames = '^(Documents|Desktop|Downloads|Pictures|Videos|Music|\.git|\.hg|\.svn|System Volume Information|pagefile\.sys|hiberfil\.sys|swapfile\.sys)$'
+$projectNames = '^(\.git|\.hg|\.svn|_opam|\.env|\.gitignore|\.gitmodules|\.idea|\.vscode|Makefile|CMakeLists\.txt|pyproject\.toml|Cargo\.toml|go\.mod|package\.json|build\.gradle(\.kts)?|settings\.gradle(\.kts)?|.+\.(sln|[cvf]sproj|vcxproj|opam))$'
+$personalTypes = '\.(vhdx?|vmdk|vdi|iso|qcow2|mp4|mov|avi|mkv|webm|docx?|xlsx?|pptx?|pdf|jpe?g|png|heic|psd|wav|mp3|flac)$'
+# Add only independently verified cache folder names or known updater layouts.
+$cacheNames = @('dvisvgm', 'matplotlib')
+$updaters = @(
+    @{ Root = "$roamingRoot\Zoom"; Versioned = $true; Process = '^zoom.*$' },
+    @{ Root = "$localRoot\Microsoft\OneDrive\Update"; Versioned = $false; Process = '^onedrive(setup|update|standaloneupdater).*$' }
+)
+$previewCount = 0
+$previewBytes = 0L
+$previewFolders = @{}
+$previewSteps = [ordered]@{}
+$previewItems = [Collections.Generic.List[object]]::new()
+$skipTallies = @{}
+$removedCount = 0
+$stepName = 'Startup'
+$showAll = $PSBoundParameters.ContainsKey('Verbose') -and [bool]$PSBoundParameters['Verbose']
+$runClock = [Diagnostics.Stopwatch]::StartNew()
+
+function Test-UnderPath([string]$Path, [string]$Root) {
+    $rootPath = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    $path = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    return $path -eq $rootPath -or $path.StartsWith($rootPath + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-PathProblem([string]$Path) {
+    $path = [IO.Path]::GetFullPath($Path)
+    if ([IO.Path]::GetPathRoot($path) -ne $systemRoot -or
+        -not (Test-UnderPath $path $profileRoot) -or
+        (Test-UnderPath $path $claudeTemp) -or
+        (Test-UnderPath $path $localPrograms) -or
+        (Test-UnderPath $path $installRoot)) { return 'protected path' }
+    $relative = $path.Substring($profileRoot.TrimEnd('\').Length).TrimStart('\')
+    if (@($relative.Split('\') -match $protectedNames).Count -gt 0) { return 'protected path' }
+    if ($path.Substring(3).Contains(':')) { return 'alternate data stream' }
+    for ($ancestor = $path; $ancestor; $ancestor = [IO.Path]::GetDirectoryName($ancestor)) {
+        try {
+            if ([IO.File]::GetAttributes($ancestor) -band [IO.FileAttributes]::ReparsePoint) {
+                return "reparse point at $ancestor"
+            }
+        } catch [IO.FileNotFoundException] {
+            continue
+        } catch [IO.DirectoryNotFoundException] {
+            continue
+        } catch { return "cannot verify $ancestor ($($_.Exception.Message))" }
+    }
+}
+
+function Size([long]$Bytes) { '{0} bytes ({1:N2} MiB)' -f $Bytes, ($Bytes / 1MB) }
+function GiB([long]$Bytes) { '{0:G} GiB' -f ($Bytes / 1GB) }
+function Free { [IO.DriveInfo]::new($systemRoot).AvailableFreeSpace }
+function Log([string]$Level, [string]$Message) {
+    $line = '[{0}] {1} {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'), $Level, $Message
+    Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
+    Write-Information $line -InformationAction Continue
+}
+function Skip([string]$Path, [string]$Reason) {
+    if ($WhatIf) {
+        $key = "$stepName | $Reason"
+        $script:skipTallies[$key]++
+        if (-not $showAll -and $skipTallies[$key] -gt 1) { return }
+    }
+    Log 'SKIP' "$Path | $Reason"
+}
+
+function Test-InventoryBudget([string]$Path) {
+    if ($runClock.Elapsed -lt $runBudget -and $stepClock.Elapsed -lt $stepBudget) { return $true }
+    if (-not $script:reportedBudget) {
+        Skip $Path "inventory budget exhausted after $script:inspectedCount items"
+        $script:reportedBudget = $true
+    }
+    return $false
+}
+
+function Write-Removed([string]$Path, [long]$Bytes) {
+    $script:removedCount++
+    Log 'REMOVED' "$Path | $(Size $Bytes)"
+}
+
+function Busy([string]$Names, [string]$Command = '', [string]$Inspect = '') {
+    foreach ($process in @(Get-Process)) {
+        if ($process.ProcessName -match $Names) { return "running $($process.ProcessName) [$($process.Id)]" }
+        if (-not $Command -or $process.ProcessName -notmatch $Inspect) { continue }
+        $info = Get-CimInstance Win32_Process -Filter "ProcessId = $($process.Id)" -OperationTimeoutSec 3
+        if ($info -and -not $info.CommandLine) { return "cannot inspect $($process.ProcessName) [$($process.Id)]" }
+        if ($info -and $info.CommandLine -match $Command) { return "running tool in $($process.ProcessName) [$($process.Id)]" }
+    }
+}
+
+function Get-ChildEntry([string]$Path) {
+    $problem = Get-PathProblem $Path
+    if ($problem) { throw "$Path | $problem" }
+    if ([IO.Directory]::Exists($Path)) { Get-ChildItem -LiteralPath $Path -Force }
+}
+
+function Get-Inventory([string]$Path, [datetime]$Cutoff, [switch]$KnownCache, [switch]$Installer) {
+    $entries = [Collections.Generic.List[IO.FileSystemInfo]]::new()
+    $stack = New-Object 'System.Collections.Generic.Stack[System.IO.FileSystemInfo]'
+    $problem = Get-PathProblem $Path
+    if ($problem) { throw "$Path | $problem" }
+    $stack.Push((Get-Item -LiteralPath $Path -Force))
+    $complete = $true
+    $nativeSafe = $true
+    $protected = $false
+    $totalBytes = 0L
+    $packageBytes = 0L
+    $extraBytes = 0L
+    $hasPrimaryPackage = $false
+    while ($stack.Count) {
+        if (-not (Test-InventoryBudget $Path)) { $complete = $false; break }
+        $script:inspectedCount++
+        $item = $stack.Pop()
+        $next = $item.FullName
+        $attributes = $item.Attributes
+        if ($item.Name -match $protectedNames -or
+            ($attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::System -bor [IO.FileAttributes]::Offline))) {
+            Skip $next 'protected, redirected, system or offline item'
+            $nativeSafe = $false
+            $protected = $true
+            continue
+        }
+        if (-not $KnownCache -and ($item.Name -match $projectNames -or $item.Name -match $personalTypes)) {
+            Skip $next 'project marker or possible personal file'
+            $nativeSafe = $false
+            $protected = $true
+            continue
+        }
+        if ($Installer -and $item.Name -match $installerDenylist) {
+            Skip $next 'protected Temp folder name'
+            $nativeSafe = $false
+            $protected = $true
+            continue
+        }
+        if ($item -is [IO.FileInfo]) {
+            $totalBytes += $item.Length
+            if ($item.Name -match $primaryPackagePattern) { $hasPrimaryPackage = $true }
+            if ($item.Name -match $packagePattern) { $packageBytes += $item.Length }
+            elseif ($item.Name -match $extraPackagePattern) { $extraBytes += $item.Length }
+        }
+        if ($item.Name -eq 'lock' -or $item.Name -like '*.lock') {
+            Skip $next 'lock file or lock directory'
+            $nativeSafe = $false
+            continue
+        }
+        if ($item.LastWriteTimeUtc -ge $Cutoff -or $item.CreationTimeUtc -ge $Cutoff) {
+            Skip $next 'newer than the applicable age limit'
+            $nativeSafe = $false
+        } else {
+            $entries.Add($item)
+        }
+        if ($item -is [IO.DirectoryInfo]) {
+            $problem = Get-PathProblem $next
+            if ($problem) { Skip $next $problem; $nativeSafe = $false; $protected = $true; continue }
+            try {
+                foreach ($child in $item.EnumerateFileSystemInfos()) {
+                    if (-not (Test-InventoryBudget $Path)) { $complete = $false; break }
+                    $stack.Push($child)
+                }
+            } catch {
+                Skip $next "cannot enumerate folder ($($_.Exception.Message))"
+                $nativeSafe = $false
+                $protected = $true
+            }
+            if (-not $complete) { break }
+        }
+    }
+    if ($hasPrimaryPackage) { $packageBytes += $extraBytes }
+    return [pscustomobject]@{
+        Entries = $entries; Complete = $complete; NativeSafe = $nativeSafe
+        Protected = $protected; TotalBytes = $totalBytes; PackageBytes = $packageBytes
+    }
+}
+
+function Test-EntryHandle([IO.FileSystemInfo]$Item, [datetime]$Cutoff, [switch]$Delete,
+    [switch]$Inventoried, [switch]$UpdatedDirectory) {
+    if (-not $Inventoried) {
+        $problem = Get-PathProblem $Item.FullName
+        if ($problem) { return $problem }
+    }
+    $length = if ($Item -is [IO.FileInfo]) { $Item.Length } else { -1L }
+    [DiskJanitor.Native]::Check($Item.FullName, $Cutoff.ToFileTimeUtc(), $Item.LastWriteTimeUtc.ToFileTimeUtc(),
+        $length, $Delete.IsPresent, $UpdatedDirectory.IsPresent)
+}
+
+function Preview([IO.FileSystemInfo]$Item, [string]$Root) {
+    $length = if ($Item -is [IO.FileInfo]) { $Item.Length } else { 0L }
+    $script:previewCount++
+    $script:previewBytes += $length
+    $key = "$stepName | $Root"
+    if (-not $previewFolders.ContainsKey($key)) { $previewFolders[$key] = @{ Count = 0; Bytes = 0L } }
+    $previewFolders[$key].Count++
+    $previewFolders[$key].Bytes += $length
+    $previewSteps[$stepName].Count++
+    $previewSteps[$stepName].Bytes += $length
+    if ($showAll) { Log 'WHATIF' "$($Item.FullName) | $(Size $length)" }
+    else { $previewItems.Add([pscustomobject]@{ Path = $Item.FullName; Bytes = $length }) }
+}
+
+function Get-PreventivePowerDeferral { [DiskJanitor.Native]::PreventivePowerDeferral() }
+
+function Get-CleanupDeferral([switch]$CheckWork) {
+    if ($urgent -or ($Force -and ($WhatIf -or $TestRoot))) { return }
+    if (-not $Manual) {
+        $reason = Get-PreventivePowerDeferral
+        if ($reason) { return $reason }
+    }
+    if ($CheckWork) {
+        try {
+            Busy $preventiveWorkNames $preventiveWorkCommand '^(dotnet|javaw?|node)$'
+        } catch {
+            return "could not inspect installer or build processes ($($_.Exception.Message))"
+        }
+    }
+}
+
+function Remove-Entry {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([IO.FileSystemInfo]$Item, [datetime]$Cutoff, [string]$PreviewRoot, [switch]$UpdatedDirectory)
+
+    if ($runClock.Elapsed -ge $runBudget) { Skip $Item.FullName 'whole-run budget exhausted'; return }
+    $deferral = Get-CleanupDeferral
+    if ($deferral) { Skip $Item.FullName $deferral; return }
+    if (-not $WhatIf -and -not $PSCmdlet.ShouldProcess($Item.FullName, 'Remove verified cache or temporary item')) { return }
+    $problem = Test-EntryHandle $Item $Cutoff -Delete:(-not $WhatIf) -UpdatedDirectory:$UpdatedDirectory
+    if ($problem) { Skip $Item.FullName $problem; return }
+    if ($WhatIf) { Preview $Item $PreviewRoot; return }
+    $length = if ($Item -is [IO.FileInfo]) { $Item.Length } else { 0L }
+    Write-Removed $Item.FullName $length
+}
+
+function Clear-Inventory($Inventory, [datetime]$Cutoff, [string]$Root, [scriptblock]$FileFilter = { $true }) {
+    $touched = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in $Inventory.Entries) {
+        if ($runClock.Elapsed -ge $runBudget) { Skip $Root 'whole-run budget exhausted'; return }
+        if ($item -isnot [IO.FileInfo] -or -not (& $FileFilter $item)) { continue }
+        $prior = $removedCount
+        Remove-Entry $item $Cutoff $Root
+        if ($removedCount -gt $prior) { $null = $touched.Add($item.DirectoryName) }
+        if (-not $WhatIf -and -not $ignoreTarget -and (Free) -ge $target) { return }
+    }
+    for ($i = $Inventory.Entries.Count - 1; $i -ge 0; $i--) {
+        if ($runClock.Elapsed -ge $runBudget) { Skip $Root 'whole-run budget exhausted'; return }
+        $item = $Inventory.Entries[$i]
+        if ($item -isnot [IO.DirectoryInfo]) { continue }
+        $updated = $touched.Contains($item.FullName)
+        if ($updated) {
+            $created = $item.CreationTimeUtc
+            $item.Refresh()
+            if (-not $item.Exists -or $item.CreationTimeUtc -ne $created) {
+                Skip $item.FullName 'directory changed during cleanup'
+                continue
+            }
+        }
+        if (@(Get-ChildEntry $item.FullName).Count) { continue }
+        $prior = $removedCount
+        Remove-Entry $item $Cutoff $Root -UpdatedDirectory:$updated
+        if ($removedCount -gt $prior -and $item.Parent) { $null = $touched.Add($item.Parent.FullName) }
+    }
+}
+
+function Clear-Tree([string]$Path, [datetime]$Cutoff, [scriptblock]$ToolBusy,
+    [switch]$KnownCache, [switch]$Installer) {
+    try {
+        $problem = Get-PathProblem $Path
+        if ($problem) { throw $problem }
+        if (-not [IO.Directory]::Exists($Path)) { throw 'folder absent' }
+        $tree = Get-Inventory $Path $Cutoff -KnownCache:$KnownCache -Installer:$Installer
+        if (-not $KnownCache -and ($tree.Protected -or -not $tree.Complete)) {
+            Skip $Path 'cannot validate the entire temporary folder'
+            return
+        }
+        if ($Installer -and ($tree.TotalBytes -lt 100MB -or $tree.PackageBytes -lt ($tree.TotalBytes / 2))) {
+            Skip $Path 'installer folder requires at least 100 MiB and at least half its bytes in installer packages'
+            return
+        }
+        if (-not $KnownCache -and -not $tree.NativeSafe) {
+            Skip $Path 'temporary folder contains recent or locked items'
+            return
+        }
+        $reason = & $ToolBusy
+        if ($reason) { throw $reason }
+        if (-not $KnownCache) {
+            foreach ($item in $tree.Entries) {
+                if (-not (Test-InventoryBudget $Path)) { return }
+                $problem = Test-EntryHandle $item $Cutoff -Inventoried
+                if ($problem) { Skip $item.FullName $problem; return }
+            }
+        }
+        $deferral = Get-CleanupDeferral -CheckWork
+        if ($deferral) { Skip $Path $deferral; return }
+        Clear-Inventory $tree $Cutoff $Path
+    } catch { Skip $Path $_.Exception.Message }
+}
+
+function Find-Tool([string]$Name) {
+    $cmd = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $cmd -or $cmd.Source -match '\\WindowsApps\\') { throw "$Name unavailable" }
+    $cmd.Source
+}
+
+function Tool([string]$Exe, [string[]]$Arguments) {
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
+    $lines = @(& $Exe @Arguments 2>&1 | ForEach-Object { [string]$_ })
+    if ($LASTEXITCODE -ne 0) { throw "$Exe exited with code $LASTEXITCODE ($($lines -join ' '))" }
+    $lines
+}
+
+function Confirm-CachePath([string]$Reported, [string]$Expected) {
+    if ([IO.Path]::GetFullPath($Reported.Trim()).TrimEnd('\') -ne $Expected.TrimEnd('\')) {
+        throw "configured cache path differs from the expected path ($Reported)"
+    }
+    $problem = Get-PathProblem $Expected
+    if ($problem) { throw "$Expected | $problem" }
+}
+
+function Clear-WithTool([string]$Name, [string]$Exe, [string[]]$Arguments, [string[]]$Paths,
+    [scriptblock]$ToolBusy, [switch]$CheckProjects, [scriptblock]$FileFilter = { $true }) {
+    $reason = & $ToolBusy
+    if ($reason) { Skip $Name $reason; return }
+    $inventories = [Collections.Generic.List[object]]::new()
+    $nativeSafe = $true
+    foreach ($path in $Paths) {
+        if (-not (Test-InventoryBudget $Name)) { $nativeSafe = $false; break }
+        try {
+            $problem = Get-PathProblem $path
+            if ($problem) { throw $problem }
+            if (-not ([IO.Directory]::Exists($path) -or [IO.File]::Exists($path))) {
+                Skip $path 'cache location absent'
+                continue
+            }
+            $tree = Get-Inventory $path $hour -KnownCache:(-not $CheckProjects)
+            if (-not $tree.NativeSafe -or -not $tree.Complete) { $nativeSafe = $false }
+            if ($CheckProjects -and ($tree.Protected -or -not $tree.Complete)) {
+                Skip $path 'cannot clear a build tree without a complete project-marker check'
+                continue
+            }
+            $inventories.Add([pscustomobject]@{ Path = $path; Tree = $tree })
+        } catch {
+            Skip $path $_.Exception.Message
+            $nativeSafe = $false
+        }
+    }
+    $files = @(
+        foreach ($entry in $inventories) {
+            $entry.Tree.Entries | Where-Object { $_ -is [IO.FileInfo] -and (& $FileFilter $_) }
+        }
+    )
+    if (-not $files.Count) { Skip $Name 'no eligible cache files found'; return }
+    if ($nativeSafe -and -not $Manual) {
+        foreach ($entry in $inventories) {
+            foreach ($item in $entry.Tree.Entries) {
+                if (-not (Test-InventoryBudget $Name)) { $nativeSafe = $false; break }
+                $problem = Test-EntryHandle $item $hour -Inventoried
+                if ($problem) { Skip $item.FullName $problem; $nativeSafe = $false; break }
+            }
+            if (-not $nativeSafe) { break }
+        }
+    }
+    $reason = & $ToolBusy
+    if ($reason) { Skip $Name $reason; return }
+    $deferral = Get-CleanupDeferral -CheckWork
+    if ($deferral) { Skip $Name $deferral; return }
+    if ($Manual -or -not $nativeSafe) {
+        $method = if ($Manual) { 'manual mode rechecks each item by exclusive handle' }
+        else { 'using exclusive-handle cleanup because the native purge scope could not be cleared in full' }
+        Log 'TOOL' "$Name | $method"
+        foreach ($entry in $inventories) {
+            Clear-Inventory $entry.Tree $hour $entry.Path $FileFilter
+            if (-not $WhatIf -and -not $ignoreTarget -and (Free) -ge $target) { break }
+        }
+        return
+    }
+    if ($WhatIf) {
+        Log 'WHATIF' "$Name would run $Exe $($Arguments -join ' ')"
+        foreach ($entry in $inventories) {
+            foreach ($item in $entry.Tree.Entries) {
+                if ($item -is [IO.FileInfo] -and (& $FileFilter $item)) { Preview $item $entry.Path }
+            }
+        }
+        return
+    }
+    if (-not (Test-InventoryBudget $Name)) { return }
+    Log 'TOOL' "$Name | running native cleanup"
+    try {
+        foreach ($line in @(Tool $Exe $Arguments)) { Log 'TOOL' "$Name | $line" }
+    } finally {
+        foreach ($item in $files) {
+            try {
+                $null = [IO.File]::GetAttributes($item.FullName)
+                Skip $item.FullName "$Name left the item present"
+            } catch [IO.FileNotFoundException] {
+                Write-Removed $item.FullName $item.Length
+            } catch [IO.DirectoryNotFoundException] {
+                Write-Removed $item.FullName $item.Length
+            } catch { Skip $item.FullName "cannot verify removal ($($_.Exception.Message))" }
+        }
+    }
+}
+
+function Clear-InstallerTemp {
+    $guard = { Busy $installerProcess }
+    $reason = & $guard
+    if ($reason) { Skip 'installer Temp folders' $reason; return }
+    $scanRoot = if ($TestRoot) { $TestRoot } else { $tempRoot }
+    foreach ($dir in @(Get-ChildEntry $scanRoot | Where-Object PSIsContainer)) {
+        if (-not (Test-InventoryBudget $scanRoot)) { return }
+        if ($dir.Name -match $installerDenylist -or (-not $TestRoot -and $dir.Name -like 'dj-test-*')) {
+            Skip $dir.FullName 'protected Temp folder name'
+            continue
+        }
+        if ($dir.LastWriteTimeUtc -ge $hour -or $dir.CreationTimeUtc -ge $hour) {
+            Skip $dir.FullName 'installer folder is newer than the applicable age limit'
+            continue
+        }
+        Clear-Tree $dir.FullName $hour $guard -Installer
+        if (-not $WhatIf -and -not $ignoreTarget -and (Free) -ge $target) { return }
+    }
+}
+
+function Clear-OldTemp {
+    foreach ($item in @(Get-ChildEntry $tempRoot)) {
+        if (-not (Test-InventoryBudget $tempRoot)) { return }
+        $problem = Get-PathProblem $item.FullName
+        if ($problem) { Skip $item.FullName $problem; continue }
+        if ($item.LastWriteTimeUtc -ge $day -or $item.CreationTimeUtc -ge $day) {
+            Skip $item.FullName 'less than 24 hours old'
+            continue
+        }
+        if ($item.PSIsContainer -and $item.Name -like '_MEI*') {
+            Skip $item.FullName 'PyInstaller extraction folder may still have files mapped by a running app'
+        } elseif ($item.PSIsContainer -and $item.Name -match $installerDenylist) {
+            Skip $item.FullName 'protected Temp folder name'
+        } elseif ($item.PSIsContainer -and $item.Name -match '^(Diagnostics|DiagOutputDir|codex-[\w.-]+|tdsi-[\w.-]+)$') {
+            $guard = { Busy $installerProcess }
+            if ($item.Name -like 'codex-*') { $guard = { Busy "($installerProcess)|(^codex.*$)" } }
+            Clear-Tree $item.FullName $day $guard
+        } elseif (-not $item.PSIsContainer -and $item.Name -match '\.(tmp|log|dmp)$') {
+            if ($item.Name -match '^(dd_|wct)') {
+                $reason = Busy $installerProcess
+                if ($reason) { Skip $item.FullName $reason; continue }
+            }
+            Remove-Entry $item $day $tempRoot
+        } else { Skip $item.FullName 'Temp item is not confidently identifiable as disposable' }
+        if (-not $WhatIf -and -not $ignoreTarget -and (Free) -ge $target) { return }
+    }
+}
+
+function Clear-Pip {
+    $guard = { Busy '^pip(\d+(\.\d+)?)?$' '(?:^|\s)-m\s*["'']?pip(?:\s|["'']|$)|[\\/]pip(?:[\\/]__main__\.py|\.exe)' '^(python.*|py)$' }
+    $reason = & $guard
+    if ($reason) { Skip 'pip cache' $reason; return }
+    $exe = Find-Tool 'python.exe'
+    $base = @('-I', '-B', '-m', 'pip', '--disable-pip-version-check', 'cache')
+    $path = "$localRoot\pip\cache"
+    $reported = @(Tool $exe ($base + 'dir'))
+    if ($reported.Count -ne 1) { throw 'cannot resolve pip cache path' }
+    Confirm-CachePath $reported[0] $path
+    $pipWheelRoot = "$path\wheels"
+    Clear-WithTool 'pip cache' $exe ($base + 'purge') @("$path\http", "$path\http-v2", $pipWheelRoot) $guard -FileFilter {
+        param($file)
+        -not (Test-UnderPath $file.FullName $pipWheelRoot) -or $file.Name -like '*-*.whl'
+    }
+}
+
+function Clear-Gradle {
+    $guard = { Busy '^(studio64|idea64)$' 'GradleDaemon' '^javaw?$' }
+    $reason = & $guard
+    if ($reason) { Skip 'Gradle caches' $reason; return }
+    Clear-Tree "$profileRoot\.gradle\caches" $hour $guard -KnownCache
+}
+
+function Clear-Opam {
+    $guard = { Busy '^(opam.*|dune.*|ocaml.*)$' }
+    $reason = & $guard
+    if ($reason) { Skip 'opam switch cleanup' $reason; return }
+    $exe = Find-Tool 'opam.exe'
+    Push-Location -LiteralPath $profileRoot
+    try {
+        $root = @(Tool $exe @('var', 'root'))
+        $prefix = @(Tool $exe @('var', 'prefix'))
+        if ($root.Count -ne 1 -or $prefix.Count -ne 1 -or
+            $root[0] -notin @("$localRoot\opam", "$profileRoot\.opam") -or
+            [IO.Path]::GetDirectoryName($prefix[0]) -ne $root[0]) { throw 'could not verify a global opam switch' }
+        $data = Join-Path $prefix[0] '.opam-switch'
+        $argsBase = @('clean', '--switch-cleanup', '--color=never')
+        $paths = @(
+            foreach ($line in @(Tool $exe ($argsBase + '--dry-run'))) {
+                if ($line -match '^Cleaning up switch ') { continue }
+                if ($line -notmatch '^rm -rf "([^"]+)"(?:/\*)?$') { throw "unrecognized opam preview ($line)" }
+                $path = [IO.Path]::GetFullPath($Matches[1])
+                if ($path -eq $data -or -not (Test-UnderPath $path $data) -or
+                    $path.Substring($data.Length + 1) -notmatch '^(backup|build|remove|extra-files-cache|sources)(\\|$)') {
+                    throw "unexpected opam cleanup location ($path)"
+                }
+                $path
+            }
+        )
+        Clear-WithTool 'opam switch cleanup' $exe $argsBase $paths $guard -CheckProjects
+    } finally { Pop-Location }
+}
+
+function Clear-NuGet {
+    $guard = { Busy '^(dotnet|nuget|msbuild|devenv|vstest.*|testhost)$' }
+    $reason = & $guard
+    if ($reason) { Skip 'NuGet caches' $reason; return }
+    $exe = Find-Tool 'dotnet.exe'
+    $paths = [ordered]@{
+        'http-cache' = "$localRoot\NuGet\v3-cache"
+        'temp' = "$tempRoot\NuGetScratch"
+        'global-packages' = "$profileRoot\.nuget\packages"
+    }
+    foreach ($kind in $paths.Keys) {
+        if ($kind -eq 'global-packages' -and (Free) -ge $urgentThreshold) { Skip "NuGet $kind" "requires less than $(GiB $urgentThreshold) free"; continue }
+        if (-not $ignoreTarget -and (Free) -ge $target) { Skip "NuGet $kind" "$(GiB $target) target reached"; continue }
+        try {
+            $base = @('nuget', 'locals', $kind, '--force-english-output')
+            $result = @(Tool $exe ($base + '--list'))
+            if ($result.Count -ne 1 -or $result[0] -notmatch ('^{0}:\s*(.+)$' -f $kind)) {
+                throw "cannot resolve NuGet path ($($result -join ' '))"
+            }
+            Confirm-CachePath $Matches[1] $paths[$kind]
+            Clear-WithTool "NuGet $kind" $exe ($base + '--clear') @($paths[$kind]) $guard
+        } catch { Skip "NuGet $kind" $_.Exception.Message }
+    }
+}
+
+function Clear-AppInstaller {
+    foreach ($rule in $updaters) {
+        try {
+            $reason = Busy "($installerProcess)|($($rule.Process))"
+            if ($reason) { throw $reason }
+            $dirs = if ($rule.Versioned) {
+                @(Get-ChildEntry $rule.Root | Where-Object { $_.PSIsContainer -and $_.Name -match '^v?\d+(\.\d+){1,4}([-._]\w+)?$' } | ForEach-Object FullName)
+            } else { $rule.Root }
+            if (-not $dirs -or -not [IO.Directory]::Exists($rule.Root)) { throw 'no installer directory' }
+            foreach ($dir in $dirs) {
+                $items = @(Get-ChildEntry $dir | Where-Object { -not $_.PSIsContainer -and $_.Name -match '(\.msi$|Setup.*\.exe$)' })
+                if (-not $items) { Skip $dir 'no matching installer files'; continue }
+                foreach ($item in $items) {
+                    if (-not (Test-InventoryBudget $rule.Root)) { return }
+                    if ($item.Length -le 50MB) { Skip $item.FullName '50 MiB or smaller'; continue }
+                    $reason = Busy "($installerProcess)|($($rule.Process))"
+                    if ($reason) { Skip $item.FullName $reason; continue }
+                    Remove-Entry $item $hour $dir
+                    if (-not $WhatIf -and -not $ignoreTarget -and (Free) -ge $target) { return }
+                }
+            }
+        } catch { Skip $rule.Root $_.Exception.Message }
+    }
+}
+
+function Clear-OtherCache {
+    $guard = { Busy '^(python.*|pip.*|uv|node|npm|npx|yarn|pnpm|dvisvgm|pre-commit)$' }
+    foreach ($item in @(Get-ChildEntry "$profileRoot\.cache")) {
+        if (-not $item.PSIsContainer -or $item.Name -notin $cacheNames) {
+            Skip $item.FullName 'cache is not on the verified allowlist'
+            continue
+        }
+        Clear-Tree $item.FullName $hour $guard -KnownCache
+        if ((Free) -ge $urgentThreshold) { return }
+    }
+    try {
+        $npm = Find-Tool 'npm.cmd'
+        $reason = & $guard
+        if ($reason) { Skip 'npm cache' $reason } else {
+            $path = "$localRoot\npm-cache"
+            $quiet = @('--logs-max=0', '--update-notifier=false')
+            $reported = @(Tool $npm ($quiet + @('config', 'get', 'cache')))
+            if ($reported.Count -ne 1) { throw 'cannot resolve npm cache path' }
+            Confirm-CachePath $reported[0] $path
+            Clear-WithTool 'npm cache' $npm ($quiet + @('cache', 'clean', '--force')) @("$path\_cacache") $guard
+        }
+    } catch { Skip 'npm cache' $_.Exception.Message }
+    if ((Free) -ge $urgentThreshold) { return }
+    try {
+        $yarnRoot = "$localRoot\Yarn\Cache"
+        $reason = & $guard
+        if ($reason) { throw $reason }
+        if (-not [IO.Directory]::Exists($yarnRoot)) { throw 'Yarn Classic cache absent' }
+        $yarn = Find-Tool 'yarn.cmd'
+        $reported = @(Tool $yarn @('--version'))
+        if ($reported.Count -ne 1 -or $reported[0] -notmatch '^1\.') { throw 'Yarn Classic is unavailable' }
+        $argsBase = @('--non-interactive', '--cache-folder', $yarnRoot, 'cache')
+        $reported = @(Tool $yarn ($argsBase + 'dir'))
+        if ($reported.Count -ne 1 -or -not (Test-UnderPath $reported[0] $yarnRoot)) { throw 'cannot verify the Yarn cache path' }
+        Clear-WithTool 'Yarn Classic cache' $yarn ($argsBase + 'clean') @($reported[0]) $guard
+    } catch { Skip 'Yarn Classic cache' $_.Exception.Message }
+    if ((Free) -ge $urgentThreshold) { return }
+    Clear-Tree "$localRoot\SquirrelTemp" $hour { Busy '^(update|squirrel.*|setup|msiexec)$' }
+}
+
+function Write-GrowthReport {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $folders = @{}
+    $createdFolders = @{}
+    $large = New-Object 'System.Collections.Generic.List[System.IO.FileInfo]'
+    $queue = New-Object 'System.Collections.Generic.Queue[string]'
+    foreach ($root in @($localRoot, $roamingRoot, $profileRoot)) { $queue.Enqueue($root) }
+    while ($queue.Count -and $timer.Elapsed.TotalSeconds -lt 60 -and $runClock.Elapsed -lt $runBudget) {
+        $path = $queue.Dequeue()
+        $directBytes = 0L
+        try {
+            if (Get-PathProblem $path) { continue }
+            Get-ChildItem -LiteralPath $path -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                if ($timer.Elapsed.TotalSeconds -ge 60 -or $runClock.Elapsed -ge $runBudget) {
+                    throw [OperationCanceledException]::new()
+                }
+                if ($_.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Offline)) { return }
+                if ($_.PSIsContainer) {
+                    if ($_.FullName -notin @($localRoot, $roamingRoot) -and -not (Get-PathProblem $_.FullName)) {
+                        if ($_.CreationTimeUtc -ge $day) { $createdFolders[$_.FullName] = 0L }
+                        $queue.Enqueue($_.FullName)
+                    }
+                } else {
+                    $directBytes += $_.Length
+                    if ($_.LastWriteTimeUtc -ge $day -or $_.CreationTimeUtc -ge $day) {
+                        $folders[$path] += $_.Length
+                        if ($_.Length -ge 256MB) { $large.Add($_) }
+                    }
+                }
+            }
+        } catch [OperationCanceledException] {
+            Write-Verbose 'Keeping the partial folder size in the growth sample.'
+        } finally {
+            for ($parent = $path; $parent -and (Test-UnderPath $parent $profileRoot); $parent = [IO.Path]::GetDirectoryName($parent)) {
+                if ($createdFolders.ContainsKey($parent)) { $createdFolders[$parent] += $directBytes }
+            }
+        }
+    }
+    Log 'INFO' 'Folder activity in the last 24 hours, by bytes of files created or modified (up to 60 seconds of sampling).'
+    foreach ($entry in @($folders.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10)) {
+        Log 'INFO' "$($entry.Key) | $(Size $entry.Value)"
+    }
+    Log 'INFO' 'Largest folders created in the last 24 hours, by descendant file bytes observed in the sample.'
+    foreach ($entry in @($createdFolders.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10)) {
+        Log 'INFO' "$($entry.Key) | $(Size $entry.Value)"
+    }
+    foreach ($item in @($large | Sort-Object Length -Descending | Select-Object -First 10)) {
+        Log 'INFO' "Large recently changed file $($item.FullName) | $(Size $item.Length)"
+    }
+    Log 'INFO' 'Compare historical pagefile.sys and shadow-storage sizes if available. An administrator can inspect current shadow storage with vssadmin list shadowstorage.'
+    Log 'INFO' 'If you use StorageChronicle, compare your latest snapshots in Folder growth.'
+}
+
+function Read-ThresholdConfiguration {
+    try { $item = Get-Item -LiteralPath $settingsPath -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return }
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'DiskJanitor settings must be a regular file.'
+    }
+    $json = [IO.File]::ReadAllText($item.FullName)
+    if (-not $json.TrimStart().StartsWith('{', [StringComparison]::Ordinal)) {
+        throw 'DiskJanitor settings must be a JSON object.'
+    }
+    $names = @('urgentGiB', 'preventiveGiB', 'targetGiB')
+    # Windows PowerShell is permissive about duplicate keys and integer spellings.
+    $shape = '\A\s*\{\s*"[A-Za-z]+"\s*:\s*[1-9][0-9]*(?:\s*,\s*"[A-Za-z]+"\s*:\s*[1-9][0-9]*){2}\s*\}\s*\z'
+    if ($json -cnotmatch $shape) {
+        throw 'DiskJanitor settings must contain each threshold exactly once as a positive JSON integer.'
+    }
+    $settings = ConvertFrom-Json -InputObject $json
+    if ($settings -isnot [pscustomobject] -or @($settings.PSObject.Properties).Count -ne $names.Count) {
+        throw 'DiskJanitor settings must contain urgentGiB, preventiveGiB and targetGiB.'
+    }
+    foreach ($name in $names) {
+        if ($settings.PSObject.Properties.Name -cnotcontains $name) { throw "DiskJanitor setting $name is missing." }
+        $value = $settings.$name
+        if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 1 -or $value -gt [int]::MaxValue) {
+            throw "DiskJanitor setting $name must be a positive whole GiB value."
+        }
+    }
+    if ($settings.urgentGiB -ge $settings.preventiveGiB -or $settings.preventiveGiB -ge $settings.targetGiB) {
+        throw 'DiskJanitor thresholds must be ordered urgent < preventive < target.'
+    }
+    $settings
+}
+
+function Get-StateFile {
+    $item = Get-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+        throw "Expected a regular state file at $statePath"
+    }
+    return $item
+}
+
+function Write-CooldownState([hashtable]$State) {
+    $null = Get-StateFile
+    $temporary = Join-Path ([IO.Path]::GetDirectoryName($statePath)) ('state-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        $json = ConvertTo-Json -InputObject $State -Compress
+        [IO.File]::WriteAllText($temporary, $json)
+        $existing = Get-StateFile
+        if ($existing) { [IO.File]::Replace($temporary, $statePath, [NullString]::Value) }
+        else { [IO.File]::Move($temporary, $statePath) }
+    } finally {
+        if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
+    }
+}
+
+function Read-CooldownState {
+    $item = Get-StateFile
+    if (-not $item) {
+        if (-not $WhatIf) { Write-CooldownState @{} }
+        return @{}
+    }
+    try {
+        $state = @{}
+        $json = [IO.File]::ReadAllText($item.FullName)
+        $parsed = ConvertFrom-Json -InputObject $json
+        if ($parsed -isnot [pscustomobject] -or $json.Trim()[0] -ne '{') { throw 'expected a JSON object' }
+        foreach ($entry in $parsed.PSObject.Properties) {
+            $time = if ($entry.Value -is [datetime]) { [DateTimeOffset]$entry.Value }
+            else { [DateTimeOffset]::Parse([string]$entry.Value, [Globalization.CultureInfo]::InvariantCulture) }
+            $state[$entry.Name] = $time.ToUniversalTime().ToString('o')
+        }
+        return $state
+    } catch {
+        Log 'WARN' "Cooldown state is corrupt ($($_.Exception.Message))."
+        if (-not $WhatIf) {
+            Write-CooldownState @{}
+            Log 'INFO' 'Recreated cooldown state.'
+        }
+        return @{}
+    }
+}
+
+function Get-CooldownDeferral([string]$Name, [hashtable]$State, [long]$Available) {
+    if ($Force -or -not $State.ContainsKey($Name)) { return }
+    $hours = if ($Available -lt $urgentThreshold) { 1 } else { 24 }
+    $next = [DateTimeOffset]::Parse($State[$Name], [Globalization.CultureInfo]::InvariantCulture).AddHours($hours)
+    if ($next -gt [DateTimeOffset]::UtcNow) {
+        return "$hours-hour cooldown until $($next.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz'))"
+    }
+}
+
+function Send-CleanupToast([string]$Message) {
+    try {
+        if (Get-Module -ListAvailable -Name BurntToast) {
+            New-BurntToastNotification -Text @('DiskJanitor', $Message) -ErrorAction Stop
+            return
+        }
+    } catch { Log 'ERROR' "BurntToast failed ($($_.Exception.Message)); trying Windows notifications." }
+    try {
+        $app = Get-StartApps | Where-Object Name -EQ 'Windows PowerShell' | Select-Object -First 1
+        if (-not $app) { throw 'the Windows PowerShell Start app ID is unavailable' }
+        $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime]
+        $null = [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType=WindowsRuntime]
+        $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime]
+        $xml = [Windows.Data.Xml.Dom.XmlDocument]::new()
+        $body = [Security.SecurityElement]::Escape($Message)
+        $xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>DiskJanitor</text><text>$body</text></binding></visual></toast>")
+        $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app.AppID).Show($toast)
+    } catch { Log 'ERROR' "Windows toast failed ($($_.Exception.Message))." }
+}
+
+function Write-PreviewSummary {
+    foreach ($key in $previewSteps.Keys) {
+        $stats = $previewSteps[$key]
+        Log 'WHATIF' "Step total | $key | $($stats.Count) candidates, $(Size $stats.Bytes)"
+    }
+    foreach ($key in @($previewFolders.Keys | Sort-Object)) {
+        $stats = $previewFolders[$key]
+        Log 'WHATIF' "$key | $($stats.Count) candidates, $(Size $stats.Bytes)"
+    }
+    if (-not $showAll) {
+        foreach ($item in @($previewItems | Sort-Object Bytes -Descending | Select-Object -First 20)) {
+            Log 'WHATIF' "largest item | $($item.Path) | $(Size $item.Bytes)"
+        }
+    }
+    foreach ($key in @($skipTallies.Keys | Sort-Object)) {
+        Log 'INFO' "Skip tally | $key | $($skipTallies[$key])"
+    }
+    Log 'WHATIF' "$previewCount candidates totaling $(Size $previewBytes)."
+}
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Run from a non-elevated PowerShell session.'
+}
+if ($ExpectedThresholds -and (-not $Manual -or $ExpectedThresholds -notmatch '^\d+:\d+:\d+$')) {
+    throw 'ExpectedThresholds requires manual mode and three whole GiB values.'
+}
+if ($Manual -and ($Scheduled -or $Force -or $TestRoot)) {
+    throw 'Use -Manual by itself or with -WhatIf.'
+}
+if ($TestRoot) {
+    $TestRoot = [IO.Path]::GetFullPath($TestRoot).TrimEnd('\')
+    if (-not $Force -or $Scheduled -or [IO.Path]::GetDirectoryName($TestRoot) -ne $tempRoot -or
+        [IO.Path]::GetFileName($TestRoot) -notmatch '^dj-test-[a-z0-9-]+$' -or
+        -not [IO.Directory]::Exists($TestRoot) -or (Get-PathProblem $TestRoot)) {
+        throw 'TestRoot requires -Force and an existing direct dj-test-* child of this user Temp.'
+    }
+}
+$mutex = [Threading.Mutex]::new($false, ('Global\DiskJanitor-' + $identity.User.Value))
+$entered = $false
+try {
+    try { $entered = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $entered = $true }
+    if (-not $entered) { Write-Information 'SKIP Another DiskJanitor session is running.' -InformationAction Continue; return }
+    $installVolume = [IO.Path]::GetPathRoot($installRoot)
+    if ($installVolume -notmatch '^[A-Za-z]:\\$' -or [IO.DriveInfo]::new($installVolume).DriveType -ne 'Fixed') {
+        throw 'DiskJanitor must be installed on a local fixed drive.'
+    }
+    for ($ancestor = [IO.DirectoryInfo]::new($installRoot); $ancestor; $ancestor = $ancestor.Parent) {
+        if (-not $ancestor.Exists -or ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "DiskJanitor installation path is missing or redirected at $($ancestor.FullName)"
+        }
+    }
+    if ([IO.File]::GetAttributes($PSCommandPath) -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'The DiskJanitor script must be a regular file.'
+    }
+    $logDirectory = Get-Item -LiteralPath $logRoot -Force -ErrorAction SilentlyContinue
+    if ($logDirectory -and (-not $logDirectory.PSIsContainer -or
+            ($logDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+        throw "DiskJanitor log path is not a regular directory: $logRoot"
+    }
+    if (-not $logDirectory) { $null = [IO.Directory]::CreateDirectory($logRoot) }
+    $logPath = Join-Path $logRoot ((Get-Date -Format 'yyyy-MM-dd') + '.log')
+    if ([IO.File]::Exists($logPath) -and ([IO.File]::GetAttributes($logPath) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Log file is a reparse point at $logPath"
+    }
+    $before = Free
+    Log 'INFO' "$volumeLabel free before: $(Size $before). Force=$Force WhatIf=$WhatIf Scheduled=$Scheduled Manual=$Manual"
+    if (-not $TestRoot) {
+        try {
+            $settings = Read-ThresholdConfiguration
+            if ($settings) {
+                $urgentThreshold = [long]$settings.urgentGiB * 1GB
+                $threshold = [long]$settings.preventiveGiB * 1GB
+                $target = [long]$settings.targetGiB * 1GB
+            }
+            if ($ExpectedThresholds -and $ExpectedThresholds -ne ('{0}:{1}:{2}' -f
+                    ($urgentThreshold / 1GB), ($threshold / 1GB), ($target / 1GB))) {
+                throw 'Thresholds changed while starting DiskJanitor. Preview again using the current settings.'
+            }
+        } catch {
+            Log 'ERROR' "Settings rejected. $($_.Exception.Message)"
+            Log 'INFO' "$volumeLabel free after run: $(Size (Free))"
+            throw
+        }
+    }
+    foreach ($log in @(Get-ChildItem -LiteralPath $logRoot -Filter '*.log' -File -Force)) {
+        if ($TestRoot) { break }
+        if ($log.BaseName -notmatch '^\d{4}-\d{2}-\d{2}$' -or
+            ($log.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        $logDate = [datetime]::MinValue
+        if ([datetime]::TryParseExact($log.BaseName, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::None, [ref]$logDate) -and
+            $logDate -lt (Get-Date).Date.AddDays(-29) -and $log.LastWriteTimeUtc -lt $hour) {
+            if ($WhatIf) { Log 'WHATIF' "expired log $($log.FullName) | $(Size $log.Length)" }
+            else {
+                try {
+                    $length = $log.Length
+                    Remove-Item -LiteralPath $log.FullName
+                    Log 'REMOVED' "expired log $($log.FullName) | $(Size $length)"
+                } catch { Skip $log.FullName $_.Exception.Message }
+            }
+        }
+    }
+    $freeAtGate = Free
+    $urgent = $freeAtGate -lt $urgentThreshold
+    $ignoreTarget = ($Force -or $Manual) -and $freeAtGate -ge $target
+    if ($TestRoot) { $ignoreTarget = $true }
+    if (-not $Force -and -not $Manual -and $freeAtGate -ge $threshold) {
+        Log 'OK' "$volumeLabel is at or above $(GiB $threshold). Free after: $(Size (Free))."
+        return
+    }
+    if (-not ('DiskJanitor.Native' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace DiskJanitor {
+    public static class Native {
+        [StructLayout(LayoutKind.Sequential)]
+        struct FileInfo {
+            public uint Attributes, CreatedLow, CreatedHigh, AccessedLow, AccessedHigh, WrittenLow, WrittenHigh;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct PowerStatus {
+            public byte Line, Battery, Percent, Flag;
+            public uint Lifetime, FullLifetime;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct LastInput { public uint Size, Tick; }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security,
+            uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInfo information);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder name, uint size, uint flags);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetFileInformationByHandle(SafeFileHandle handle, int informationClass,
+            ref byte delete, uint size);
+        [DllImport("kernel32.dll")]
+        static extern bool GetSystemPowerStatus(out PowerStatus status);
+        [DllImport("user32.dll")]
+        static extern bool GetLastInputInfo(ref LastInput input);
+
+        static long Combine(uint high, uint low) { return ((long)high << 32) | low; }
+        static string Failure() { return new Win32Exception(Marshal.GetLastWin32Error()).Message; }
+
+        public static string Check(string path, long cutoff, long written, long length, bool delete, bool updatedDirectory) {
+            const uint deleteAndReadAttributes = 0x10080;
+            const uint openReparsePointAndDirectory = 0x02200000;
+            using (var handle = CreateFile(@"\\?\" + path, deleteAndReadAttributes, 0, IntPtr.Zero,
+                    3, openReparsePointAndDirectory, IntPtr.Zero)) {
+                if (handle.IsInvalid) return "exclusive access failed: " + Failure();
+                var finalPath = new StringBuilder(32768);
+                uint count = GetFinalPathNameByHandle(handle, finalPath, (uint)finalPath.Capacity, 0);
+                if (count == 0 || count >= finalPath.Capacity ||
+                    !String.Equals(finalPath.ToString(), @"\\?\" + path, StringComparison.OrdinalIgnoreCase))
+                    return "opened path differs from the candidate";
+                FileInfo info;
+                if (!GetFileInformationByHandle(handle, out info)) return "cannot verify item: " + Failure();
+                const uint readOnlySystemReparseOffline = 0x00001405;
+                if ((info.Attributes & readOnlySystemReparseOffline) != 0)
+                    return "read-only, system, offline or reparse item";
+                bool directory = (info.Attributes & 16) != 0;
+                if (directory != (length < 0) || (!directory && info.Links != 1))
+                    return "item type changed or file has multiple hard links";
+                var modified = Combine(info.WrittenHigh, info.WrittenLow);
+                if ((modified >= cutoff && !(directory && updatedDirectory)) || Combine(info.CreatedHigh, info.CreatedLow) >= cutoff)
+                    return "newer than the applicable age limit";
+                if (modified != written || (!directory && Combine(info.SizeHigh, info.SizeLow) != length))
+                    return "item changed since inventory";
+                byte markForDeletion = 1;
+                if (delete && !SetFileInformationByHandle(handle, 4, ref markForDeletion, 1))
+                    return "cannot remove item: " + Failure();
+                return null;
+            }
+        }
+
+        public static string PreventivePowerDeferral() {
+            PowerStatus power;
+            if (!GetSystemPowerStatus(out power) || power.Line == 255) return "AC power status unavailable";
+            if (power.Line != 1) return "running on battery";
+            var input = new LastInput { Size = (uint)Marshal.SizeOf(typeof(LastInput)) };
+            if (!GetLastInputInfo(ref input)) return "keyboard and mouse idle time unavailable";
+            uint idleMilliseconds = unchecked((uint)Environment.TickCount - input.Tick);
+            if (idleMilliseconds > Int32.MaxValue || idleMilliseconds < 10 * 60 * 1000)
+                return "interactive session has less than 10 minutes of verified idle time";
+            return null;
+        }
+    }
+}
+'@
+    }
+    $deferralLabel = if ($Manual) { 'Manual cleanup' } else { 'Preventive cleanup' }
+    $deferral = Get-CleanupDeferral -CheckWork
+    if ($deferral) {
+        Log 'DEFER' "$deferralLabel | $deferral. Free after check: $(Size (Free))."
+        return
+    }
+    $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
+    $env:DOTNET_NOLOGO = '1'
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = '0'
+    Push-Location -LiteralPath $installRoot
+    try {
+        if ($TestRoot) { Log 'INFO' "Fixture-only installer test at $TestRoot." }
+        elseif ($Manual) { Log 'INFO' "Manual DiskJanitor run started. WhatIf=$WhatIf. Cache cooldowns still apply." }
+        elseif ($urgent) { Log 'INFO' "Urgent cleanup started below $(GiB $urgentThreshold)." }
+        elseif ($WhatIf -and $Force) { Log 'INFO' 'Forced dry run started. Preventive deferrals are bypassed for preview only.' }
+        else { Log 'INFO' 'Preventive cleanup started on AC power after at least 10 minutes of idle time.' }
+        $steps = @(
+            @{ Name = 'Installer Temp'; Run = { Clear-InstallerTemp } },
+            @{ Name = 'Old Temp'; Run = { Clear-OldTemp } },
+            @{ Name = 'pip'; Cache = $true; Run = { Clear-Pip } },
+            @{ Name = 'Gradle'; Cache = $true; Run = { Clear-Gradle } },
+            @{ Name = 'opam'; Cache = $true; Run = { Clear-Opam } },
+            @{ Name = 'NuGet'; Cache = $true; Run = { Clear-NuGet } },
+            @{ Name = 'App update installers'; Run = { Clear-AppInstaller } },
+            @{ Name = 'Other developer caches'; Cache = $true; LowOnly = $true; Run = { Clear-OtherCache } }
+        )
+        if ($TestRoot) { $steps = @($steps[0]) }
+        $cacheState = if ($TestRoot) { @{} } else { Read-CooldownState }
+        if ($Force) { Log 'INFO' 'Force ignores cache cooldowns.' }
+        $reached = $false
+        foreach ($step in $steps) {
+            $stepName = $step.Name
+            if ($WhatIf) { $previewSteps[$stepName] = @{ Count = 0; Bytes = 0L } }
+            if ($reached -and -not $ignoreTarget) { Skip $stepName "$(GiB $target) target reached"; continue }
+            if ($runClock.Elapsed -ge $runBudget) { Skip $stepName 'whole-run budget exhausted'; break }
+            $deferral = Get-CleanupDeferral -CheckWork
+            if ($deferral) {
+                Log 'DEFER' "$deferralLabel paused before $($step.Name) | $deferral."
+                break
+            }
+            $freeNow = Free
+            if ($step.LowOnly -and $freeNow -ge $urgentThreshold) { Skip $stepName "requires less than $(GiB $urgentThreshold) free"; continue }
+            if ($step.Cache) {
+                $cooldown = Get-CooldownDeferral $stepName $cacheState $freeNow
+                if ($cooldown) { Skip $stepName $cooldown; continue }
+            }
+            $stepClock = [Diagnostics.Stopwatch]::StartNew()
+            $script:inspectedCount = 0
+            $script:reportedBudget = $false
+            $prior = $removedCount
+            Log 'STEP' $step.Name
+            try { & $step.Run } catch { Log 'ERROR' "$($step.Name) | $($_.Exception.Message)" }
+            finally {
+                if ($step.Cache -and -not $WhatIf -and $removedCount -gt $prior) {
+                    $cacheState[$stepName] = [DateTimeOffset]::UtcNow.ToString('o')
+                    Write-CooldownState $cacheState
+                }
+            }
+            $freeAfter = Free
+            Log 'INFO' ("{0} free after {1}: {2}" -f $volumeLabel, $step.Name, (Size $freeAfter))
+            $reached = $freeAfter -ge $target
+        }
+        if ($WhatIf) { Write-PreviewSummary }
+        $after = Free
+        Log 'INFO' "$volumeLabel free after run: $(Size $after)"
+        if (-not $TestRoot -and $after -lt $threshold) { Log 'WARN' "$volumeLabel is still below $(GiB $threshold). Investigate the growth manually." }
+        if (-not $TestRoot -and -not $WhatIf -and -not $deferral) {
+            if ($removedCount -gt 0 -and $after -gt $before) {
+                Send-CleanupToast ('DiskJanitor freed {0:N2} GiB; {1} now {2:N2} GiB free' -f (($after - $before) / 1GB), $volumeLabel, ($after / 1GB))
+            }
+            if ($after -lt $threshold) { Send-CleanupToast "$volumeLabel still low $([char]0x2014) investigate" }
+        }
+        if (-not $TestRoot -and -not $deferral -and $after -lt $target -and $runClock.Elapsed -lt $runBudget) {
+            Write-GrowthReport
+        }
+    } finally { Pop-Location }
+} finally {
+    if ($entered) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
+}

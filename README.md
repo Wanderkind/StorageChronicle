@@ -18,7 +18,19 @@ A local, read-only Windows disk-space **snapshot comparator** built with .NET 10
 - Separates observed free-space loss from the **provisional residual** it cannot explain; missing or changed volume capacity disables used-space reconciliation rather than substituting zero.
 - Phase 1G adds an opt-in **Shadow storage** tab with timestamped WMI measurements (may be unavailable on Windows clients) and a separate read-only **Check via vssadmin** fallback showing unparsed localized diagnostic output. Neither retroactively attributes VSS usage to earlier scans nor subtracts it from residuals.
 - The Windows client privilege-guidance correction adds **Copy admin commands** for fixed /on and /for checks and reports whether the app has an elevated administrator token. No automatic UAC or elevation is performed.
-- Never deletes or modifies scanned files.
+- Snapshot scans and comparisons never delete or modify scanned files.
+
+## DiskJanitor
+
+From non-elevated Windows PowerShell in this repository, install DiskJanitor for the current user:
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\diskjanitor\Install-DiskJanitor.ps1
+
+The default location is %LOCALAPPDATA%\DiskJanitor. For a fresh installation, use -InstallDirectory with an absolute path on a local fixed drive to choose another directory. Upgrades use the existing path to preserve settings, cooldowns, and logs. The installer records the location for the app in the current user's registry. Use -Preview to inspect the task definition or -Uninstall to remove the scheduled task. Upgrades preserve the existing DiskJanitor task for this user. The task checks 30 minutes after sign-in and every 30 minutes thereafter, independently of StorageChronicle.
+
+Open the **DiskJanitor** tab to save the urgent, preventive, and target thresholds, preview eligible items, confirm manual cleanup, and review the last completed run. The engine reads settings.json and writes its logs beside the installed script. It resolves the current Windows profile and application-data folders at runtime. Cleanup remains limited to approved locations within that profile on the Windows system volume. Redirected directories outside that scope are skipped.
+
+Manual cleanup can run during desktop use and retains protected paths, file-age checks, tool activity checks, emergency-only cache limits, and cooldowns.
 
 ## Start on Windows
 

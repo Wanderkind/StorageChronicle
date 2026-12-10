@@ -63,6 +63,17 @@ public partial class MainWindow : Window
         Loaded += async (_, _) => await InitializeDatabaseAsync(dbPath);
     }
 
+    private void ResultsTabs_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (!ReferenceEquals(e.Source, ResultsTabs) || SnapshotSummaryPanel is null)
+            return;
+
+        bool showingJanitor = ReferenceEquals(ResultsTabs.SelectedItem, DiskJanitorPage);
+        Visibility visibility = showingJanitor ? Visibility.Collapsed : Visibility.Visible;
+        SnapshotScanPanel.Visibility = SnapshotComparisonPanel.Visibility = SnapshotSummaryPanel.Visibility = visibility;
+        SnapshotSummaryRow.Height = new GridLength(showingJanitor ? 0 : 175);
+    }
+
     private async Task InitializeDatabaseAsync(string dbPath)
     {
         try

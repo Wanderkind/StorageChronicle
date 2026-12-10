@@ -1,0 +1,73 @@
+<UserControl x:Class="StorageChronicle.App.DiskJanitorTab"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Loaded="Tab_Loaded" Unloaded="Tab_Unloaded">
+    <Grid Margin="14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+        <GroupBox Header="Free-space thresholds (GiB)" Padding="10" Margin="0,0,0,12">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <StackPanel Margin="0,0,14,0">
+                    <Label Target="{Binding ElementName=UrgentInput}" Content="_Urgent trigger" Padding="0,0,0,4"/>
+                    <TextBox x:Name="UrgentInput" Padding="7,4" TextChanged="Threshold_TextChanged"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Margin="0,0,14,0">
+                    <Label Target="{Binding ElementName=PreventiveInput}" Content="_Preventive trigger" Padding="0,0,0,4"/>
+                    <TextBox x:Name="PreventiveInput" Padding="7,4" TextChanged="Threshold_TextChanged"/>
+                </StackPanel>
+                <StackPanel Grid.Column="2" Margin="0,0,14,0">
+                    <Label Target="{Binding ElementName=TargetInput}" Content="Cleanup _target" Padding="0,0,0,4"/>
+                    <TextBox x:Name="TargetInput" Padding="7,4" TextChanged="Threshold_TextChanged"/>
+                </StackPanel>
+                <Button x:Name="SaveButton" Grid.Column="3" Content="Save settings" Padding="12,5"
+                        VerticalAlignment="Bottom" Click="Save_Click" IsEnabled="False"/>
+                <TextBlock Grid.Row="1" Grid.ColumnSpan="4" Margin="0,8,0,0" Foreground="DimGray"
+                           Text="Scheduled checks use the saved settings on their next run." TextWrapping="Wrap"/>
+            </Grid>
+        </GroupBox>
+
+        <GroupBox Grid.Row="1" Header="Last completed run" Padding="10" Margin="0,0,0,12">
+            <DockPanel>
+                <Button DockPanel.Dock="Right" Content="Refresh" VerticalAlignment="Top" Padding="10,4"
+                        Margin="12,0,0,0" Click="Refresh_Click"/>
+                <StackPanel>
+                    <TextBlock x:Name="LastRunText" FontWeight="SemiBold" Text="Reading DiskJanitor history…" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="LastRunDetails" Foreground="DimGray" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+            </DockPanel>
+        </GroupBox>
+
+        <DockPanel Grid.Row="2" Margin="0,0,0,8">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top" Margin="12,0,0,0">
+                <Button x:Name="PreviewButton" Content="Preview cleanup" Padding="12,6"
+                        Click="Preview_Click" IsEnabled="False"/>
+                <Button x:Name="RunButton" Content="Run cleanup…" Padding="12,6" Margin="8,0,0,0"
+                        Click="Run_Click" IsEnabled="False"/>
+            </StackPanel>
+            <StackPanel>
+                <TextBlock Text="Manual cleanup" FontWeight="SemiBold"/>
+                <TextBlock x:Name="OperationText" Text="Preview eligible items before running cleanup."
+                           Foreground="DimGray" TextWrapping="Wrap" Margin="0,4,0,0"
+                           AutomationProperties.LiveSetting="Polite"/>
+            </StackPanel>
+        </DockPanel>
+
+        <TextBox x:Name="OutputBox" Grid.Row="3" IsReadOnly="True" TextWrapping="Wrap"
+                 VerticalScrollBarVisibility="Auto" Padding="9" FontFamily="Consolas" FontSize="12"
+                 AutomationProperties.Name="DiskJanitor run output"/>
+    </Grid>
+</UserControl>
