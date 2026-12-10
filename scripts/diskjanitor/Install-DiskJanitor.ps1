@@ -120,6 +120,10 @@ $sourceDirectory = Confirm-InstallDirectory $PSScriptRoot
 $scriptName = 'Invoke-DiskJanitor.ps1'
 $scriptPath = Join-Path $workingDirectory $scriptName
 Confirm-RegularScript (Join-Path $sourceDirectory $scriptName)
+$dataModule = 'DataDriveCleanup.ps1'
+$includeDataModule = '# DiskJanitor capability: data-drive-cleanup-v1' -cin
+    @(Get-Content -LiteralPath (Join-Path $sourceDirectory $scriptName) -TotalCount 8)
+if ($includeDataModule) { Confirm-RegularScript (Join-Path $sourceDirectory $dataModule) }
 $escapedScript = [Security.SecurityElement]::Escape($scriptPath)
 $escapedDirectory = [Security.SecurityElement]::Escape($workingDirectory)
 $windows = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
@@ -179,6 +183,7 @@ if (-not $PSCmdlet.ShouldProcess($taskFullName, "Install DiskJanitor in $working
 
 [void][IO.Directory]::CreateDirectory($workingDirectory)
 $null = Confirm-InstallDirectory $workingDirectory
+if ($includeDataModule) { Copy-InstalledScript (Join-Path $sourceDirectory $dataModule) (Join-Path $workingDirectory $dataModule) }
 Copy-InstalledScript (Join-Path $sourceDirectory $scriptName) $scriptPath
 $installerName = 'Install-DiskJanitor.ps1'
 Copy-InstalledScript (Join-Path $sourceDirectory $installerName) (Join-Path $workingDirectory $installerName)

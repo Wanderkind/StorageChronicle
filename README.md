@@ -32,6 +32,12 @@ Open the **DiskJanitor** tab to save the urgent, preventive, and target threshol
 
 To include a disposable folder, open **Cleanup priorities** and use **Choose folder to preview…**. Review the listed files and total, select **Add previewed folder**, then select **Save order** to enable it for future manual and scheduled cleanup. Custom folders must be on the Windows system drive inside your profile. DiskJanitor keeps folders and checks only `.tmp`, `.log`, `.dmp`, and `.cache` files created and last modified more than 24 hours ago. It skips protected, synced, redirected, project, and built-in managed locations and applies the existing file safety checks. Each run checks what is eligible at that time. If the selected folder is replaced, remove its step and preview it again to approve the replacement.
 
+### Optional D: emergency cleanup
+
+An approved `%LOCALAPPDATA%\DiskJanitor\data-drive-cleanup.json` enables a separate check for a fixed NTFS D: volume. It runs after the scheduled system-drive check and starts below 8 GiB. It stops at 20 GiB or when the approved candidates are exhausted. The plan can include groups of exact files and a rule for matching monthly Lichess downloads in an explicitly selected `lichess-database` folder. A new or changed file blocks an exact group, and changed volume, folder, or file identities block cleanup. Folders are retained.
+
+To generate a plan, pass `-DescribeDataDrive <sources.json>` to `Invoke-DiskJanitor.ps1`. The input object has a `groups` array with a full D: `path` and a `kind` of `exact` or `lichess` per entry. This command writes the plan to standard output. Review the generated plan before saving it in the per-user location. Use `-PreviewDataDrive` to list current candidates without waiting for the trigger.
+
 Manual cleanup can run during desktop use and retains protected paths, file-age checks, tool activity checks, emergency-only cache limits, and cooldowns.
 
 ## Start on Windows

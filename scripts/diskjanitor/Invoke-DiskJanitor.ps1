@@ -2,9 +2,11 @@
 # DiskJanitor capability: ordered-cleanup-v1
 # DiskJanitor capability: selected-cleanup-v1
 # DiskJanitor capability: custom-folders-v1
+# DiskJanitor capability: data-drive-cleanup-v1
 [CmdletBinding()]
 param([switch]$WhatIf, [switch]$Force, [switch]$Scheduled, [string]$TestRoot, [switch]$Manual,
-    [string]$ExpectedThresholds, [string]$ExpectedPriorities, [string]$PreviewFolder)
+    [string]$ExpectedThresholds, [string]$ExpectedPriorities, [string]$PreviewFolder,
+    [ValidateNotNullOrEmpty()][string]$DescribeDataDrive, [switch]$PreviewDataDrive)
 
 $ErrorActionPreference = 'Stop'
 $profileRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
@@ -14,7 +16,7 @@ $windowsRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows
 if (-not $profileRoot -or -not $localRoot -or -not $roamingRoot -or -not $windowsRoot) {
     throw 'Could not resolve the current Windows user folders or system volume.'
 }
-if ($Manual) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
+if ($Manual -or $DescribeDataDrive -or $PreviewDataDrive) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
 $systemRoot = [IO.Path]::GetPathRoot($windowsRoot)
 if ($systemRoot -notmatch '^[A-Za-z]:\\$') { throw 'Could not resolve a local Windows system volume.' }
 $volumeLabel = $systemRoot.TrimEnd('\')
@@ -967,116 +969,15 @@ function Write-PreviewSummary {
     Log 'WHATIF' "$previewCount candidates totaling $(Size $previewBytes)."
 }
 
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'Run from a non-elevated PowerShell session.'
+function Get-DataDriveModulePath {
+    $item = Get-Item -LiteralPath (Join-Path $installRoot 'DataDriveCleanup.ps1') -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'DataDriveCleanup.ps1 must be a regular script file.'
+    }
+    return $item.FullName
 }
-if ($ExpectedThresholds -and (-not $Manual -or $ExpectedThresholds -notmatch '^\d+:\d+:\d+$')) {
-    throw 'ExpectedThresholds requires manual mode and three whole GiB values.'
-}
-if ($ExpectedPriorities -and (-not $Manual -or $ExpectedPriorities -cnotmatch '\A(?:[a-z-]+(?:,[a-z-]+)*|sha256:[0-9a-f]{64})\z')) {
-    throw 'ExpectedPriorities requires manual mode and a list of cleanup step IDs.'
-}
-if ($Manual -and ($Scheduled -or $Force -or $TestRoot)) {
-    throw 'Use -Manual by itself or with -WhatIf.'
-}
-if ($PreviewFolder -and (-not $Manual -or -not $WhatIf -or $ExpectedThresholds -or $ExpectedPriorities)) {
-    throw 'PreviewFolder requires an isolated manual dry run.'
-}
-if ($TestRoot) {
-    $TestRoot = [IO.Path]::GetFullPath($TestRoot).TrimEnd('\')
-    if (-not $Force -or $Scheduled -or [IO.Path]::GetDirectoryName($TestRoot) -ne $tempRoot -or
-        [IO.Path]::GetFileName($TestRoot) -notmatch '^dj-test-[a-z0-9-]+$' -or
-        -not [IO.Directory]::Exists($TestRoot) -or (Get-PathProblem $TestRoot)) {
-        throw 'TestRoot requires -Force and an existing direct dj-test-* child of this user Temp.'
-    }
-}
-$mutex = [Threading.Mutex]::new($false, ('Global\DiskJanitor-' + $identity.User.Value))
-$entered = $false
-try {
-    try { $entered = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $entered = $true }
-    if (-not $entered) { Write-Information 'SKIP Another DiskJanitor session is running.' -InformationAction Continue; return }
-    $installVolume = [IO.Path]::GetPathRoot($installRoot)
-    if ($installVolume -notmatch '^[A-Za-z]:\\$' -or [IO.DriveInfo]::new($installVolume).DriveType -ne 'Fixed') {
-        throw 'DiskJanitor must be installed on a local fixed drive.'
-    }
-    for ($ancestor = [IO.DirectoryInfo]::new($installRoot); $ancestor; $ancestor = $ancestor.Parent) {
-        if (-not $ancestor.Exists -or ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "DiskJanitor installation path is missing or redirected at $($ancestor.FullName)"
-        }
-    }
-    if ([IO.File]::GetAttributes($PSCommandPath) -band [IO.FileAttributes]::ReparsePoint) {
-        throw 'The DiskJanitor script must be a regular file.'
-    }
-    $logDirectory = Get-Item -LiteralPath $logRoot -Force -ErrorAction SilentlyContinue
-    if ($logDirectory -and (-not $logDirectory.PSIsContainer -or
-            ($logDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
-        throw "DiskJanitor log path is not a regular directory: $logRoot"
-    }
-    if (-not $logDirectory) { $null = [IO.Directory]::CreateDirectory($logRoot) }
-    $logPath = Join-Path $logRoot ((Get-Date -Format 'yyyy-MM-dd') + '.log')
-    if ([IO.File]::Exists($logPath) -and ([IO.File]::GetAttributes($logPath) -band [IO.FileAttributes]::ReparsePoint)) {
-        throw "Log file is a reparse point at $logPath"
-    }
-    $before = Free
-    Log 'INFO' "$volumeLabel free before: $(Size $before). Force=$Force WhatIf=$WhatIf Scheduled=$Scheduled Manual=$Manual"
-    $priorityIds = @('installer-temp')
-    if (-not $TestRoot -and -not $PreviewFolder) {
-        try {
-            $priorityIds = @(Read-CleanupPriority)
-            $priorityToken = Get-PriorityToken $priorityIds
-            if (($ExpectedPriorities -and -not [string]::Equals($ExpectedPriorities, $priorityToken, [StringComparison]::Ordinal)) -or
-                ($Manual -and $ExpectedThresholds -and -not $ExpectedPriorities -and -not [string]::Equals($priorityToken, ($defaultPriorityIds -join ','), [StringComparison]::Ordinal))) {
-                throw 'Cleanup priorities changed. Preview again from the updated DiskJanitor tab.'
-            }
-            $settings = Read-ThresholdConfiguration
-            if ($settings) {
-                $urgentThreshold = [long]$settings.urgentGiB * 1GB
-                $threshold = [long]$settings.preventiveGiB * 1GB
-                $target = [long]$settings.targetGiB * 1GB
-            }
-            if ($ExpectedThresholds -and $ExpectedThresholds -ne ('{0}:{1}:{2}' -f
-                    ($urgentThreshold / 1GB), ($threshold / 1GB), ($target / 1GB))) {
-                throw 'Thresholds changed while starting DiskJanitor. Preview again using the current settings.'
-            }
-        } catch {
-            Log 'ERROR' "Settings rejected. $($_.Exception.Message)"
-            Log 'INFO' "$volumeLabel free after run: $(Size (Free))"
-            throw
-        }
-    }
-    foreach ($log in @(Get-ChildItem -LiteralPath $logRoot -Filter '*.log' -File -Force)) {
-        if ($TestRoot -or $PreviewFolder) { break }
-        if ($log.BaseName -notmatch '^\d{4}-\d{2}-\d{2}$' -or
-            ($log.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
-        $logDate = [datetime]::MinValue
-        if ([datetime]::TryParseExact($log.BaseName, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture,
-                [Globalization.DateTimeStyles]::None, [ref]$logDate) -and
-            $logDate -lt (Get-Date).Date.AddDays(-29) -and $log.LastWriteTimeUtc -lt $hour) {
-            if ($WhatIf) { Log 'WHATIF' "expired log $($log.FullName) | $(Size $log.Length)" }
-            else {
-                try {
-                    $length = $log.Length
-                    Remove-Item -LiteralPath $log.FullName
-                    Log 'REMOVED' "expired log $($log.FullName) | $(Size $length)"
-                } catch { Skip $log.FullName $_.Exception.Message }
-            }
-        }
-    }
-    $freeAtGate = Free
-    $urgent = $freeAtGate -lt $urgentThreshold
-    $ignoreTarget = ($Force -or $Manual) -and $freeAtGate -ge $target
-    if ($TestRoot) { $ignoreTarget = $true }
-    if (-not $Force -and -not $Manual -and $freeAtGate -ge $threshold) {
-        Log 'OK' "$volumeLabel is at or above $(GiB $threshold). Free after: $(Size (Free))."
-        return
-    }
-    if (-not $priorityIds.Count) {
-        Log 'SKIP' 'No cleanup steps are enabled in the saved priorities.'
-        if ($WhatIf) { Write-PreviewSummary }
-        Log 'INFO' "$volumeLabel free after run: $(Size (Free))"
-        return
-    }
+
+function Initialize-DiskJanitorNative {
     if (-not ('DiskJanitor.Native' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -1142,14 +1043,31 @@ namespace DiskJanitor {
         }
 
         public static SafeFileHandle HoldDirectory(string path, out string identity) {
+            return HoldDirectoryCore(path, false, out identity);
+        }
+
+        public static SafeFileHandle HoldDataVolume(string path, out string identity) {
+            if (path.Length != 3 || path[1] != ':' || path[2] != '\\')
+                throw new IOException("expected an absolute volume root");
+            return HoldDirectoryCore(path, true, out identity);
+        }
+
+        public static string VolumeSerial(SafeFileHandle handle) {
+            FileInfo info;
+            if (!GetFileInformationByHandle(handle, out info)) throw new IOException("cannot verify volume: " + Failure());
+            return info.Volume.ToString("x8");
+        }
+
+        static SafeFileHandle HoldDirectoryCore(string path, bool volumeRoot, out string identity) {
             // Keep the selected directory open without delete sharing until this step finishes.
             var handle = CreateFile(@"\\?\" + path, 0x81, 3, IntPtr.Zero,
                 3, openReparsePointAndDirectory, IntPtr.Zero);
             try {
                 if (handle.IsInvalid) throw new IOException("cannot open cleanup folder: " + Failure());
                 FileInfo info;
+                uint protectedAttributes = volumeRoot ? readOnlySystemReparseOffline & ~4u : readOnlySystemReparseOffline;
                 if (!MatchesPath(handle, path) || !GetFileInformationByHandle(handle, out info) ||
-                    (info.Attributes & (readOnlySystemReparseOffline | 16)) != 16 ||
+                    (info.Attributes & (protectedAttributes | 16)) != 16 ||
                     (info.IndexHigh == 0 && info.IndexLow == 0))
                     throw new IOException("cannot verify regular cleanup folder");
 
@@ -1168,6 +1086,18 @@ namespace DiskJanitor {
         }
 
         public static string Check(string path, long cutoff, long written, long length, bool delete, bool updatedDirectory) {
+            string ignored;
+            return CheckCore(path, cutoff, written, length, delete, updatedDirectory, null, null, out ignored);
+        }
+
+        public static string CheckDataFile(string path, long cutoff, long written, long length, bool delete,
+            string expectedVolume, string expectedIdentity, out string identity) {
+            return CheckCore(path, cutoff, written, length, delete, false, expectedVolume, expectedIdentity, out identity);
+        }
+
+        static string CheckCore(string path, long cutoff, long written, long length, bool delete, bool updatedDirectory,
+            string expectedVolume, string expectedIdentity, out string identity) {
+            identity = null;
             const uint deleteAndReadAttributes = 0x10080;
             using (var handle = CreateFile(@"\\?\" + path, deleteAndReadAttributes, 0, IntPtr.Zero,
                     3, openReparsePointAndDirectory, IntPtr.Zero)) {
@@ -1185,6 +1115,16 @@ namespace DiskJanitor {
                     return "newer than the applicable age limit";
                 if (modified != written || (!directory && Combine(info.SizeHigh, info.SizeLow) != length))
                     return "item changed since inventory";
+                if (expectedVolume != null) {
+                    if (directory || (info.IndexHigh == 0 && info.IndexLow == 0))
+                        return "cannot verify data-drive file identity";
+                    if (!String.Equals(info.Volume.ToString("x8"), expectedVolume, StringComparison.Ordinal))
+                        return "data-drive volume changed";
+                    identity = info.Volume.ToString("x8") + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8") +
+                        info.CreatedHigh.ToString("x8") + info.CreatedLow.ToString("x8");
+                    if (!String.IsNullOrEmpty(expectedIdentity) && !String.Equals(identity, expectedIdentity, StringComparison.Ordinal))
+                        return "file replaced since approval";
+                }
                 byte markForDeletion = 1;
                 if (delete && !SetFileInformationByHandle(handle, 4, ref markForDeletion, 1))
                     return "cannot remove item: " + Failure();
@@ -1207,6 +1147,132 @@ namespace DiskJanitor {
 }
 '@
     }
+}
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Run from a non-elevated PowerShell session.'
+}
+if ($ExpectedThresholds -and (-not $Manual -or $ExpectedThresholds -notmatch '^\d+:\d+:\d+$')) {
+    throw 'ExpectedThresholds requires manual mode and three whole GiB values.'
+}
+if ($ExpectedPriorities -and (-not $Manual -or $ExpectedPriorities -cnotmatch '\A(?:[a-z-]+(?:,[a-z-]+)*|sha256:[0-9a-f]{64})\z')) {
+    throw 'ExpectedPriorities requires manual mode and a list of cleanup step IDs.'
+}
+if ($Manual -and ($Scheduled -or $Force -or $TestRoot)) {
+    throw 'Use -Manual by itself or with -WhatIf.'
+}
+if ($PreviewFolder -and (-not $Manual -or -not $WhatIf -or $ExpectedThresholds -or $ExpectedPriorities)) {
+    throw 'PreviewFolder requires an isolated manual dry run.'
+}
+if (($DescribeDataDrive -or $PreviewDataDrive) -and
+    ($Manual -or $Scheduled -or $Force -or $TestRoot -or $PreviewFolder -or ($DescribeDataDrive -and $PreviewDataDrive))) {
+    throw 'Use DescribeDataDrive or PreviewDataDrive as a separate read-only operation.'
+}
+if ($TestRoot) {
+    $TestRoot = [IO.Path]::GetFullPath($TestRoot).TrimEnd('\')
+    if (-not $Force -or $Scheduled -or [IO.Path]::GetDirectoryName($TestRoot) -ne $tempRoot -or
+        [IO.Path]::GetFileName($TestRoot) -notmatch '^dj-test-[a-z0-9-]+$' -or
+        -not [IO.Directory]::Exists($TestRoot) -or (Get-PathProblem $TestRoot)) {
+        throw 'TestRoot requires -Force and an existing direct dj-test-* child of this user Temp.'
+    }
+}
+$mutex = [Threading.Mutex]::new($false, ('Global\DiskJanitor-' + $identity.User.Value))
+$entered = $false
+$runScheduledDataDrive = $false
+try {
+    try { $entered = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $entered = $true }
+    if (-not $entered) { Write-Information 'SKIP Another DiskJanitor session is running.' -InformationAction Continue; return }
+    $installVolume = [IO.Path]::GetPathRoot($installRoot)
+    if ($installVolume -notmatch '^[A-Za-z]:\\$' -or [IO.DriveInfo]::new($installVolume).DriveType -ne 'Fixed') {
+        throw 'DiskJanitor must be installed on a local fixed drive.'
+    }
+    for ($ancestor = [IO.DirectoryInfo]::new($installRoot); $ancestor; $ancestor = $ancestor.Parent) {
+        if (-not $ancestor.Exists -or ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "DiskJanitor installation path is missing or redirected at $($ancestor.FullName)"
+        }
+    }
+    if ([IO.File]::GetAttributes($PSCommandPath) -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'The DiskJanitor script must be a regular file.'
+    }
+    $logDirectory = Get-Item -LiteralPath $logRoot -Force -ErrorAction SilentlyContinue
+    if ($logDirectory -and (-not $logDirectory.PSIsContainer -or
+            ($logDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+        throw "DiskJanitor log path is not a regular directory: $logRoot"
+    }
+    if (-not $logDirectory) { $null = [IO.Directory]::CreateDirectory($logRoot) }
+    $logPath = Join-Path $logRoot ((Get-Date -Format 'yyyy-MM-dd') + '.log')
+    if ([IO.File]::Exists($logPath) -and ([IO.File]::GetAttributes($logPath) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Log file is a reparse point at $logPath"
+    }
+    $runScheduledDataDrive = $Scheduled -and -not $TestRoot -and
+        [IO.File]::Exists((Join-Path $priorityRoot 'data-drive-cleanup.json'))
+    if ($DescribeDataDrive -or $PreviewDataDrive) {
+        . (Get-DataDriveModulePath)
+        if ($DescribeDataDrive) { New-DataDrivePlan $DescribeDataDrive }
+        else { Invoke-DataDriveCleanup -Preview -IgnoreTrigger }
+        return
+    }
+    $before = Free
+    Log 'INFO' "$volumeLabel free before: $(Size $before). Force=$Force WhatIf=$WhatIf Scheduled=$Scheduled Manual=$Manual"
+    $priorityIds = @('installer-temp')
+    if (-not $TestRoot -and -not $PreviewFolder) {
+        try {
+            $priorityIds = @(Read-CleanupPriority)
+            $priorityToken = Get-PriorityToken $priorityIds
+            if (($ExpectedPriorities -and -not [string]::Equals($ExpectedPriorities, $priorityToken, [StringComparison]::Ordinal)) -or
+                ($Manual -and $ExpectedThresholds -and -not $ExpectedPriorities -and -not [string]::Equals($priorityToken, ($defaultPriorityIds -join ','), [StringComparison]::Ordinal))) {
+                throw 'Cleanup priorities changed. Preview again from the updated DiskJanitor tab.'
+            }
+            $settings = Read-ThresholdConfiguration
+            if ($settings) {
+                $urgentThreshold = [long]$settings.urgentGiB * 1GB
+                $threshold = [long]$settings.preventiveGiB * 1GB
+                $target = [long]$settings.targetGiB * 1GB
+            }
+            if ($ExpectedThresholds -and $ExpectedThresholds -ne ('{0}:{1}:{2}' -f
+                    ($urgentThreshold / 1GB), ($threshold / 1GB), ($target / 1GB))) {
+                throw 'Thresholds changed while starting DiskJanitor. Preview again using the current settings.'
+            }
+        } catch {
+            Log 'ERROR' "Settings rejected. $($_.Exception.Message)"
+            Log 'INFO' "$volumeLabel free after run: $(Size (Free))"
+            throw
+        }
+    }
+    foreach ($log in @(Get-ChildItem -LiteralPath $logRoot -Filter '*.log' -File -Force)) {
+        if ($TestRoot -or $PreviewFolder) { break }
+        if ($log.BaseName -notmatch '^\d{4}-\d{2}-\d{2}$' -or
+            ($log.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        $logDate = [datetime]::MinValue
+        if ([datetime]::TryParseExact($log.BaseName, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::None, [ref]$logDate) -and
+            $logDate -lt (Get-Date).Date.AddDays(-29) -and $log.LastWriteTimeUtc -lt $hour) {
+            if ($WhatIf) { Log 'WHATIF' "expired log $($log.FullName) | $(Size $log.Length)" }
+            else {
+                try {
+                    $length = $log.Length
+                    Remove-Item -LiteralPath $log.FullName
+                    Log 'REMOVED' "expired log $($log.FullName) | $(Size $length)"
+                } catch { Skip $log.FullName $_.Exception.Message }
+            }
+        }
+    }
+    $freeAtGate = Free
+    $urgent = $freeAtGate -lt $urgentThreshold
+    $ignoreTarget = ($Force -or $Manual) -and $freeAtGate -ge $target
+    if ($TestRoot) { $ignoreTarget = $true }
+    if (-not $Force -and -not $Manual -and $freeAtGate -ge $threshold) {
+        Log 'OK' "$volumeLabel is at or above $(GiB $threshold). Free after: $(Size (Free))."
+        return
+    }
+    if (-not $priorityIds.Count) {
+        Log 'SKIP' 'No cleanup steps are enabled in the saved priorities.'
+        if ($WhatIf) { Write-PreviewSummary }
+        Log 'INFO' "$volumeLabel free after run: $(Size (Free))"
+        return
+    }
+    Initialize-DiskJanitorNative
     $deferralLabel = if ($Manual) { 'Manual cleanup' } else { 'Preventive cleanup' }
     $deferral = Get-CleanupDeferral -CheckWork
     if ($deferral) {
@@ -1290,6 +1356,15 @@ namespace DiskJanitor {
         }
     } finally { Pop-Location }
 } finally {
-    if ($entered) { $mutex.ReleaseMutex() }
-    $mutex.Dispose()
+    try {
+        if ($runScheduledDataDrive) {
+            try {
+                . (Get-DataDriveModulePath)
+                Invoke-DataDriveCleanup -Preview:$WhatIf
+            } catch { Log 'DATA' "D: cleanup skipped | $($_.Exception.Message)" }
+        }
+    } finally {
+        if ($entered) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
 }
