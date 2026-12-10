@@ -1,6 +1,7 @@
 #Requires -Version 5.1
+# DiskJanitor capability: ordered-cleanup-v1
 [CmdletBinding()]
-param([switch]$WhatIf, [switch]$Force, [switch]$Scheduled, [string]$TestRoot, [switch]$Manual, [string]$ExpectedThresholds)
+param([switch]$WhatIf, [switch]$Force, [switch]$Scheduled, [string]$TestRoot, [switch]$Manual, [string]$ExpectedThresholds, [string]$ExpectedPriorities)
 
 $ErrorActionPreference = 'Stop'
 $profileRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
@@ -25,6 +26,8 @@ $stepBudget = [TimeSpan]::FromMinutes(5)
 $runBudget = [TimeSpan]::FromMinutes(20)
 $statePath = Join-Path $installRoot 'state.json'
 $settingsPath = Join-Path $installRoot 'settings.json'
+$priorityRoot = Join-Path $localRoot 'DiskJanitor'
+$priorityPath = Join-Path $priorityRoot 'priorities.json'
 $hour = [DateTime]::UtcNow.AddHours(-1)
 $day = [DateTime]::UtcNow.AddDays(-1)
 $installerProcess = '^(setup|vs_installer.*|vs_setup.*|msiexec|devenv|visualstudiosetup.*)$'
@@ -53,6 +56,17 @@ $removedCount = 0
 $stepName = 'Startup'
 $showAll = $PSBoundParameters.ContainsKey('Verbose') -and [bool]$PSBoundParameters['Verbose']
 $runClock = [Diagnostics.Stopwatch]::StartNew()
+$cleanupSteps = @(
+    @{ Id = 'installer-temp'; Name = 'Installer Temp'; Run = { Clear-InstallerTemp } },
+    @{ Id = 'old-temp'; Name = 'Old Temp'; Run = { Clear-OldTemp } },
+    @{ Id = 'pip'; Name = 'pip'; Cache = $true; Run = { Clear-Pip } },
+    @{ Id = 'gradle'; Name = 'Gradle'; Cache = $true; Run = { Clear-Gradle } },
+    @{ Id = 'opam'; Name = 'opam'; Cache = $true; Run = { Clear-Opam } },
+    @{ Id = 'nuget'; Name = 'NuGet'; Cache = $true; Run = { Clear-NuGet } },
+    @{ Id = 'app-update-installers'; Name = 'App update installers'; Run = { Clear-AppInstaller } },
+    @{ Id = 'other-developer-caches'; Name = 'Other developer caches'; Cache = $true; LowOnly = $true; Run = { Clear-OtherCache } }
+)
+$defaultPriorityIds = @($cleanupSteps | ForEach-Object { $_.Id })
 
 function Test-UnderPath([string]$Path, [string]$Root) {
     $rootPath = [IO.Path]::GetFullPath($Root).TrimEnd('\')
@@ -66,7 +80,8 @@ function Get-PathProblem([string]$Path) {
         -not (Test-UnderPath $path $profileRoot) -or
         (Test-UnderPath $path $claudeTemp) -or
         (Test-UnderPath $path $localPrograms) -or
-        (Test-UnderPath $path $installRoot)) { return 'protected path' }
+        (Test-UnderPath $path $installRoot) -or
+        (Test-UnderPath $path $priorityRoot)) { return 'protected path' }
     $relative = $path.Substring($profileRoot.TrimEnd('\').Length).TrimStart('\')
     if (@($relative.Split('\') -match $protectedNames).Count -gt 0) { return 'protected path' }
     if ($path.Substring(3).Contains(':')) { return 'alternate data stream' }
@@ -680,6 +695,42 @@ function Write-GrowthReport {
     Log 'INFO' 'If you use StorageChronicle, compare your latest snapshots in Folder growth.'
 }
 
+function Read-CleanupPriority {
+    for ($directory = [IO.DirectoryInfo]::new($priorityRoot); $directory; $directory = $directory.Parent) {
+        try { $entry = Get-Item -LiteralPath $directory.FullName -Force -ErrorAction Stop }
+        catch [System.Management.Automation.ItemNotFoundException] { continue }
+        if (-not $entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "DiskJanitor priorities directory is missing or redirected at $($directory.FullName)."
+        }
+    }
+    try { $item = Get-Item -LiteralPath $priorityPath -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return $defaultPriorityIds }
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'DiskJanitor priorities must be a regular file.'
+    }
+    $json = [IO.File]::ReadAllText($item.FullName)
+    # Windows PowerShell accepts single quotes in JSON. Enforce standard JSON string syntax.
+    $jsonString = '"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"'
+    $jsonArray = '\A[ \t\r\n]*\[[ \t\r\n]*' + $jsonString +
+        '(?:[ \t\r\n]*,[ \t\r\n]*' + $jsonString + ')*[ \t\r\n]*\][ \t\r\n]*\z'
+    if ($json -cnotmatch $jsonArray) { throw 'DiskJanitor priorities must be a JSON array of strings.' }
+    $parsed = ConvertFrom-Json -InputObject $json
+    $ids = @($parsed)
+    if ($ids.Count -ne $defaultPriorityIds.Count) {
+        throw 'DiskJanitor priorities must contain every cleanup step exactly once.'
+    }
+    $remaining = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($id in $defaultPriorityIds) { $null = $remaining.Add($id) }
+    foreach ($id in $ids) {
+        if ($id -isnot [string] -or -not $remaining.Remove($id)) { throw 'Unknown or repeated DiskJanitor cleanup step.' }
+    }
+    return $ids
+}
+
+function Get-OrderedCleanupStep([string[]]$Ids) {
+    foreach ($id in $Ids) { $cleanupSteps | Where-Object { [string]::Equals($_.Id, $id, [StringComparison]::Ordinal) } }
+}
+
 function Read-ThresholdConfiguration {
     try { $item = Get-Item -LiteralPath $settingsPath -Force -ErrorAction Stop }
     catch [System.Management.Automation.ItemNotFoundException] { return }
@@ -819,6 +870,9 @@ if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Pri
 if ($ExpectedThresholds -and (-not $Manual -or $ExpectedThresholds -notmatch '^\d+:\d+:\d+$')) {
     throw 'ExpectedThresholds requires manual mode and three whole GiB values.'
 }
+if ($ExpectedPriorities -and (-not $Manual -or $ExpectedPriorities -cnotmatch '^[a-z-]+(,[a-z-]+)*$')) {
+    throw 'ExpectedPriorities requires manual mode and a list of cleanup step IDs.'
+}
 if ($Manual -and ($Scheduled -or $Force -or $TestRoot)) {
     throw 'Use -Manual by itself or with -WhatIf.'
 }
@@ -859,8 +913,15 @@ try {
     }
     $before = Free
     Log 'INFO' "$volumeLabel free before: $(Size $before). Force=$Force WhatIf=$WhatIf Scheduled=$Scheduled Manual=$Manual"
+    $priorityIds = @('installer-temp')
     if (-not $TestRoot) {
         try {
+            $priorityIds = @(Read-CleanupPriority)
+            $priorityToken = $priorityIds -join ','
+            if (($ExpectedPriorities -and -not [string]::Equals($ExpectedPriorities, $priorityToken, [StringComparison]::Ordinal)) -or
+                ($Manual -and $ExpectedThresholds -and -not $ExpectedPriorities -and -not [string]::Equals($priorityToken, ($defaultPriorityIds -join ','), [StringComparison]::Ordinal))) {
+                throw 'Cleanup priorities changed. Preview again from the updated DiskJanitor tab.'
+            }
             $settings = Read-ThresholdConfiguration
             if ($settings) {
                 $urgentThreshold = [long]$settings.urgentGiB * 1GB
@@ -1006,17 +1067,8 @@ namespace DiskJanitor {
         elseif ($urgent) { Log 'INFO' "Urgent cleanup started below $(GiB $urgentThreshold)." }
         elseif ($WhatIf -and $Force) { Log 'INFO' 'Forced dry run started. Preventive deferrals are bypassed for preview only.' }
         else { Log 'INFO' 'Preventive cleanup started on AC power after at least 10 minutes of idle time.' }
-        $steps = @(
-            @{ Name = 'Installer Temp'; Run = { Clear-InstallerTemp } },
-            @{ Name = 'Old Temp'; Run = { Clear-OldTemp } },
-            @{ Name = 'pip'; Cache = $true; Run = { Clear-Pip } },
-            @{ Name = 'Gradle'; Cache = $true; Run = { Clear-Gradle } },
-            @{ Name = 'opam'; Cache = $true; Run = { Clear-Opam } },
-            @{ Name = 'NuGet'; Cache = $true; Run = { Clear-NuGet } },
-            @{ Name = 'App update installers'; Run = { Clear-AppInstaller } },
-            @{ Name = 'Other developer caches'; Cache = $true; LowOnly = $true; Run = { Clear-OtherCache } }
-        )
-        if ($TestRoot) { $steps = @($steps[0]) }
+        $steps = @(Get-OrderedCleanupStep $priorityIds)
+        Log 'INFO' ("Cleanup order: {0}" -f (($steps | ForEach-Object { $_.Name }) -join ' > '))
         $cacheState = if ($TestRoot) { @{} } else { Read-CooldownState }
         if ($Force) { Log 'INFO' 'Force ignores cache cooldowns.' }
         $reached = $false

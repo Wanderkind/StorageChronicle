@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -20,6 +21,10 @@ public partial class DiskJanitorTab : UserControl
         @"^\[[^\]\r\n]+\] WHATIF (?<count>[0-9]+) candidates totaling (?<bytes>[0-9]+) bytes \([^\r\n]+\)\.\r?$",
         RegexOptions.Multiline);
     private readonly DispatcherTimer _refreshTimer = new() { Interval = TimeSpan.FromSeconds(30) };
+    private readonly ObservableCollection<DiskJanitorPriority> _priorityOrder = [];
+    private string? _priorityDirectory;
+    private string? _savedPriorityToken;
+    private string? _previewPriorityToken;
     private DiskJanitorSettings? _savedSettings;
     private DiskJanitorSettings? _previewSettings;
     private string? _previewSummary;
@@ -27,10 +32,12 @@ public partial class DiskJanitorTab : UserControl
     private bool _refreshing;
     private bool _initialized;
     private bool _available;
+    private bool _supportsPriorities;
 
     public DiskJanitorTab()
     {
         InitializeComponent();
+        PriorityList.ItemsSource = _priorityOrder;
         _refreshTimer.Tick += async (_, _) => await RefreshLastRunAsync();
     }
 
@@ -44,6 +51,7 @@ public partial class DiskJanitorTab : UserControl
                 string localData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                 var registered = Registry.GetValue(RegistrationKey, "InstallDirectory", null) as string;
                 _janitorDirectory = DiskJanitorPaths.Resolve(localData, registered);
+                _priorityDirectory = DiskJanitorPaths.Resolve(localData);
                 _available = File.Exists(EnginePath);
                 if (_available)
                 {
@@ -55,11 +63,24 @@ public partial class DiskJanitorTab : UserControl
                 else
                     OperationText.Text = $"DiskJanitor is unavailable at {EnginePath}.";
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
             {
                 if (_available)
                     ShowSettings(DiskJanitorSettings.Default);
                 OperationText.Text = ex.Message;
+            }
+            if (_available)
+            {
+                try
+                {
+                    _supportsPriorities = EngineSupportsPriorities();
+                    LoadPriorityEditor();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _supportsPriorities = false;
+                    PriorityStatusText.Text = ex.Message;
+                }
             }
             UpdateButtons();
         }
@@ -100,8 +121,11 @@ public partial class DiskJanitorTab : UserControl
         bool saved = _savedSettings is not null && _savedSettings == inputs;
         UrgentInput.IsEnabled = PreventiveInput.IsEnabled = TargetInput.IsEnabled = editable;
         SaveButton.IsEnabled = editable && !saved;
-        PreviewButton.IsEnabled = editable && saved;
-        RunButton.IsEnabled = PreviewButton.IsEnabled && _previewSettings == inputs;
+        string priorityToken = DiskJanitorPriorities.Token(_priorityOrder);
+        PreviewButton.IsEnabled = editable && saved && (!_supportsPriorities || _savedPriorityToken == priorityToken);
+        RunButton.IsEnabled = PreviewButton.IsEnabled && _previewSettings == inputs &&
+            (!_supportsPriorities || _previewPriorityToken == priorityToken);
+        UpdatePriorityButtons();
     }
 
     private void Save_Click(object sender, RoutedEventArgs e)
@@ -118,6 +142,105 @@ public partial class DiskJanitorTab : UserControl
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
             OperationText.Text = ex.Message;
+        }
+        UpdateButtons();
+    }
+
+    private bool EngineSupportsPriorities() =>
+        File.ReadLines(EnginePath).Take(8).Contains("# DiskJanitor capability: ordered-cleanup-v1", StringComparer.Ordinal);
+
+    private void LoadPriorityEditor()
+    {
+        _savedPriorityToken = null;
+        if (!_supportsPriorities)
+        {
+            ShowPriorityOrder(DiskJanitorPriorities.Defaults);
+            PriorityStatusText.Text = "Update the DiskJanitor engine to edit cleanup priorities.";
+            return;
+        }
+
+        try { ApplySavedOrder(DiskJanitorPriorities.Read(_priorityDirectory!)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            ShowPriorityOrder(DiskJanitorPriorities.Defaults);
+            PriorityStatusText.Text = ex.Message;
+        }
+    }
+
+    private void UpdatePriorityButtons()
+    {
+        bool editable = _available && !_busy && _supportsPriorities;
+        int selected = PriorityList.SelectedIndex;
+        PriorityList.IsEnabled = editable;
+        MovePriorityUpButton.IsEnabled = editable && selected > 0;
+        MovePriorityDownButton.IsEnabled = editable && selected >= 0 && selected < _priorityOrder.Count - 1;
+        RestorePriorityButton.IsEnabled = editable && !_priorityOrder.SequenceEqual(DiskJanitorPriorities.Defaults);
+        SavePriorityButton.IsEnabled = editable && _savedPriorityToken != DiskJanitorPriorities.Token(_priorityOrder);
+    }
+
+    private void ShowPriorityOrder(IEnumerable<DiskJanitorPriority> order)
+    {
+        _priorityOrder.Clear();
+        foreach (var step in order)
+            _priorityOrder.Add(step);
+        PriorityList.SelectedIndex = 0;
+    }
+
+    private void ApplySavedOrder(DiskJanitorPriority[] order)
+    {
+        _savedPriorityToken = DiskJanitorPriorities.Token(order);
+        ShowPriorityOrder(order);
+        PriorityStatusText.Text = "Steps run from top to bottom.";
+    }
+
+    private void Priority_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdatePriorityButtons();
+
+    private void MovePriorityUp_Click(object sender, RoutedEventArgs e) => MovePriority(-1);
+
+    private void MovePriorityDown_Click(object sender, RoutedEventArgs e) => MovePriority(1);
+
+    private void MovePriority(int offset)
+    {
+        int from = PriorityList.SelectedIndex;
+        int to = from + offset;
+        if (from < 0 || to < 0 || to >= _priorityOrder.Count)
+            return;
+        _priorityOrder.Move(from, to);
+        PriorityList.SelectedIndex = to;
+        PriorityList.ScrollIntoView(_priorityOrder[to]);
+        PriorityEdited();
+    }
+
+    private void RestorePriority_Click(object sender, RoutedEventArgs e)
+    {
+        ShowPriorityOrder(DiskJanitorPriorities.Defaults);
+        PriorityEdited();
+    }
+
+    private void PriorityEdited()
+    {
+        _previewPriorityToken = null;
+        OutputBox.Clear();
+        OperationText.Text = "Preview cleanup with the saved order.";
+        PriorityStatusText.Text = DiskJanitorPriorities.Token(_priorityOrder) == _savedPriorityToken
+            ? "Steps run from top to bottom."
+            : "Save the new order to apply it.";
+        UpdateButtons();
+    }
+
+    private void SavePriority_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            DiskJanitorPriorities.Save(_priorityDirectory!, _priorityOrder);
+            _savedPriorityToken = DiskJanitorPriorities.Token(_priorityOrder);
+            _previewPriorityToken = null;
+            OutputBox.Clear();
+            PriorityStatusText.Text = "Cleanup order saved. It applies on the next run.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            PriorityStatusText.Text = ex.Message;
         }
         UpdateButtons();
     }
@@ -173,7 +296,7 @@ public partial class DiskJanitorTab : UserControl
 
     private async void Run_Click(object sender, RoutedEventArgs e)
     {
-        if (_previewSettings is null)
+        if (_previewSettings is null || (_supportsPriorities && _previewPriorityToken is null))
             return;
 
         string message = $"The preview found {_previewSummary}. DiskJanitor will scan again and permanently delete eligible items, including any that became eligible after the preview.";
@@ -189,22 +312,46 @@ public partial class DiskJanitorTab : UserControl
             return;
         _busy = true;
         var previewedSettings = _previewSettings;
+        var previewedPriorities = _previewPriorityToken;
         _previewSettings = null;
+        _previewPriorityToken = null;
         UpdateButtons();
         OutputBox.Clear();
         OperationText.Text = preview ? "Scanning for eligible cleanup items…" : "DiskJanitor is running…";
         try
         {
+            EnsureEnginePath();
+            bool supportsPriorities = EngineSupportsPriorities();
+            if (supportsPriorities != _supportsPriorities)
+            {
+                _supportsPriorities = supportsPriorities;
+                LoadPriorityEditor();
+                OperationText.Text = "DiskJanitor was updated. Preview again.";
+                return;
+            }
+
             var currentSettings = DiskJanitorSettings.Read(JanitorDirectory);
-            if (currentSettings != _savedSettings || (!preview && currentSettings != previewedSettings))
+            DiskJanitorPriority[]? currentOrder = null;
+            try { if (_supportsPriorities) currentOrder = DiskJanitorPriorities.Read(_priorityDirectory!); }
+            catch (InvalidDataException ex)
+            {
+                _savedPriorityToken = null;
+                ShowPriorityOrder(DiskJanitorPriorities.Defaults);
+                PriorityStatusText.Text = ex.Message;
+                OperationText.Text = "Save a valid cleanup order before running DiskJanitor.";
+                return;
+            }
+            string? currentOrderToken = currentOrder is null ? null : DiskJanitorPriorities.Token(currentOrder);
+            if (currentSettings != _savedSettings || _savedPriorityToken != currentOrderToken ||
+                (!preview && (currentSettings != previewedSettings || currentOrderToken != previewedPriorities)))
             {
                 _savedSettings = currentSettings;
                 ShowSettings(currentSettings);
+                if (currentOrder is not null) ApplySavedOrder(currentOrder);
                 OperationText.Text = "Settings changed. Preview again using the current settings.";
                 return;
             }
 
-            EnsureEnginePath();
             var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
             {
                 UseShellExecute = false,
@@ -219,6 +366,11 @@ public partial class DiskJanitorTab : UserControl
             start.ArgumentList.Add("-ExpectedThresholds");
             start.ArgumentList.Add(FormattableString.Invariant(
                 $"{currentSettings.UrgentGiB}:{currentSettings.PreventiveGiB}:{currentSettings.TargetGiB}"));
+            if (currentOrderToken is not null)
+            {
+                start.ArgumentList.Add("-ExpectedPriorities");
+                start.ArgumentList.Add(currentOrderToken);
+            }
             if (preview)
                 start.ArgumentList.Add("-WhatIf");
 
@@ -250,11 +402,12 @@ public partial class DiskJanitorTab : UserControl
                 {
                     _previewSummary = $"{count:N0} eligible items totaling {FormatGiB(bytes)}";
                     _previewSettings = currentSettings;
+                    _previewPriorityToken = currentOrderToken;
                     OperationText.Text = $"Preview found {_previewSummary}.";
                 }
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or System.ComponentModel.Win32Exception)
         {
             OperationText.Text = ex.Message;
         }

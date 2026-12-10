@@ -7,6 +7,7 @@
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
         <GroupBox Header="Free-space thresholds (GiB)" Padding="10" Margin="0,0,0,12">
@@ -40,7 +41,26 @@
             </Grid>
         </GroupBox>
 
-        <GroupBox Grid.Row="1" Header="Last completed run" Padding="10" Margin="0,0,0,12">
+        <Expander Grid.Row="1" x:Name="PriorityExpander" Header="Cleanup priorities" Margin="0,0,0,12">
+            <DockPanel Margin="12,6,0,0" LastChildFill="True">
+                <TextBlock DockPanel.Dock="Bottom" x:Name="PriorityStatusText" Margin="0,6,0,0" Foreground="DimGray"
+                           Text="Steps run from top to bottom. Save the order to apply it." TextWrapping="Wrap"/>
+                <StackPanel DockPanel.Dock="Right" Margin="10,0,0,0">
+                    <Button x:Name="MovePriorityUpButton" Content="Move up" Padding="12,3" Margin="0,0,0,4"
+                            Click="MovePriorityUp_Click" IsEnabled="False"/>
+                    <Button x:Name="MovePriorityDownButton" Content="Move down" Padding="12,3" Margin="0,0,0,4"
+                            Click="MovePriorityDown_Click" IsEnabled="False"/>
+                    <Button x:Name="RestorePriorityButton" Content="Restore default" Padding="12,3" Margin="0,0,0,4"
+                            Click="RestorePriority_Click" IsEnabled="False"/>
+                    <Button x:Name="SavePriorityButton" Content="Save order" Padding="12,3"
+                            Click="SavePriority_Click" IsEnabled="False"/>
+                </StackPanel>
+                <ListBox x:Name="PriorityList" DisplayMemberPath="Label" SelectionChanged="Priority_SelectionChanged"
+                         AutomationProperties.Name="Cleanup priority order"/>
+            </DockPanel>
+        </Expander>
+
+        <GroupBox Grid.Row="2" Header="Last completed run" Padding="10" Margin="0,0,0,12">
             <DockPanel>
                 <Button DockPanel.Dock="Right" Content="Refresh" VerticalAlignment="Top" Padding="10,4"
                         Margin="12,0,0,0" Click="Refresh_Click"/>
@@ -51,7 +71,7 @@
             </DockPanel>
         </GroupBox>
 
-        <DockPanel Grid.Row="2" Margin="0,0,0,8">
+        <DockPanel Grid.Row="3" Margin="0,0,0,8">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top" Margin="12,0,0,0">
                 <Button x:Name="PreviewButton" Content="Preview cleanup" Padding="12,6"
                         Click="Preview_Click" IsEnabled="False"/>
@@ -66,7 +86,7 @@
             </StackPanel>
         </DockPanel>
 
-        <TextBox x:Name="OutputBox" Grid.Row="3" IsReadOnly="True" TextWrapping="Wrap"
+        <TextBox x:Name="OutputBox" Grid.Row="4" IsReadOnly="True" TextWrapping="Wrap"
                  VerticalScrollBarVisibility="Auto" Padding="9" FontFamily="Consolas" FontSize="12"
                  AutomationProperties.Name="DiskJanitor run output"/>
     </Grid>
