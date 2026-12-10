@@ -45,7 +45,16 @@
             <DockPanel Margin="12,6,0,0" LastChildFill="True">
                 <TextBlock DockPanel.Dock="Bottom" x:Name="PriorityStatusText" Margin="0,6,0,0" Foreground="DimGray"
                            Text="Steps run from top to bottom. Save the order to apply it." TextWrapping="Wrap"/>
+                <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                    <Label DockPanel.Dock="Left" Content="Available steps" Target="{Binding ElementName=AvailablePriorityChoice}"/>
+                    <Button DockPanel.Dock="Right" x:Name="AddPriorityButton" Content="Add step" Padding="12,3"
+                            Margin="8,0,0,0" Click="AddPriority_Click" IsEnabled="False"/>
+                    <ComboBox x:Name="AvailablePriorityChoice" DisplayMemberPath="Label"
+                              SelectionChanged="Priority_SelectionChanged" IsEnabled="False"/>
+                </DockPanel>
                 <StackPanel DockPanel.Dock="Right" Margin="10,0,0,0">
+                    <Button x:Name="RemovePriorityButton" Content="Remove step" Padding="12,3" Margin="0,0,0,4"
+                            Click="RemovePriority_Click" IsEnabled="False"/>
                     <Button x:Name="MovePriorityUpButton" Content="Move up" Padding="12,3" Margin="0,0,0,4"
                             Click="MovePriorityUp_Click" IsEnabled="False"/>
                     <Button x:Name="MovePriorityDownButton" Content="Move down" Padding="12,3" Margin="0,0,0,4"

@@ -1,5 +1,6 @@
 #Requires -Version 5.1
 # DiskJanitor capability: ordered-cleanup-v1
+# DiskJanitor capability: selected-cleanup-v1
 [CmdletBinding()]
 param([switch]$WhatIf, [switch]$Force, [switch]$Scheduled, [string]$TestRoot, [switch]$Manual, [string]$ExpectedThresholds, [string]$ExpectedPriorities)
 
@@ -713,11 +714,12 @@ function Read-CleanupPriority {
     $jsonString = '"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"'
     $jsonArray = '\A[ \t\r\n]*\[[ \t\r\n]*' + $jsonString +
         '(?:[ \t\r\n]*,[ \t\r\n]*' + $jsonString + ')*[ \t\r\n]*\][ \t\r\n]*\z'
+    if ($json -cmatch '\A[ \t\r\n]*\[[ \t\r\n]*\][ \t\r\n]*\z') { return }
     if ($json -cnotmatch $jsonArray) { throw 'DiskJanitor priorities must be a JSON array of strings.' }
     $parsed = ConvertFrom-Json -InputObject $json
     $ids = @($parsed)
-    if ($ids.Count -ne $defaultPriorityIds.Count) {
-        throw 'DiskJanitor priorities must contain every cleanup step exactly once.'
+    if ($ids.Count -gt $defaultPriorityIds.Count) {
+        throw 'DiskJanitor priorities contain too many cleanup steps.'
     }
     $remaining = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($id in $defaultPriorityIds) { $null = $remaining.Add($id) }
@@ -917,7 +919,7 @@ try {
     if (-not $TestRoot) {
         try {
             $priorityIds = @(Read-CleanupPriority)
-            $priorityToken = $priorityIds -join ','
+            $priorityToken = if ($priorityIds.Count) { $priorityIds -join ',' } else { 'none' }
             if (($ExpectedPriorities -and -not [string]::Equals($ExpectedPriorities, $priorityToken, [StringComparison]::Ordinal)) -or
                 ($Manual -and $ExpectedThresholds -and -not $ExpectedPriorities -and -not [string]::Equals($priorityToken, ($defaultPriorityIds -join ','), [StringComparison]::Ordinal))) {
                 throw 'Cleanup priorities changed. Preview again from the updated DiskJanitor tab.'
@@ -962,6 +964,12 @@ try {
     if ($TestRoot) { $ignoreTarget = $true }
     if (-not $Force -and -not $Manual -and $freeAtGate -ge $threshold) {
         Log 'OK' "$volumeLabel is at or above $(GiB $threshold). Free after: $(Size (Free))."
+        return
+    }
+    if (-not $priorityIds.Count) {
+        Log 'SKIP' 'No cleanup steps are enabled in the saved priorities.'
+        if ($WhatIf) { Write-PreviewSummary }
+        Log 'INFO' "$volumeLabel free after run: $(Size (Free))"
         return
     }
     if (-not ('DiskJanitor.Native' -as [type])) {

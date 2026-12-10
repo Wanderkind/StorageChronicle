@@ -35,17 +35,39 @@ public sealed class DiskJanitorPriorityTests
     }
 
     [Fact]
-    public void RejectsMissingDuplicateAndUnknownSteps()
+    public void KeepsOnlySelectedStepsAndAllowsDisablingAll()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        string path = Path.Combine(root.FullName, "priorities.json");
+        try
+        {
+            var selected = new[] { DiskJanitorPriorities.Defaults[5], DiskJanitorPriorities.Defaults[1] };
+            DiskJanitorPriorities.Save(root.FullName, selected);
+            Assert.Equal(selected, DiskJanitorPriorities.Read(root.FullName));
+            DiskJanitorPriorities.Save(root.FullName, []);
+            Assert.Empty(DiskJanitorPriorities.Read(root.FullName));
+            Assert.Equal("none", DiskJanitorPriorities.Token(DiskJanitorPriorities.Read(root.FullName)));
+        }
+        finally
+        {
+            File.Delete(path);
+            root.Delete();
+        }
+    }
+
+    [Fact]
+    public void RejectsDuplicateAndUnknownSteps()
     {
         var root = Directory.CreateTempSubdirectory();
         string path = Path.Combine(root.FullName, "priorities.json");
         try
         {
             var defaults = DiskJanitorPriorities.Defaults;
-            Assert.Throws<ArgumentException>(() => DiskJanitorPriorities.Save(root.FullName, defaults.Skip(1)));
             Assert.Throws<ArgumentException>(() => DiskJanitorPriorities.Save(root.FullName, defaults.Skip(1).Append(defaults[1])));
             File.WriteAllText(path,
                 """["installer-temp","old-temp","pip","gradle","opam","nuget","app-update-installers","other-folder"]""");
+            Assert.Throws<InvalidDataException>(() => DiskJanitorPriorities.Read(root.FullName));
+            File.WriteAllText(path, "null");
             Assert.Throws<InvalidDataException>(() => DiskJanitorPriorities.Read(root.FullName));
         }
         finally

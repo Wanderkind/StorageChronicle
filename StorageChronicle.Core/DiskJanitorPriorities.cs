@@ -21,7 +21,11 @@ public static class DiskJanitorPriorities
         new("other-developer-caches", "Other developer caches")
     ]);
 
-    public static string Token(IEnumerable<DiskJanitorPriority> order) => string.Join(',', order.Select(step => step.Id));
+    public static string Token(IEnumerable<DiskJanitorPriority> order)
+    {
+        string token = string.Join(',', order.Select(step => step.Id));
+        return token.Length == 0 ? "none" : token;
+    }
 
     public static DiskJanitorPriority[] Read(string directory)
     {
@@ -29,7 +33,8 @@ public static class DiskJanitorPriorities
         try
         {
             using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            return ResolveOrder(JsonSerializer.Deserialize<string[]>(stream) ?? []);
+            return ResolveOrder(JsonSerializer.Deserialize<string[]>(stream)
+                ?? throw new JsonException("Expected cleanup priorities as a JSON array."));
         }
         catch (FileNotFoundException)
         {
@@ -57,8 +62,8 @@ public static class DiskJanitorPriorities
 
     private static DiskJanitorPriority[] ResolveOrder(string[] ids)
     {
-        if (ids.Length != Defaults.Count || ids.Distinct(StringComparer.Ordinal).Count() != ids.Length)
-            throw new ArgumentException("Include each cleanup step once.");
+        if (ids.Length > Defaults.Count || ids.Distinct(StringComparer.Ordinal).Count() != ids.Length)
+            throw new ArgumentException("Include each enabled cleanup step only once.");
 
         return ids.Select(id => Defaults.FirstOrDefault(step => step.Id == id)
             ?? throw new ArgumentException("Unknown cleanup step in the saved order.")).ToArray();

@@ -33,6 +33,7 @@ public partial class DiskJanitorTab : UserControl
     private bool _initialized;
     private bool _available;
     private bool _supportsPriorities;
+    private bool _supportsStepSelection;
 
     public DiskJanitorTab()
     {
@@ -73,12 +74,12 @@ public partial class DiskJanitorTab : UserControl
             {
                 try
                 {
-                    _supportsPriorities = EngineSupportsPriorities();
+                    (_supportsPriorities, _supportsStepSelection) = ReadEngineCapabilities();
                     LoadPriorityEditor();
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    _supportsPriorities = false;
+                    _supportsPriorities = _supportsStepSelection = false;
                     PriorityStatusText.Text = ex.Message;
                 }
             }
@@ -146,8 +147,20 @@ public partial class DiskJanitorTab : UserControl
         UpdateButtons();
     }
 
-    private bool EngineSupportsPriorities() =>
-        File.ReadLines(EnginePath).Take(8).Contains("# DiskJanitor capability: ordered-cleanup-v1", StringComparer.Ordinal);
+    private (bool Order, bool Selection) ReadEngineCapabilities()
+    {
+        var header = File.ReadLines(EnginePath).Take(8).ToArray();
+        return (header.Contains("# DiskJanitor capability: ordered-cleanup-v1", StringComparer.Ordinal),
+                header.Contains("# DiskJanitor capability: selected-cleanup-v1", StringComparer.Ordinal));
+    }
+
+    private DiskJanitorPriority[] ReadSupportedOrder()
+    {
+        var order = DiskJanitorPriorities.Read(_priorityDirectory!);
+        if (!_supportsStepSelection && order.Length != DiskJanitorPriorities.Defaults.Count)
+            throw new InvalidDataException("Update the DiskJanitor engine to use an order with disabled steps.");
+        return order;
+    }
 
     private void LoadPriorityEditor()
     {
@@ -159,7 +172,7 @@ public partial class DiskJanitorTab : UserControl
             return;
         }
 
-        try { ApplySavedOrder(DiskJanitorPriorities.Read(_priorityDirectory!)); }
+        try { ApplySavedOrder(ReadSupportedOrder()); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             ShowPriorityOrder(DiskJanitorPriorities.Defaults);
@@ -172,10 +185,16 @@ public partial class DiskJanitorTab : UserControl
         bool editable = _available && !_busy && _supportsPriorities;
         int selected = PriorityList.SelectedIndex;
         PriorityList.IsEnabled = editable;
+        bool canSelect = editable && _supportsStepSelection;
+        RemovePriorityButton.IsEnabled = canSelect && selected >= 0;
+        AvailablePriorityChoice.IsEnabled = canSelect && AvailablePriorityChoice.Items.Count > 0;
+        AddPriorityButton.IsEnabled = AvailablePriorityChoice.IsEnabled && AvailablePriorityChoice.SelectedItem is DiskJanitorPriority;
         MovePriorityUpButton.IsEnabled = editable && selected > 0;
         MovePriorityDownButton.IsEnabled = editable && selected >= 0 && selected < _priorityOrder.Count - 1;
         RestorePriorityButton.IsEnabled = editable && !_priorityOrder.SequenceEqual(DiskJanitorPriorities.Defaults);
-        SavePriorityButton.IsEnabled = editable && _savedPriorityToken != DiskJanitorPriorities.Token(_priorityOrder);
+        SavePriorityButton.IsEnabled = editable &&
+            (_supportsStepSelection || _priorityOrder.Count == DiskJanitorPriorities.Defaults.Count) &&
+            _savedPriorityToken != DiskJanitorPriorities.Token(_priorityOrder);
     }
 
     private void ShowPriorityOrder(IEnumerable<DiskJanitorPriority> order)
@@ -183,14 +202,22 @@ public partial class DiskJanitorTab : UserControl
         _priorityOrder.Clear();
         foreach (var step in order)
             _priorityOrder.Add(step);
-        PriorityList.SelectedIndex = 0;
+        PriorityList.SelectedIndex = _priorityOrder.Count > 0 ? 0 : -1;
+        RefreshAvailableSteps();
+    }
+
+    private void RefreshAvailableSteps(DiskJanitorPriority? select = null)
+    {
+        var available = DiskJanitorPriorities.Defaults.Except(_priorityOrder).ToArray();
+        AvailablePriorityChoice.ItemsSource = available;
+        AvailablePriorityChoice.SelectedItem = select ?? available.FirstOrDefault();
     }
 
     private void ApplySavedOrder(DiskJanitorPriority[] order)
     {
         _savedPriorityToken = DiskJanitorPriorities.Token(order);
         ShowPriorityOrder(order);
-        PriorityStatusText.Text = "Steps run from top to bottom.";
+        PriorityStatusText.Text = order.Length == 0 ? "All cleanup steps are disabled." : "Steps run from top to bottom.";
     }
 
     private void Priority_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdatePriorityButtons();
@@ -211,6 +238,29 @@ public partial class DiskJanitorTab : UserControl
         PriorityEdited();
     }
 
+    private void AddPriority_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_supportsStepSelection || AvailablePriorityChoice.SelectedItem is not DiskJanitorPriority step)
+            return;
+        _priorityOrder.Add(step);
+        PriorityList.SelectedItem = step;
+        PriorityList.ScrollIntoView(step);
+        RefreshAvailableSteps();
+        PriorityEdited();
+    }
+
+    private void RemovePriority_Click(object sender, RoutedEventArgs e)
+    {
+        int index = PriorityList.SelectedIndex;
+        if (!_supportsStepSelection || index < 0)
+            return;
+        var step = _priorityOrder[index];
+        _priorityOrder.RemoveAt(index);
+        PriorityList.SelectedIndex = Math.Min(index, _priorityOrder.Count - 1);
+        RefreshAvailableSteps(step);
+        PriorityEdited();
+    }
+
     private void RestorePriority_Click(object sender, RoutedEventArgs e)
     {
         ShowPriorityOrder(DiskJanitorPriorities.Defaults);
@@ -219,24 +269,33 @@ public partial class DiskJanitorTab : UserControl
 
     private void PriorityEdited()
     {
+        _previewSettings = null;
         _previewPriorityToken = null;
         OutputBox.Clear();
         OperationText.Text = "Preview cleanup with the saved order.";
         PriorityStatusText.Text = DiskJanitorPriorities.Token(_priorityOrder) == _savedPriorityToken
-            ? "Steps run from top to bottom."
+            ? (_priorityOrder.Count == 0 ? "All cleanup steps are disabled." : "Steps run from top to bottom.")
             : "Save the new order to apply it.";
         UpdateButtons();
     }
 
     private void SavePriority_Click(object sender, RoutedEventArgs e)
     {
+        _previewSettings = null;
+        _previewPriorityToken = null;
         try
         {
+            EnsureEnginePath();
+            (_supportsPriorities, _supportsStepSelection) = ReadEngineCapabilities();
+            if (!_supportsPriorities || (!_supportsStepSelection && _priorityOrder.Count != DiskJanitorPriorities.Defaults.Count))
+                throw new IOException("Update the DiskJanitor engine to save a list with disabled steps.");
+
             DiskJanitorPriorities.Save(_priorityDirectory!, _priorityOrder);
             _savedPriorityToken = DiskJanitorPriorities.Token(_priorityOrder);
-            _previewPriorityToken = null;
             OutputBox.Clear();
-            PriorityStatusText.Text = "Cleanup order saved. It applies on the next run.";
+            PriorityStatusText.Text = _priorityOrder.Count == 0
+                ? "Saved. All cleanup steps are disabled."
+                : "Cleanup order saved. It applies on the next run.";
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
@@ -321,10 +380,10 @@ public partial class DiskJanitorTab : UserControl
         try
         {
             EnsureEnginePath();
-            bool supportsPriorities = EngineSupportsPriorities();
-            if (supportsPriorities != _supportsPriorities)
+            var capabilities = ReadEngineCapabilities();
+            if (capabilities != (_supportsPriorities, _supportsStepSelection))
             {
-                _supportsPriorities = supportsPriorities;
+                (_supportsPriorities, _supportsStepSelection) = capabilities;
                 LoadPriorityEditor();
                 OperationText.Text = "DiskJanitor was updated. Preview again.";
                 return;
@@ -332,7 +391,7 @@ public partial class DiskJanitorTab : UserControl
 
             var currentSettings = DiskJanitorSettings.Read(JanitorDirectory);
             DiskJanitorPriority[]? currentOrder = null;
-            try { if (_supportsPriorities) currentOrder = DiskJanitorPriorities.Read(_priorityDirectory!); }
+            try { if (_supportsPriorities) currentOrder = ReadSupportedOrder(); }
             catch (InvalidDataException ex)
             {
                 _savedPriorityToken = null;
@@ -397,7 +456,9 @@ public partial class DiskJanitorTab : UserControl
                     !long.TryParse(summary.Groups["bytes"].Value, out long bytes))
                     OperationText.Text = "Could not confirm the preview. See the output below.";
                 else if (count == 0)
-                    OperationText.Text = "Preview finished. No eligible items found.";
+                    OperationText.Text = currentOrder?.Length == 0
+                        ? "Preview finished. No cleanup steps are enabled."
+                        : "Preview finished. No eligible items found.";
                 else
                 {
                     _previewSummary = $"{count:N0} eligible items totaling {FormatGiB(bytes)}";
