@@ -137,6 +137,24 @@ namespace DiskJanitorPlan {
             }
         }
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool GetVolumePathNamesForVolumeName(string volume, char[] names, uint size, out uint length);
+
+        // The current drive-letter mount of a volume identity, or null when it is not connected.
+        public static string MountFor(string volumeId) {
+            string guidPath = volumeId.Split('|')[0];
+            var buffer = new char[1024];
+            uint length;
+            if (!GetVolumePathNamesForVolumeName(guidPath, buffer, (uint)buffer.Length, out length)) return null;
+            foreach (string path in new string(buffer, 0, (int)length).Split(new[] { '\0' }, StringSplitOptions.RemoveEmptyEntries)) {
+                if (path.Length == 3 && path[1] == ':' && path[2] == '\\') {
+                    try { if (VolumeId(path) == volumeId) return path.ToUpperInvariant(); } catch (IOException) { }
+                    return null;
+                }
+            }
+            return null;
+        }
+
         public static string VolumeId(string root) {
             var name = new StringBuilder(64);
             if (!GetVolumeNameForVolumeMountPoint(root, name, (uint)name.Capacity))

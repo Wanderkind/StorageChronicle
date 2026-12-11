@@ -348,6 +348,53 @@ try {
         try { $null = Read-CleanupTransfer $reviewed.Directory (Get-CleanupSha256 ([IO.File]::ReadAllBytes($planPath))) } catch { $threw = $true }
         Assert-True $threw 'truncated plan is rejected'
     }
+    Check 'Pattern rules match file names only, honor depth and age, and keep the folder' {
+        $priorityRoot = Join-Path $root 'pattern-config'
+        $installRoot = Join-Path $root 'pattern-install'
+        function Log { }
+        . (Join-Path $EngineDirectory 'DataDriveCleanup.ps1')
+        $folder = Join-Path $root 'pattern'
+        $oldFile = New-Fixture $folder 'old.tmp'
+        $deep = New-Fixture $folder 'sub\deep.TMP'
+        $deeper = New-Fixture $folder 'sub\sub2\deeper.tmp'
+        $text = New-Fixture $folder 'keep.txt'
+        $recent = Join-Path $folder 'recent.tmp'
+        [IO.File]::WriteAllBytes($recent, [byte[]]::new(10))
+        $pattern = [pscustomobject]@{ name = '*.tmp'; recurse = $true; maxDepth = 1; olderThanDays = 2 }
+        $found = @(Get-DataPatternFiles $pattern ([IO.DirectoryInfo]::new($folder)) | ForEach-Object { $_.Item.FullName } | Sort-Object)
+        Assert-Equal (@($deep, $oldFile | Sort-Object) -join '|') ($found -join '|') 'depth, age and name filters'
+        Assert-True ([IO.Directory]::Exists($folder)) 'the selected folder is kept'
+        $shallow = @(Get-DataPatternFiles ([pscustomobject]@{ name = '*.tmp'; recurse = $false; maxDepth = 0; olderThanDays = 1 }) ([IO.DirectoryInfo]::new($folder)))
+        Assert-Equal 1 $shallow.Count 'without subfolders only the top level is searched'
+        Assert-True ($shallow[0].Cutoff -lt [datetime]::UtcNow.AddHours(-23)) 'age cutoff is at least one day'
+        foreach ($bad in @(
+            [pscustomobject]@{ name = 'sub\*.tmp'; recurse = $false; maxDepth = 0; olderThanDays = 2 },
+            [pscustomobject]@{ name = '*.[tT]mp'; recurse = $false; maxDepth = 0; olderThanDays = 2 },
+            [pscustomobject]@{ name = '*.tmp'; recurse = $true; maxDepth = 0; olderThanDays = 2 },
+            [pscustomobject]@{ name = '*.tmp'; recurse = $false; maxDepth = 0; olderThanDays = 0 })) {
+            $threw = $false
+            try { Test-DataPattern $bad } catch { $threw = $true }
+            Assert-True $threw "invalid pattern rejected: $($bad.name) depth $($bad.maxDepth) age $($bad.olderThanDays)"
+        }
+        Assert-True ([IO.File]::Exists($deeper) -and [IO.File]::Exists($text) -and [IO.File]::Exists($recent)) 'matching never deletes'
+    }
+
+    Check 'D: inventory time limit stops inventory instead of completing it' {
+        $priorityRoot = Join-Path $root 'deadline-config'
+        $installRoot = Join-Path $root 'deadline-install'
+        function Log { }
+        . (Join-Path $EngineDirectory 'DataDriveCleanup.ps1')
+        function Get-DataDriveElapsed { [TimeSpan]::FromMinutes(4) } # past the 3-minute limit
+        $folder = Join-Path $root 'deadline-folder'
+        $null = New-Fixture $folder 'a.bin'
+        $threw = $false
+        try { $null = @(Get-DataDriveFiles ([IO.DirectoryInfo]::new($folder))) } catch { $threw = $_.Exception.Message -match 'budget exhausted' }
+        Assert-True $threw 'inventory reports the time limit'
+        $threw = $false
+        try { $null = @(Get-DataPatternFiles ([pscustomobject]@{ name = '*'; recurse = $false; maxDepth = 0; olderThanDays = 1 }) ([IO.DirectoryInfo]::new($folder))) }
+        catch { $threw = $_.Exception.Message -match 'budget exhausted' }
+        Assert-True $threw 'pattern inventory reports the time limit'
+    }
 } finally {
     if ([IO.Directory]::Exists($root)) {
         Get-ChildItem -LiteralPath $root -Recurse -Force -Attributes ReparsePoint -ErrorAction SilentlyContinue |

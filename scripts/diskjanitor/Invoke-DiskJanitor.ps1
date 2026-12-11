@@ -13,8 +13,8 @@ param([switch]$WhatIf, [switch]$Force, [switch]$Scheduled, [string]$TestRoot, [s
     [ValidateNotNullOrEmpty()][string]$DescribeDataDrive, [switch]$PreviewDataDrive,
     [ValidateNotNullOrEmpty()][string]$DataDrivePreviewPlan,
     [ValidatePattern('\A[0-9A-Fa-f]{64}\z')][string]$RunDataDrive,
-    [ValidateSet('System','Data','Both')][string]$ScheduledDrive = 'Both',
-    [ValidateSet('System','Data')][string]$Drive = 'System',
+    [ValidatePattern('\A(System|Data|Both|Volume[0-9a-f]{16})\z')][string]$ScheduledDrive = 'Both',
+    [ValidatePattern('\A(System|Data|Volume[0-9a-f]{16})\z')][string]$Drive = 'System',
     [ValidateNotNullOrEmpty()][string]$PlanDirectory,
     [ValidateNotNullOrEmpty()][string]$ExecutePlan,
     [ValidatePattern('\A[0-9a-f]{64}\z')][string]$PlanDigest,
@@ -151,12 +151,62 @@ function Log([string]$Level, [string]$Message) {
     Write-Information $line -InformationAction Continue
 }
 function Write-DataDriveOutcome([string]$Outcome, [Nullable[long]]$Before, [Nullable[long]]$After, [string]$Details) {
+    $label = if ($dataDriveLabel) { $dataDriveLabel } else { 'D:' }
     if ($WhatIf) {
-        Log 'DATA' "D: $Outcome | $Details"
+        Log 'DATA' "$label $Outcome | $Details"
         return
     }
     $source = if ($Manual) { 'Manual' } else { 'Scheduled' }
-    Log 'DATA' "D: completed run | $source | $Outcome | $Before | $After | $Details"
+    Log 'DATA' "$label completed run | $source | $Outcome | $Before | $After | $Details"
+    if ($source -eq 'Scheduled' -and (Get-Command Write-CleanupRunRecord -ErrorAction SilentlyContinue)) {
+        # Scheduled history is kept per drive, separate from manual runs.
+        try {
+            $status = switch -CaseSensitive ($Outcome) {
+                'OK' { 'NoAction' } 'No items removed' { 'NoAction' } 'Deferred' { 'Deferred' } 'Partial' { 'Partial' }
+                'Completed with errors' { 'Partial' }
+                'Cleanup complete' { if ($After -and $dataThresholds -and $After -ge $dataThresholds.Target) { 'TargetReached' } else { 'GoalUnmet' } }
+                default { 'Failed' }
+            }
+            $record = New-CleanupResult $dataDriveKey 'Scheduled' $status $Details
+            $record['freeBeforeBytes'] = $Before
+            $record['freeAfterBytes'] = $After
+            $record['finishedUtc'] = Get-CleanupUtcText ([datetime]::UtcNow)
+            Write-CleanupRunRecord (Join-Path (Get-CleanupRunDirectory (Confirm-PriorityRoot) $dataDriveKey) "$cleanupRunId.json") $record
+        } catch { Log 'WARN' "Could not record the scheduled $label result. $($_.Exception.Message)" }
+    }
+}
+
+# Resolves an enrolled drive from drives.json by its stable volume identity. The drive letter is only
+# looked up; a different volume on the same letter never matches.
+function Resolve-ExtraDrive([string]$Key) {
+    $path = Join-Path $priorityRoot 'drives.json'
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    if (-not $item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 1MB) {
+        throw "Drive $Key is not enrolled."
+    }
+    $set = (New-CleanupSerializer).DeserializeObject([IO.File]::ReadAllText($item.FullName))
+    if ($set['version'] -ne 1) { throw 'Unsupported DiskJanitor drive profiles.' }
+    $profile = @($set['profiles']) | Where-Object { $_['key'] -ceq $Key -and $_['role'] -ceq 'Extra' } | Select-Object -First 1
+    if (-not $profile -or -not ($profile['volumeId'] -is [string]) -or
+        ('Volume' + (Get-CleanupSha256 ([Text.UTF8Encoding]::new($false).GetBytes($profile['volumeId']))).Substring(0, 16)) -cne $Key) {
+        throw "Drive $Key is not enrolled or its identity does not match."
+    }
+    $mount = [DiskJanitorPlan.Native]::MountFor([string]$profile['volumeId'])
+    $plans = Join-Path $priorityRoot 'drives'
+    return @{ Key = $Key; VolumeId = [string]$profile['volumeId']; Mount = $mount; Name = [string]$profile['displayName']
+        PlanPath = Join-Path $plans "$Key.json" }
+}
+
+# Selects the drive module's target before DataDriveCleanup.ps1 is dot-sourced.
+function Use-DataDriveTarget([string]$Key) {
+    $script:dataDriveKey = $Key
+    if ($Key -ceq 'Data') { return $true }
+    $extra = Resolve-ExtraDrive $Key
+    if (-not $extra.Mount) { return $false }
+    $script:dataDriveRoot = $extra.Mount
+    $script:dataDriveLabel = $extra.Mount.TrimEnd('\')
+    $script:dataDrivePlanPath = $extra.PlanPath
+    return $true
 }
 function Skip([string]$Path, [string]$Reason) {
     if ($protocol -and $planSkips.Count -lt $cleanupMaxSkips) { $planSkips.Add([ordered]@{ path = $Path; reason = $Reason }) }
@@ -1456,8 +1506,8 @@ try {
         throw "Log file is a reparse point at $logPath"
     }
     $runScheduledDataDrive = $Scheduled -and -not $TestRoot -and $ScheduledDrive -ne 'System' -and
-        ($ScheduledDrive -eq 'Data' -or [IO.File]::Exists((Join-Path $priorityRoot 'data-drive-cleanup.json')))
-    if ($Scheduled -and $ScheduledDrive -eq 'Data') { return }
+        ($ScheduledDrive -ne 'Both' -or [IO.File]::Exists((Join-Path $priorityRoot 'data-drive-cleanup.json')))
+    if ($Scheduled -and $ScheduledDrive -notin 'System', 'Both') { return }
     if ($DescribeDataDrive -or $PreviewDataDrive) {
         . (Get-DataDriveModulePath)
         if ($DescribeDataDrive) { New-DataDrivePlan $DescribeDataDrive }
@@ -1479,7 +1529,12 @@ try {
             $protocolResult['planId'] = [string]$transfer.Plan['planId']
         }
         Write-CleanupEvent @{ type = 'phase'; phase = 'inventory'; message = 'Checking eligible files' }
-        if ($Drive -eq 'Data') {
+        if ($Drive -ne 'System') {
+            if (-not (Use-DataDriveTarget $Drive)) {
+                $null = Complete-CleanupResult $protocolResult 'Deferred' 'This drive is not connected. Cleanup is paused and its history is kept.' $protocolRecord
+                $protocolFinished = $true
+                return
+            }
             . (Get-DataDriveModulePath)
             $null = Invoke-DataDrivePlanProtocol $stateRoot
             $protocolFinished = $true
@@ -1660,10 +1715,25 @@ try {
 } finally {
     try {
         if ($runScheduledDataDrive) {
+            $scheduledKey = if ($ScheduledDrive -eq 'Both') { 'Data' } else { $ScheduledDrive }
             try {
-                . (Get-DataDriveModulePath)
-                if ([IO.File]::Exists($dataDrivePlanPath)) { Invoke-DataDriveCleanup -Preview:$WhatIf }
-                else { Write-DataDriveOutcome 'No items removed' -Details 'No cleanup priorities are configured.' }
+                $engineFile = Join-Path $installRoot 'CleanupEngine.ps1'
+                if (-not $protocol -and [IO.File]::Exists($engineFile) -and
+                    -not ([IO.File]::GetAttributes($engineFile) -band [IO.FileAttributes]::ReparsePoint)) {
+                    . $engineFile
+                    Initialize-CleanupNative
+                }
+                if ($scheduledKey -ne 'Data' -and -not (Get-Command Resolve-ExtraDrive -ErrorAction SilentlyContinue)) {
+                    throw 'Enrolled drives need CleanupEngine.ps1 beside the engine.'
+                }
+                if (-not (Use-DataDriveTarget $scheduledKey)) {
+                    $dataDriveLabel = $scheduledKey
+                    Write-DataDriveOutcome 'Deferred' -Details 'Not connected. Automatic checks are paused and history is kept.'
+                } else {
+                    . (Get-DataDriveModulePath)
+                    if ([IO.File]::Exists($dataDrivePlanPath)) { Invoke-DataDriveCleanup -Preview:$WhatIf }
+                    else { Write-DataDriveOutcome 'No items removed' -Details 'No cleanup priorities are configured.' }
+                }
             } catch {
                 Write-DataDriveOutcome 'Completed with errors' -Details $_.Exception.Message
             }

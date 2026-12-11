@@ -164,6 +164,26 @@ try {
         Assert-Equal 'Failed' $run.Result['status'] 'unknown selection fails'
         Assert-True ([IO.File]::Exists($b) -and [IO.File]::Exists($c)) 'nothing deleted'
     }
+    Check 'An enrolled drive that is not connected is paused, never mapped to another volume' {
+        $volumeId = '\\?\Volume{00000000-dead-beef-0000-000000000000}\|deadbeef|NTFS'
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $key = 'Volume' + ([BitConverter]::ToString($sha.ComputeHash([Text.UTF8Encoding]::new($false).GetBytes($volumeId))).Replace('-', '').ToLowerInvariant()).Substring(0, 16)
+        $profiles = [ordered]@{ version = 1; migratedFrom = $null; profiles = @([ordered]@{ key = $key; role = 'Extra'; volumeId = $volumeId
+            displayName = 'Fixture USB'; mount = 'E:\'; enrolledUtc = '2026-12-12T00:00:00Z' }) }
+        [IO.File]::WriteAllText((Join-Path $config 'drives.json'), $serializer.Serialize($profiles))
+        $directory = New-Transfer
+        $run = Invoke-Engine @('-Manual', '-WhatIf', '-Drive', $key, '-PlanDirectory', $directory)
+        Assert-Equal 'Deferred' $run.Result['status'] "status ($($run.Result['stopReason']))"
+        Assert-True ($run.Result['stopReason'] -match 'not connected') 'reason names the missing drive'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $directory 'plan.json'))) 'no plan is issued'
+        $unknown = Invoke-Engine @('-Manual', '-WhatIf', '-Drive', 'Volume0000000000000000', '-PlanDirectory', (New-Transfer))
+        Assert-Equal 'Failed' $unknown.Result['status'] 'an unenrolled key fails closed'
+    }
+
+    Check 'The legacy D: run switch is refused' {
+        $run = Invoke-Engine @('-RunDataDrive', ('A' * 64)) -WithoutFixture
+        Assert-True ($run.ExitCode -ne 0 -and $run.Output -match 'reviewed cleanup plans') "message ($($run.Output))"
+    }
 } finally {
     if ([IO.Directory]::Exists($fixture)) { Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue }
 }

@@ -21,6 +21,49 @@ function Test-DiskJanitorDue([datetime]$SignIn, [datetime]$Now, $Schedule, $Last
     $Last -lt $SignIn.AddMinutes($slot * $Schedule.Minutes)
 }
 
+# System and Data, then every enrolled drive with a schedule value, in a stable order.
+function Get-DiskJanitorDriveKeys($Key) {
+    $keys = [Collections.Generic.List[string]]::new()
+    $keys.Add('System')
+    $keys.Add('Data')
+    foreach ($name in @($Key.GetValueNames() | Sort-Object)) {
+        if ($name -cmatch '\A(Volume[0-9a-f]{16})Schedule\z') { $keys.Add($Matches[1]) }
+    }
+    return ,$keys
+}
+
+<#
+One poll of the scheduled task. Each due drive gets its checkpoint before its check runs, so a slow
+or failing check never repeats in the same poll, and drives never write each other's values.
+$Registry needs GetValue(name, default), SetValue(name, value, kind) and GetValueNames().
+#>
+function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$Now, [scriptblock]$SignIn, [scriptblock]$Run, [switch]$Quick) {
+    $drives = Get-DiskJanitorDriveKeys $Registry
+    $schedules = @{}
+    foreach ($drive in $drives) { $schedules[$drive] = Read-DiskJanitorSchedule $Registry $drive }
+    if ($Quick) {
+        $pollTime = & $Now
+        $any = $false
+        foreach ($drive in $drives) {
+            if (Test-DiskJanitorInterval $pollTime $schedules[$drive] (Read-DiskJanitorScheduleLast $Registry $drive)) { $any = $true; break }
+        }
+        if (-not $any) { return @() }
+    }
+    $signInTime = & $SignIn
+    $ran = [Collections.Generic.List[string]]::new()
+    foreach ($drive in $drives) {
+        $schedule = Read-DiskJanitorSchedule $Registry $drive
+        # Names are case-insensitive in PowerShell, so a local named like the $Now parameter would replace it.
+        $checkTime = & $Now
+        if (-not (Test-DiskJanitorDue $signInTime $checkTime $schedule (Read-DiskJanitorScheduleLast $Registry $drive))) { continue }
+        $Registry.SetValue("${drive}LastAutomaticCheck", $checkTime.ToFileTimeUtc(), [Microsoft.Win32.RegistryValueKind]::QWord)
+        $ran.Add($drive)
+        try { & $Run $drive }
+        catch { Write-Error -ErrorAction Continue "$drive automatic check failed. $($_.Exception.Message)" }
+    }
+    return ,$ran
+}
+
 function Get-DiskJanitorDueDrives([datetime]$SignIn, [datetime]$Now, $System, $Data, $LastSystem, $LastData) {
     $systemDue = Test-DiskJanitorDue $SignIn $Now $System $LastSystem
     $dataDue = Test-DiskJanitorDue $SignIn $Now $Data $LastData
@@ -86,7 +129,9 @@ namespace DiskJanitor
 }
 
 function Read-DiskJanitorSchedule($Key, [string]$Drive) {
-    try { ConvertFrom-DiskJanitorSchedule ($Key.GetValue("${Drive}Schedule", '1:30')) }
+    # System and Data keep their historical default (on, 30 minutes). Enrolled drives default to off.
+    $default = if ($Drive -in 'System', 'Data') { '1:30' } else { '0:30' }
+    try { ConvertFrom-DiskJanitorSchedule ($Key.GetValue("${Drive}Schedule", $default)) }
     catch { Write-Warning "$Drive automatic checks paused. $($_.Exception.Message)"; @{ Enabled=$false; Minutes=30 } }
 }
 
@@ -107,8 +152,11 @@ if ($Dispatch -or $Status) {
         $now = [datetime]::UtcNow
         $lastSystem = Read-DiskJanitorScheduleLast $registry 'System'
         $lastData = Read-DiskJanitorScheduleLast $registry 'Data'
-        if (-not $Status -and -not ((Test-DiskJanitorInterval $now $system $lastSystem) -or
-                (Test-DiskJanitorInterval $now $data $lastData))) { return }
+        $anyInterval = $false
+        foreach ($drive in (Get-DiskJanitorDriveKeys $registry)) {
+            if (Test-DiskJanitorInterval $now (Read-DiskJanitorSchedule $registry $drive) (Read-DiskJanitorScheduleLast $registry $drive)) { $anyInterval = $true }
+        }
+        if (-not $Status -and -not $anyInterval) { return }
         $signIn = Get-DiskJanitorSignIn
         if ($Status) {
             [pscustomobject]@{ SignInUtc=$signIn; System=$system; Data=$data;
@@ -125,13 +173,9 @@ if ($Dispatch -or $Status) {
         if ($engine.PSIsContainer -or ($engine.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw 'DiskJanitor requires a regular engine file.'
         }
-        foreach ($drive in 'System','Data') {
-            $schedule = Read-DiskJanitorSchedule $registry $drive
-            $now = [datetime]::UtcNow
-            if (-not (Test-DiskJanitorDue $signIn $now $schedule (Read-DiskJanitorScheduleLast $registry $drive))) { continue }
-            $registry.SetValue("${drive}LastAutomaticCheck", $now.ToFileTimeUtc(), [Microsoft.Win32.RegistryValueKind]::QWord)
-            try { & $engine.FullName -Scheduled -ScheduledDrive $drive }
-            catch { Write-Error -ErrorAction Continue "$drive automatic check failed. $($_.Exception.Message)" }
+        $null = Invoke-DiskJanitorDispatch $registry { [datetime]::UtcNow } { $signIn } {
+            param($Drive)
+            & $engine.FullName -Scheduled -ScheduledDrive $Drive
         }
     } finally {
         if ($entered) { $mutex.ReleaseMutex() }

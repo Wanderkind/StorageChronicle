@@ -13,8 +13,8 @@ internal static class DiskJanitorLauncher
         {
             if (settings == null)
                 return 1;
-            if (!IsEnabled(settings, "SystemSchedule") && !IsEnabled(settings, "DataSchedule"))
-                return 0;
+            if (!AnyScheduleEnabled(settings.GetValueNames(), name => settings.GetValue(name, null)))
+                return 0; // every drive is off: never start PowerShell
         }
 
         string directory = AppDomain.CurrentDomain.BaseDirectory;
@@ -41,9 +41,22 @@ internal static class DiskJanitorLauncher
         }
     }
 
-    private static bool IsEnabled(RegistryKey settings, string key)
+    // System and Data default to on (their historical default); enrolled drives default to off.
+    internal static bool AnyScheduleEnabled(string[] names, Func<string, object> read)
     {
-        var value = settings.GetValue(key, "1:30") as string;
+        if (IsEnabled(read("SystemSchedule") ?? "1:30") || IsEnabled(read("DataSchedule") ?? "1:30"))
+            return true;
+        foreach (string name in names)
+        {
+            if (Regex.IsMatch(name, @"\AVolume[0-9a-f]{16}Schedule\z") && IsEnabled(read(name) ?? "0:30"))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsEnabled(object stored)
+    {
+        var value = stored as string;
         var match = Regex.Match(value ?? "", @"\A1:([1-9][0-9]{0,3})\z");
         int minutes;
         return match.Success && int.TryParse(match.Groups[1].Value, NumberStyles.None,
