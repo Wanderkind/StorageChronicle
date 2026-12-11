@@ -119,7 +119,7 @@ $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $publi
 if ($LASTEXITCODE -ne 0) { throw 'The packaged executable does not report the intended version.' }
 
 $instructions = @(
-    "StorageChronicle $($release.SemVer) portable build — NOT a signed release"
+    "StorageChronicle $($release.SemVer) portable build - NOT a signed release"
     "Commit: $commit"
     "DiskJanitor engine: $engineVersion (protocol cleanup-plan-v1)"
     "Windows test evidence: $testPassed/$testTotal pass"
