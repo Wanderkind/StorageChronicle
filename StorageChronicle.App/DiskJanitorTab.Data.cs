@@ -14,7 +14,7 @@ public partial class DiskJanitorTab
 {
     private const string EditorCapability = "# DiskJanitor capability: drive-controls-v3";
     private static readonly Regex PreviewSummary = new(
-        @"^\[[^\]\r\n]+\] DATA D: preview found (?<count>[0-9]+) candidates totaling (?<bytes>[0-9]+) bytes .+\r?$", RegexOptions.Multiline);
+        @"^\[[^\]\r\n]+\] DATA [A-Za-z]: preview found (?<count>[0-9]+) candidates totaling (?<bytes>[0-9]+) bytes .+\r?$", RegexOptions.Multiline);
     private readonly ObservableCollection<DiskJanitorDataGroup> _groups = [];
     private string? _installation;
     private string? _configuration;
@@ -22,13 +22,20 @@ public partial class DiskJanitorTab
     private DiskJanitorDataPlan? _previewedCandidate;
     private string? _draftVolume;
 
+    // D: keeps data-drive-cleanup.json; enrolled drives keep drives\<key>.json.
+    private string PlanDirectory => IsEnrolledDrive ? Path.Combine(_configuration!, "drives") : _configuration!;
+    private string PlanFile => IsEnrolledDrive ? Drive + ".json" : DiskJanitorDataPlan.DataFileName;
+    private DiskJanitorDataPlan EmptyPlan => IsEnrolledDrive ? DiskJanitorDataPlan.EmptyFor(Profile?.Mount ?? VolumeRoot) : DiskJanitorDataPlan.Empty;
+    private string DriveLabel => VolumeRoot.TrimEnd('\\');
+
     private void LoadDataOptions()
     {
+        // The legacy monthly download rule keeps working but is no longer offered: use a filename pattern.
         PriorityOption[] choices =
         [
-            new("Custom folder", PriorityKind.Folder),
+            new("Custom folder (reviewed files only)", PriorityKind.Folder),
             new("Custom file", PriorityKind.File),
-            new("Monthly Lichess downloads", PriorityKind.Lichess)
+            new("Filename pattern (includes future files)", PriorityKind.Pattern)
         ];
         AvailablePriorityChoice.ItemsSource = choices;
         AvailablePriorityChoice.SelectedIndex = 0;
@@ -43,8 +50,9 @@ public partial class DiskJanitorTab
         if (!script.Exists || !module.Exists || (script.Attributes & FileAttributes.ReparsePoint) != 0 ||
             (module.Attributes & FileAttributes.ReparsePoint) != 0 ||
             !ReadEngineHeader(script.FullName).Contains(EditorCapability, StringComparer.Ordinal) ||
-            !ReadEngineHeader(module.FullName).Contains(EditorCapability, StringComparer.Ordinal))
-            throw new IOException("Install the matching DiskJanitor engine to edit D: cleanup.");
+            !ReadEngineHeader(module.FullName).Contains(EditorCapability, StringComparer.Ordinal) ||
+            (IsEnrolledDrive && !ReadEngineHeader(module.FullName).Contains("# DiskJanitor capability: enrolled-drives-v1", StringComparer.Ordinal)))
+            throw new IOException($"Install the matching DiskJanitor engine to edit {DriveLabel} cleanup.");
         return script.FullName;
     }
 
@@ -58,7 +66,7 @@ public partial class DiskJanitorTab
             _janitorDirectory = _installation;
             _configuration = Janitor.ConfigurationDirectory;
             CheckEngine();
-            var saved = DiskJanitorDataPlan.Load(_configuration);
+            var saved = DiskJanitorDataPlan.Load(PlanDirectory, PlanFile, EmptyPlan);
             _groups.Clear();
             foreach (var group in saved.Plan.Groups)
                 _groups.Add(group);
@@ -172,7 +180,7 @@ public partial class DiskJanitorTab
         try
         {
             CheckEngine();
-            _saved = DiskJanitorDataPlan.Save(_configuration, plan, _saved.Revision);
+            _saved = DiskJanitorDataPlan.Save(PlanDirectory, PlanFile, plan, _saved.Revision);
             _previewedCandidate = null;
             ClearReview(PreviewHint);
             status.Text = message;
@@ -186,25 +194,34 @@ public partial class DiskJanitorTab
 
     private async Task ChooseDataPriorityAsync(PriorityKind kind)
     {
+        if (!DriveConnected)
+        {
+            OperationText.Text = "Connect this drive to preview a step.";
+            return;
+        }
         if (kind == PriorityKind.File)
         {
-            var file = new OpenFileDialog { Title = "Choose a D: file to preview", InitialDirectory = @"D:\" };
+            var file = new OpenFileDialog { Title = $"Choose a {DriveLabel} file to preview", InitialDirectory = VolumeRoot };
             if (file.ShowDialog(Window.GetWindow(this)) == true)
-                await PreviewCandidateAsync(file.FileName, includeLichess: false);
+                await PreviewCandidateAsync(file.FileName, "exact", null);
             return;
         }
         var folder = new OpenFolderDialog
         {
-            Title = kind == PriorityKind.Lichess ? "Choose the lichess-database folder" : "Choose a D: folder to preview",
-            InitialDirectory = @"D:\"
+            Title = kind == PriorityKind.Pattern ? $"Choose the {DriveLabel} folder the pattern applies to" : $"Choose a {DriveLabel} folder to preview",
+            InitialDirectory = VolumeRoot
         };
-        if (folder.ShowDialog(Window.GetWindow(this)) == true)
-            await PreviewCandidateAsync(folder.FolderName, kind == PriorityKind.Lichess);
+        if (folder.ShowDialog(Window.GetWindow(this)) != true)
+            return;
+        DiskJanitorPattern? pattern = null;
+        if (kind == PriorityKind.Pattern && (pattern = PatternStepDialog.Ask(Window.GetWindow(this), folder.FolderName)) is null)
+            return;
+        await PreviewCandidateAsync(folder.FolderName, kind == PriorityKind.Pattern ? "pattern" : "exact", pattern);
     }
 
-    private async Task PreviewCandidateAsync(string candidate, bool includeLichess)
+    private async Task PreviewCandidateAsync(string candidate, string kind, DiskJanitorPattern? pattern)
     {
-        using var operation = CleanupCoordinator.TryBegin(Drive, "Previewing a D: step", destructive: false);
+        using var operation = CleanupCoordinator.TryBegin(Drive, $"Previewing a {DriveLabel} step", destructive: false);
         if (operation is null || _saved is null)
             return;
         ClearReview("Scanning the selected item…");
@@ -216,25 +233,28 @@ public partial class DiskJanitorTab
             if (_groups.Any(group => DiskJanitorDataPlan.Overlaps(path, group.Path)))
                 throw new InvalidDataException("This path overlaps a saved candidate. Remove that candidate first to replace its approval.");
 
-            string kind = includeLichess ? "lichess" : "exact";
-            var sources = JsonSerializer.Serialize(new { groups = new[] { new { path, kind } } });
+            var sources = pattern is null
+                ? JsonSerializer.Serialize(new { groups = new[] { new { path, kind } } })
+                : JsonSerializer.Serialize(new { groups = new[] { new { path, kind, pattern = new {
+                    name = pattern.Name, recurse = pattern.Recurse, maxDepth = pattern.MaxDepth, olderThanDays = pattern.OlderThanDays } } } });
             var plan = DiskJanitorDataPlan.Parse(await RunWithDraftAsync("-DescribeDataDrive", sources));
             if (plan.Groups.Length != 1 || plan.VolumeIdentity is null ||
                 !plan.Groups[0].Path.Equals(path, StringComparison.OrdinalIgnoreCase) || plan.Groups[0].Kind != kind)
                 throw new InvalidDataException("DiskJanitor returned a different candidate.");
             if (_groups.Count > 0 && plan.VolumeIdentity != _draftVolume)
-                throw new InvalidDataException("D: has changed. Remove the old candidates before approving files on this volume.");
+                throw new InvalidDataException($"{DriveLabel} has changed. Remove the old candidates before approving files on this volume.");
 
             string output = await RunWithDraftAsync("-PreviewDataDrive", plan.ToPreviewJson());
             PreviewPane.ShowMessage("Step preview. These files are not selected for cleanup.", output);
             var (count, _) = ReadDataPreview(output);
-            if (output.Contains("D: skipped", StringComparison.Ordinal) ||
+            if (output.Contains($"{DriveLabel} skipped", StringComparison.Ordinal) ||
                 (kind == "exact" && (count == 0 || count != plan.Groups[0].Files.Length)))
                 throw new InvalidDataException("This candidate could not be approved. See Details for the reasons.");
             _previewedCandidate = plan;
             PriorityStatusText.Text = AddStepHint;
-            OperationText.Text = includeLichess
-                ? "Future runs also check matching monthly Lichess downloads in this folder, including files added later."
+            OperationText.Text = kind == "pattern"
+                ? $"This rule includes future files: later runs remove any file matching {pattern!.Name} in this folder" +
+                  (pattern.Recurse ? $" and its subfolders (depth {pattern.MaxDepth})" : "") + $" once it is older than {pattern.OlderThanDays} day(s)."
                 : "Future runs check only the files approved in this preview. A new or changed file blocks this group.";
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException
@@ -282,11 +302,13 @@ public partial class DiskJanitorTab
             string[] arguments = mode == "-DescribeDataDrive"
                 ? [mode, temporary]
                 : [mode, "-DataDrivePreviewPlan", temporary];
+            if (IsEnrolledDrive)
+                arguments = [.. arguments, "-Drive", Drive];
             var run = await DiskJanitorProcess.RunAsync(script, arguments, utf8: true);
             if (run.ExitCode != 0 || run.Output.Contains("Another DiskJanitor session is running", StringComparison.Ordinal))
             {
                 PreviewPane.ShowDetails(FormatEngineOutput(run.Output, run.Errors));
-                throw new IOException("DiskJanitor could not complete the D: preview. See Details below.");
+                throw new IOException($"DiskJanitor could not complete the {DriveLabel} preview. See Details below.");
             }
             return run.Output.Trim();
         }

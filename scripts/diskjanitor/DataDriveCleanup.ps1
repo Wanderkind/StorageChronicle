@@ -2,6 +2,7 @@
 # DiskJanitor capability: data-drive-editor-v2
 # DiskJanitor capability: drive-controls-v3
 # DiskJanitor capability: cleanup-plan-v1
+# DiskJanitor capability: enrolled-drives-v1
 # Callers may set $dataDriveRoot, $dataDrivePlanPath, $dataDriveLabel and $dataDriveKey first to
 # manage an enrolled drive (E:, F:, external) with the same rules and checks as D:.
 if (-not $dataDriveRoot) { $dataDriveRoot = 'D:\' }
@@ -450,7 +451,7 @@ function Invoke-DataDrivePlanProtocol([string]$StateRoot) {
     $protocolResult['freeAfterBytes'] = $free
     if ($PlanDirectory) {
         $warnings = @(if ($planIncomplete) { $planIncomplete })
-        $plan = New-CleanupPlan 'Data' $volumeId $dataDriveRoot $revision $revision (-not $planIncomplete) $warnings $target $free $planEntries $planSkips
+        $plan = New-CleanupPlan $dataDriveKey $volumeId $dataDriveRoot $revision $revision (-not $planIncomplete) $warnings $target $free $planEntries $planSkips
         $null = Write-CleanupPlanFile $PlanDirectory $plan $StateRoot
         $protocolResult['planId'] = $plan.planId
         $protocolResult['selectedCount'] = $plan.entryCount

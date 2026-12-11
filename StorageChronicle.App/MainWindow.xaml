@@ -14,9 +14,17 @@
         </Grid.RowDefinitions>
 
         <DockPanel Grid.Row="0" Margin="0,0,0,8">
-            <TextBlock x:Name="VersionText" DockPanel.Dock="Right" VerticalAlignment="Top"
-                       Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"
-                       AutomationProperties.Name="App version"/>
+            <StackPanel DockPanel.Dock="Right" VerticalAlignment="Top" HorizontalAlignment="Right">
+                <TextBlock x:Name="VersionText" HorizontalAlignment="Right"
+                           Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"
+                           AutomationProperties.Name="App version"/>
+                <StackPanel x:Name="DrivePanel" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0" Visibility="Collapsed">
+                    <TextBlock x:Name="DriveProfilesText" VerticalAlignment="Center" Margin="0,0,8,0" MaxWidth="420" TextWrapping="Wrap"
+                               Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"/>
+                    <Button x:Name="AddDriveButton" Content="_Add drive…" Padding="10,2" Click="AddDrive_Click"
+                            ToolTip="Add another local drive (for example E: or an external disk) to DiskJanitor"/>
+                </StackPanel>
+            </StackPanel>
             <StackPanel>
                 <TextBlock FontSize="23" FontWeight="SemiBold" Text="StorageChronicle"/>
                 <TextBlock x:Name="SubtitleText" Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}" TextWrapping="Wrap"
@@ -297,7 +305,7 @@
                 <local:SnapshotManagerControl x:Name="SnapshotManager"/>
             </TabItem>
             <TabItem x:Name="DiskJanitorPage" Header="DiskJanitor">
-                <TabControl Margin="2">
+                <TabControl x:Name="DriveTabs" Margin="2">
                     <TabItem x:Name="DiskJanitorSystemTab" Header="System drive">
                         <local:DiskJanitorTab/>
                     </TabItem>

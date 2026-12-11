@@ -12,7 +12,7 @@ namespace StorageChronicle.App;
 
 public partial class DiskJanitorTab : UserControl
 {
-    private enum PriorityKind { BuiltIn, Folder, File, Lichess }
+    private enum PriorityKind { BuiltIn, Folder, File, Lichess, Pattern }
     private sealed record PriorityOption(string Label, PriorityKind Kind, DiskJanitorPriority? Step = null);
     private const string PreviewHint = "Preview eligible files before running cleanup.";
     private const string StepOrderHint = "Steps run from top to bottom. Save the order to apply it.";
@@ -27,7 +27,12 @@ public partial class DiskJanitorTab : UserControl
         set => ScheduleControl.Drive = value;
     }
 
-    private bool IsDataDrive => Drive == "Data";
+    // D: and enrolled drives share the drive editor; the system drive has its own.
+    private bool IsDataDrive => Drive != "System";
+    private bool IsEnrolledDrive => Drive.StartsWith("Volume", StringComparison.Ordinal);
+
+    /// <summary>The enrolled drive this tab manages, when it is not the system drive or D:.</summary>
+    internal DriveProfile? Profile { get; set; }
     private string? _janitorDirectory;
     private string JanitorDirectory => _janitorDirectory ?? throw new InvalidOperationException("DiskJanitor is unavailable.");
     private string EnginePath => Path.Combine(JanitorDirectory, "Invoke-DiskJanitor.ps1");

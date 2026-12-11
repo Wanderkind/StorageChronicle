@@ -12,8 +12,10 @@ public partial class DiskJanitorScheduleControl : UserControl
     public string Drive { get; set; } = "System";
 
     private DiskJanitorSchedule? _saved;
-    private string ValueName => Drive == "Data" ? "DataSchedule" : "SystemSchedule";
-    private string CheckpointName => Drive == "Data" ? "DataLastAutomaticCheck" : "SystemLastAutomaticCheck";
+    // System and Data use their existing value names; enrolled drives use their profile key.
+    private string ValueName => Drive + "Schedule";
+    private string CheckpointName => Drive + "LastAutomaticCheck";
+    private bool IsEnrolledDrive => Drive.StartsWith("Volume", StringComparison.Ordinal);
 
     /// <summary>Raised after a schedule is saved, so the next check can be shown at once.</summary>
     public event EventHandler? ScheduleSaved;
@@ -65,7 +67,7 @@ public partial class DiskJanitorScheduleControl : UserControl
     private DiskJanitorSchedule ReadSchedule() =>
         Janitor.GetValue(ValueName) switch
         {
-            null => DiskJanitorSchedule.Default,
+            null => IsEnrolledDrive ? DiskJanitorSchedule.Default with { Enabled = false } : DiskJanitorSchedule.Default,
             string value => DiskJanitorSchedule.Parse(value),
             _ => throw new ArgumentException("The saved schedule is invalid.")
         };

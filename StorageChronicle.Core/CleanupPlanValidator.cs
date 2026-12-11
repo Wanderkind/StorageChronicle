@@ -87,10 +87,9 @@ public static class CleanupPlanValidator
         return parts.All(part => part.Length > 0 && part != "." && part != ".." && !part.EndsWith(' ') && !part.EndsWith('.'));
     }
 
-    // Profile-based drives (preview.10) use "volume:" followed by a hash of the stable volume ID.
+    // Enrolled drives use their profile key: "Volume" and 16 hex digits of the volume identity hash.
     internal static bool IsProfileDrive(string? drive) =>
-        drive is not null && drive.StartsWith("volume:", StringComparison.Ordinal) &&
-        CleanupPlanSerializer.Sha256().IsMatch(drive["volume:".Length..]);
+        drive is not null && System.Text.RegularExpressions.Regex.IsMatch(drive, @"\AVolume[0-9a-f]{16}\z");
 
     private static void Require(bool condition, string message)
     {

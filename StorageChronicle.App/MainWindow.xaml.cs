@@ -109,6 +109,9 @@ public partial class MainWindow : Window
                 : "Read-only snapshot comparison · File allocation is not the same as total volume usage.";
         if (showingManager)
             _ = SnapshotManager.RefreshAsync();
+        DrivePanel.Visibility = showingJanitor ? Visibility.Visible : Visibility.Collapsed;
+        if (showingJanitor)
+            _ = EnsureDrivesAsync();
         showingJanitor |= showingManager;
         Visibility visibility = showingJanitor ? Visibility.Collapsed : Visibility.Visible;
         SnapshotScanPanel.Visibility = SnapshotComparisonPanel.Visibility = SnapshotSummaryPanel.Visibility = visibility;
@@ -994,6 +997,83 @@ public partial class MainWindow : Window
         lines.Add("This is not an itemized explanation of Windows-managed storage.");
         lines.Add("Do not add parent and child folder totals or delete system files based on the residual.");
         return string.Join(Environment.NewLine, lines);
+    }
+
+    private bool _drivesLoaded;
+
+    private static string SystemMount =>
+        Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows)) ?? @"C:\";
+
+    // Creates drive profiles from the existing settings once (never changing them) and shows enrolled drives.
+    private async Task EnsureDrivesAsync()
+    {
+        if (_drivesLoaded) return;
+        _drivesLoaded = true;
+        var janitor = JanitorEnvironment.Current;
+        try
+        {
+            if (janitor.GetValue("InstallDirectory") is null)
+            {
+                AddDriveButton.IsEnabled = false;
+                DriveProfilesText.Text = "Install DiskJanitor to add drives.";
+                return;
+            }
+            string engine = janitor.ResolveInstallDirectory();
+            string configuration = janitor.ConfigurationDirectory;
+            var registry = janitor.Snapshot(["SystemSchedule", "DataSchedule", "SystemLastAutomaticCheck", "DataLastAutomaticCheck",
+                "InstallDirectory", "ScheduleVersion"]);
+            string system = SystemMount;
+            var result = await Task.Run(() => DriveProfileMigration.Migrate(configuration, engine, registry, system,
+                VolumeIdentity.TryVolumeId(system), Directory.Exists(@"D:\") ? VolumeIdentity.TryVolumeId(@"D:\") : null, DateTimeOffset.UtcNow));
+            if (result.Status == MigrationStatus.Failed)
+            {
+                AddDriveButton.IsEnabled = false;
+                DriveProfilesText.Text = result.Message;
+                return;
+            }
+            foreach (var profile in result.Profiles!.Profiles.Where(profile => profile.Role == DriveRole.Extra))
+                AddDriveTab(profile);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
+        {
+            AddDriveButton.IsEnabled = false;
+            DriveProfilesText.Text = "Drive profiles are unavailable: " + ex.Message;
+        }
+    }
+
+    private System.Windows.Controls.TabItem AddDriveTab(DriveProfile profile)
+    {
+        var tab = new DiskJanitorTab { Drive = profile.Key, Profile = profile };
+        var item = new System.Windows.Controls.TabItem { Header = $"{profile.DisplayName} ({profile.Mount.TrimEnd('\\')})", Content = tab };
+        System.Windows.Automation.AutomationProperties.SetName(item, $"{profile.DisplayName} drive");
+        DriveTabs.Items.Add(item);
+        return item;
+    }
+
+    private async void AddDrive_Click(object sender, RoutedEventArgs e)
+    {
+        var janitor = JanitorEnvironment.Current;
+        try
+        {
+            string configuration = janitor.ConfigurationDirectory;
+            var set = DriveProfileSet.Load(configuration) ?? throw new InvalidDataException("Open the DiskJanitor tab again to prepare drive profiles.");
+            string system = SystemMount;
+            var volumes = await Task.Run(() => VolumeIdentity.Discover(system));
+            var enrolled = set.Profiles.Select(profile => profile.VolumeId).OfType<string>().ToHashSet(StringComparer.Ordinal);
+            if (AddDriveDialog.Ask(this, volumes, enrolled) is not { } choice)
+                return;
+            var (next, profile, rules) = DriveProfileMigration.Enroll(set, choice.Candidate, choice.Name, DateTimeOffset.UtcNow);
+            // The rule file exists before the profile refers to it; automatic checks start off.
+            DiskJanitorDataPlan.Save(Path.Combine(configuration, "drives"), profile.Key + ".json", rules, null);
+            next.Save(configuration);
+            janitor.SetValue(profile.ScheduleValue, new DiskJanitorSchedule(false, 30).Serialize(), Microsoft.Win32.RegistryValueKind.String);
+            DriveTabs.SelectedItem = AddDriveTab(profile);
+            DriveProfilesText.Text = $"Added {profile.DisplayName}. Preview and save its rules, then turn on automatic checks if you want them.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException or InvalidOperationException)
+        {
+            DriveProfilesText.Text = ex.Message;
+        }
     }
 
     private bool _closeAfterCleanup;

@@ -6,6 +6,7 @@
 # DiskJanitor capability: data-drive-editor-v2
 # DiskJanitor capability: drive-controls-v3
 # DiskJanitor capability: cleanup-plan-v1
+# DiskJanitor capability: enrolled-drives-v1
 # DiskJanitor engine version: 2.0.0
 [CmdletBinding()]
 param([switch]$WhatIf, [switch]$Force, [switch]$Scheduled, [string]$TestRoot, [switch]$Manual,
@@ -1438,8 +1439,13 @@ if ($PlanDirectory -and (-not $Manual -or -not $WhatIf -or $ExecutePlan -or $Pre
 if ($ExecutePlan -and (-not $Manual -or $WhatIf -or -not $PlanDigest -or $PreviewFolder -or $ExpectedThresholds -or $ExpectedPriorities)) {
     throw 'ExecutePlan requires -Manual and the reviewed plan digest.'
 }
-if (-not $protocol -and ($StopEvent -or $OwnerPid -or $PlanDigest -or $PSBoundParameters.ContainsKey('Drive'))) {
-    throw 'Drive, PlanDigest, StopEvent and OwnerPid are for reviewed cleanup plans.'
+if (-not $protocol -and ($StopEvent -or $OwnerPid -or $PlanDigest -or
+        ($PSBoundParameters.ContainsKey('Drive') -and -not ($DescribeDataDrive -or $PreviewDataDrive)))) {
+    throw 'Drive, PlanDigest, StopEvent and OwnerPid are for reviewed cleanup plans and drive step previews.'
+}
+if (($DescribeDataDrive -or $PreviewDataDrive) -and $Drive -eq 'System') {
+    if ($PSBoundParameters.ContainsKey('Drive')) { throw 'Step previews are for D: or an enrolled drive.' }
+    $Drive = 'Data'
 }
 if ($protocol) {
     $cleanupEngineItem = Get-Item -LiteralPath (Join-Path $installRoot 'CleanupEngine.ps1') -Force
@@ -1509,6 +1515,15 @@ try {
         ($ScheduledDrive -ne 'Both' -or [IO.File]::Exists((Join-Path $priorityRoot 'data-drive-cleanup.json')))
     if ($Scheduled -and $ScheduledDrive -notin 'System', 'Both') { return }
     if ($DescribeDataDrive -or $PreviewDataDrive) {
+        if ($Drive -ne 'Data') {
+            $cleanupEngineItem = Get-Item -LiteralPath (Join-Path $installRoot 'CleanupEngine.ps1') -Force
+            if ($cleanupEngineItem.PSIsContainer -or ($cleanupEngineItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'CleanupEngine.ps1 must be a regular script file beside the engine.'
+            }
+            . $cleanupEngineItem.FullName
+            Initialize-CleanupNative
+            if (-not (Use-DataDriveTarget $Drive)) { throw 'This drive is not connected. Connect it to preview a step.' }
+        }
         . (Get-DataDriveModulePath)
         if ($DescribeDataDrive) { New-DataDrivePlan $DescribeDataDrive }
         elseif ($DataDrivePreviewPlan) { Invoke-DataDriveCleanup -Preview -IgnoreTrigger -PlanFile $DataDrivePreviewPlan }

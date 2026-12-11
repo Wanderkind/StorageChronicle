@@ -91,6 +91,10 @@ internal sealed class JanitorEnvironment
         }
     }
 
+    /// <summary>A read-only copy of the named values, for migration adapters and backups.</summary>
+    public Dictionary<string, object?> Snapshot(IEnumerable<string> names) =>
+        names.Distinct(StringComparer.Ordinal).ToDictionary(name => name, GetValue, StringComparer.Ordinal);
+
     public void SetValue(string name, object value, RegistryValueKind kind)
     {
         if (_registryFile is null)

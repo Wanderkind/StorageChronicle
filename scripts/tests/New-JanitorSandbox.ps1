@@ -6,7 +6,7 @@ registry, a private configuration folder and an empty snapshot database location
 Prints the sandbox path. Refuses to overlap the live configuration or installed engine.
 #>
 [CmdletBinding()]
-param([string]$Root, [int]$Entries = 40, [switch]$LongPaths)
+param([string]$Root, [int]$Entries = 40, [switch]$LongPaths, [switch]$DisconnectedDrive)
 
 $ErrorActionPreference = 'Stop'
 if (-not $Root) { $Root = Join-Path ([IO.Path]::GetTempPath()) ('sc-ui-' + [guid]::NewGuid().ToString('N')) }
@@ -80,6 +80,18 @@ $registry = [ordered]@{
     ScheduleVersion = @{ kind = 'DWord'; value = 1 }
     SystemSchedule = @{ kind = 'String'; value = '0:480' }
     DataSchedule = @{ kind = 'String'; value = '0:480' }
+}
+if ($DisconnectedDrive) {
+    # An enrolled drive whose (invented) volume is not connected.
+    $volumeId = '\\?\Volume{00000000-0000-0000-0000-00000000beef}\|0000beef|NTFS'
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $key = 'Volume' + ([BitConverter]::ToString($sha.ComputeHash([Text.UTF8Encoding]::new($false).GetBytes($volumeId))).Replace('-', '').ToLowerInvariant()).Substring(0, 16)
+    $profiles = [ordered]@{ version = 1; migratedFrom = 'sandbox'; profiles = @(
+        [ordered]@{ key = 'System'; role = 'System'; volumeId = $null; displayName = 'C:'; mount = 'C:\'; enrolledUtc = '2026-12-12T00:00:00+00:00' },
+        [ordered]@{ key = 'Data'; role = 'Data'; volumeId = $null; displayName = 'D:'; mount = 'D:\'; enrolledUtc = '2026-12-12T00:00:00+00:00' },
+        [ordered]@{ key = $key; role = 'Extra'; volumeId = $volumeId; displayName = 'Fixture USB'; mount = 'E:\'; enrolledUtc = '2026-12-12T00:00:00+00:00' }) }
+    [IO.File]::WriteAllText((Join-Path $config 'drives.json'), (ConvertTo-Json $profiles -Depth 4))
+    $registry["${key}Schedule"] = @{ kind = 'String'; value = '0:30' }
 }
 [IO.File]::WriteAllText((Join-Path $Root 'registry.json'), (ConvertTo-Json $registry -Depth 4))
 $Root

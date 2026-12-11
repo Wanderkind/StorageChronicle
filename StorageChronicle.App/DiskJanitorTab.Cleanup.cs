@@ -17,10 +17,14 @@ public partial class DiskJanitorTab
     private long? _currentFree;
     private readonly DispatcherTimer _stoppingTimer = new() { Interval = TimeSpan.FromSeconds(1) };
 
-    private string EngineDrive => IsDataDrive ? "Data" : "System";
+    private string EngineDrive => Drive;
 
-    private string VolumeRoot => IsDataDrive ? @"D:\" :
-        Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows)) ?? @"C:\";
+    // Enrolled drives are found by volume identity; the saved letter is only a fallback label.
+    private string VolumeRoot => IsEnrolledDrive
+        ? (Profile is { VolumeId: { } id } ? VolumeIdentity.FindMount(id) : null) ?? Profile?.Mount ?? @"?:\"
+        : IsDataDrive ? @"D:\" : Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows)) ?? @"C:\";
+
+    private bool DriveConnected => !IsEnrolledDrive || (Profile is { VolumeId: { } id } && VolumeIdentity.FindMount(id) is not null);
 
     private CleanupMode SelectedMode => ModeChoice.SelectedIndex switch
     {
@@ -47,6 +51,9 @@ public partial class DiskJanitorTab
         {
             string directory = Janitor.ResolveInstallDirectory();
             var files = new List<string> { "Invoke-DiskJanitor.ps1", "CleanupEngine.ps1" };
+            if (IsEnrolledDrive && !ReadEngineHeader(Path.Combine(directory, "Invoke-DiskJanitor.ps1"))
+                    .Contains("# DiskJanitor capability: enrolled-drives-v1", StringComparer.Ordinal))
+                throw new IOException("Install the matching DiskJanitor engine to manage enrolled drives.");
             if (IsDataDrive) files.Add("DataDriveCleanup.ps1");
             HashSet<string>? common = null;
             string? version = null;
@@ -200,9 +207,17 @@ public partial class DiskJanitorTab
             });
             _currentFree = free;
             string targetText = target is { } t ? $" · target {CleanupPolicy.FormatGiB(t)}" : "";
+            string name = Profile is { } profile ? $"{profile.DisplayName} · " : "";
+            if (!DriveConnected)
+            {
+                _currentFree = null;
+                VolumeText.Text = $"{name}not connected. Cleanup and automatic checks are paused; settings and history are kept.";
+                UpdateRunButton();
+                return;
+            }
             VolumeText.Text = free is null
-                ? $"{root.TrimEnd('\\')} is unavailable (offline or not ready){targetText}"
-                : $"{root.TrimEnd('\\')} · {CleanupPolicy.FormatGiB(free)} free of {CleanupPolicy.FormatGiB(total)}{targetText} · measured {DateTime.Now:t}";
+                ? $"{name}{root.TrimEnd('\\')} is unavailable (offline or not ready){targetText}"
+                : $"{name}{root.TrimEnd('\\')} · {CleanupPolicy.FormatGiB(free)} free of {CleanupPolicy.FormatGiB(total)}{targetText} · measured {DateTime.Now:t}";
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
