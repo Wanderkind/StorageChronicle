@@ -51,10 +51,51 @@ public sealed record DiskJanitorSchedule(bool Enabled, int Minutes)
         return next;
     }
 
+    /// <summary>
+    /// Whether a poll at <paramref name="nowUtc"/> runs this drive. Mirrors Test-DiskJanitorDue in
+    /// DiskJanitorSchedule.ps1: a full interval (less 5 seconds) since the last check, at least one
+    /// interval since sign-in, and a sign-in-aligned boundary passed since the last check. One poll
+    /// runs a drive at most once, so sleep, resume and clock jumps never cause a catch-up storm.
+    /// </summary>
+    public bool IsDue(DateTime signInUtc, DateTime nowUtc, DateTime? lastCheckUtc)
+    {
+        if (!Enabled)
+            return false;
+        if (lastCheckUtc is { } last && (nowUtc - last).TotalSeconds < Minutes * 60 - 5)
+            return false;
+        double slot = Math.Floor((nowUtc - signInUtc).TotalMinutes / Minutes);
+        if (slot < 1)
+            return false;
+        if (lastCheckUtc is not { } previous || previous < signInUtc)
+            return true;
+        return previous < signInUtc.AddMinutes(slot * Minutes);
+    }
+
     public string Serialize()
     {
         if (Minutes is < MinimumMinutes or > MaximumMinutes)
             throw new ArgumentException("Enter a check interval from 1 to 1,440 whole minutes.");
         return FormattableString.Invariant($"{(Enabled ? 1 : 0)}:{Minutes}");
     }
+}
+
+public enum ScheduledBand { AboveTrigger, Preventive, Urgent }
+
+/// <summary>
+/// Scheduled cleanup policy shared by every drive. At or above the preventive trigger nothing runs;
+/// from the urgent trigger (inclusive) up to the preventive trigger, preventive cleanup waits for AC
+/// power and idle time; below the urgent trigger it runs at once. Equal triggers disable the
+/// preventive band. Urgency never overrides safety checks or a disabled schedule.
+/// </summary>
+public static class ScheduledPolicy
+{
+    public static ScheduledBand Band(long freeBytes, long urgentBytes, long preventiveBytes) =>
+        freeBytes >= preventiveBytes ? ScheduledBand.AboveTrigger
+        : freeBytes >= urgentBytes ? ScheduledBand.Preventive
+        : ScheduledBand.Urgent;
+
+    /// <summary>Drives due at one poll, in dispatch order. Each runs once and records its own checkpoint.</summary>
+    public static IReadOnlyList<string> DueDrives(DateTime signInUtc, DateTime nowUtc,
+        IEnumerable<(string Key, DiskJanitorSchedule Schedule, DateTime? LastCheckUtc)> drives) =>
+        drives.Where(drive => drive.Schedule.IsDue(signInUtc, nowUtc, drive.LastCheckUtc)).Select(drive => drive.Key).ToList();
 }
