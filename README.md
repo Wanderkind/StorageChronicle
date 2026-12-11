@@ -2,7 +2,7 @@
 
 A local, read-only Windows disk-space **snapshot comparator** built with .NET 10 and WPF.
 
-**Status:** Phases 1A–1G are consolidated in a **draft pre-main review branch**. Historical Windows checks confirmed many functions, but the final review head, its comparison-accounting correction, and the full 74-test suite have **not yet passed Windows verification**. Do not merge or release until the documented gate passes. An ordinary desktop process cannot run privileged VSS diagnostics; no automatic elevation is performed.
+Windows x64 preview builds are available on the [releases page](https://github.com/Wanderkind/StorageChronicle/releases). Privileged VSS diagnostics require an elevated command shell. StorageChronicle runs without automatic elevation.
 
 ## What it does now
 
@@ -26,19 +26,23 @@ From non-elevated Windows PowerShell in this repository, install DiskJanitor for
 
     powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\diskjanitor\Install-DiskJanitor.ps1
 
-The default location is %LOCALAPPDATA%\DiskJanitor. For a fresh installation, use -InstallDirectory with an absolute path on a local fixed drive to choose another directory. Upgrades use the existing path to preserve settings, cooldowns, and logs. The installer records the location for the app in the current user's registry. Use -Preview to inspect the task definition or -Uninstall to remove the scheduled task. Upgrades preserve the existing DiskJanitor task for this user. The task checks 30 minutes after sign-in and every 30 minutes thereafter, independently of StorageChronicle.
+The default location is %LOCALAPPDATA%\DiskJanitor. For a fresh installation, use -InstallDirectory with an absolute path on a local fixed drive to choose another directory. Upgrades use the existing path to preserve settings, cooldowns, and logs. The installer records the location for the app in the current user's registry. Use -Preview to inspect the task definition or -Uninstall to remove the scheduled task. Keep `DiskJanitorLauncher.cs`, `DiskJanitorSchedule.ps1`, and `DataDriveCleanup.ps1` beside the installer and the main engine script.
+
+Open **Automatic checks** on either drive tab to turn its scheduled checks on or off, or enter an interval from 1 to 1,440 minutes. Select **Save schedule** on that drive. The default is 30 minutes after sign-in and every 30 minutes thereafter. The task uses both saved schedules while StorageChronicle is closed. Its launcher skips PowerShell when both schedules are off and starts it without a console when a schedule is enabled. Manual preview and cleanup remain available when automatic checks are off.
 
 Open the **DiskJanitor** tab to save the urgent, preventive, and target thresholds, preview eligible items, confirm manual cleanup, and review the last completed run. Use **Cleanup priorities** in the tab to reorder or remove built-in cleanup steps. Use **Available steps** to add a removed step back. Save the order before previewing or running cleanup. An empty saved list disables all cleanup steps. Choose **Restore default** to restore the full list and its original order. The engine reads priorities.json from %LOCALAPPDATA%\DiskJanitor. It reads settings.json and writes its logs beside the installed script. It resolves the current Windows profile and application-data folders at runtime. Cleanup remains limited to approved locations within that profile on the Windows system volume. Redirected directories outside that scope are skipped.
 
-To include a disposable folder, open **Cleanup priorities** and use **Choose folder to preview…**. Review the listed files and total, select **Add previewed folder**, then select **Save order** to enable it for future manual and scheduled cleanup. Custom folders must be on the Windows system drive inside your profile. DiskJanitor keeps folders and checks only `.tmp`, `.log`, `.dmp`, and `.cache` files created and last modified more than 24 hours ago. It skips protected, synced, redirected, project, and built-in managed locations and applies the existing file safety checks. Each run checks what is eligible at that time. If the selected folder is replaced, remove its step and preview it again to approve the replacement.
+To include a disposable folder, open **Cleanup priorities**, choose **Custom folder** in **Available steps**, and select **Preview step…**. Review the listed files and total, then select **Add step** and **Save order**. On the Windows system drive, custom folders must be inside your profile. DiskJanitor keeps folders and checks only `.tmp`, `.log`, `.dmp`, and `.cache` files created and last modified more than 24 hours ago. It skips protected, synced, redirected, project, and built-in managed locations and applies the existing file safety checks. Each run checks what is eligible at that time. If the selected folder is replaced, remove its step and preview it again to approve the replacement.
 
-### Optional D: emergency cleanup
+### Optional D: cleanup
 
-An approved `%LOCALAPPDATA%\DiskJanitor\data-drive-cleanup.json` enables a separate check for a fixed NTFS D: volume. It runs after the scheduled system-drive check and starts below 8 GiB. It stops at 20 GiB or when the approved candidates are exhausted. The plan can include groups of exact files and a rule for matching monthly Lichess downloads in an explicitly selected `lichess-database` folder. A new or changed file blocks an exact group, and changed volume, folder, or file identities block cleanup. Folders are retained.
+Open **DiskJanitor → D:** for the same settings, schedule, priorities, preview, manual cleanup, and run history controls. Choose an available step to add a file or folder. Save settings and priority changes before previewing the full cleanup. **Reload saved** discards unsaved edits for the current drive.
+
+The per-user plan is stored in `%LOCALAPPDATA%\DiskJanitor\data-drive-cleanup.json`. It applies to a fixed NTFS D: volume. New D: configurations use the standard 8 GiB urgent, 15 GiB preventive, and 20 GiB target thresholds. Preventive cleanup waits for AC power and at least 10 minutes of idle time. Existing D: thresholds continue to be read from the saved plan. The plan can include groups of exact files and a rule for matching monthly Lichess downloads in an explicitly selected `lichess-database` folder. A new or changed file blocks an exact group, and changed volume, folder, or file identities block cleanup. Folders are retained.
 
 To generate a plan, pass `-DescribeDataDrive <sources.json>` to `Invoke-DiskJanitor.ps1`. The input object has a `groups` array with a full D: `path` and a `kind` of `exact` or `lichess` per entry. This command writes the plan to standard output. Review the generated plan before saving it in the per-user location. Use `-PreviewDataDrive` to list current candidates without waiting for the trigger.
 
-Manual cleanup can run during desktop use and retains protected paths, file-age checks, tool activity checks, emergency-only cache limits, and cooldowns.
+Manual cleanup can run during desktop use and retains each drive's file and activity checks. System-drive caches also retain their free-space limits and cooldowns.
 
 ## Start on Windows
 

@@ -4,14 +4,23 @@ using System.Text.RegularExpressions;
 namespace StorageChronicle.Core;
 
 public sealed record DiskJanitorRun(DateTimeOffset Finished, string Drive, string Source, string Outcome,
-    long BeforeBytes, long AfterBytes, string Details)
+    long? BeforeBytes, long? AfterBytes, string Details)
 {
     private static readonly Regex Line = new(@"^\[(?<time>[^\]]+)\] (?<level>[A-Z]+) (?<message>.*)$");
     private static readonly Regex Start = new(
         @"^(?<drive>[A-Za-z]:) free before: (?<bytes>[0-9]+) bytes .* WhatIf=(?<preview>True|False) Scheduled=(?<scheduled>True|False)");
     private static readonly Regex FreeAfter = new(@"(?:^[A-Za-z]: free after run: |Free after(?: check)?: )(?<bytes>[0-9]+) bytes");
+    private static readonly Regex LegacyDataRemoval = new(@"^D: removed [0-9]+ candidates totaling ");
+    private static readonly Regex DataFree = new(@"^Has (?<bytes>[0-9]+) bytes", RegexOptions.IgnoreCase);
+    private static readonly Regex DataRemoval = new(@"^Removed (?<count>[0-9]+) ", RegexOptions.IgnoreCase);
+    private const string DataCompleted = "D: completed run | ";
 
-    public static DiskJanitorRun? ReadLastCompleted(string logDirectory)
+    public static DiskJanitorRun? ReadLastCompleted(string logDirectory) => ReadLatest(logDirectory, ParseLastCompleted);
+
+    public static DiskJanitorRun? ReadLastDataDriveCheck(string logDirectory) =>
+        ReadLatest(logDirectory, ParseLastDataDriveCheck);
+
+    private static T? ReadLatest<T>(string logDirectory, Func<IEnumerable<string>, T?> parse) where T : class
     {
         var directory = new DirectoryInfo(logDirectory);
         if (!directory.Exists)
@@ -25,7 +34,7 @@ public sealed record DiskJanitorRun(DateTimeOffset Finished, string Drive, strin
                     CultureInfo.InvariantCulture, DateTimeStyles.None, out _) ||
                 (file.Attributes & FileAttributes.ReparsePoint) != 0)
                 continue;
-            var last = ParseLastCompleted(ReadLog(file.FullName));
+            var last = parse(ReadLog(file.FullName));
             if (last is not null)
                 return last;
         }
@@ -39,6 +48,72 @@ public sealed record DiskJanitorRun(DateTimeOffset Finished, string Drive, strin
         while (reader.ReadLine() is { } line)
             yield return line;
     }
+
+    public static DiskJanitorRun? ParseLastDataDriveCheck(IEnumerable<string> lines)
+    {
+        const string scheduledPrefix = "D: scheduled result | ";
+        const string manualPrefix = "D: manual result | ";
+        DiskJanitorRun? last = null;
+        bool legacyScheduled = false;
+        foreach (string text in lines)
+        {
+            var line = Line.Match(text);
+            if (!line.Success)
+                continue;
+            string message = line.Groups["message"].Value;
+            string level = line.Groups["level"].Value;
+            if (level == "INFO" && Start.Match(message) is { Success: true } start)
+            {
+                legacyScheduled = start.Groups["scheduled"].Value == "True" && start.Groups["preview"].Value == "False";
+                continue;
+            }
+
+            if (level != "DATA" || !DateTimeOffset.TryParseExact(line.Groups["time"].Value, "yyyy-MM-dd HH:mm:ss zzz",
+                    CultureInfo.InvariantCulture, DateTimeStyles.None, out var finished))
+                continue;
+
+            if (message.StartsWith(DataCompleted, StringComparison.Ordinal))
+            {
+                string[] fields = message[DataCompleted.Length..].Split(" | ", 5, StringSplitOptions.None);
+                if (fields.Length == 5 && fields[0] is "Scheduled" or "Manual" && fields[1].Length > 0)
+                    last = new(finished, "D:", fields[0], fields[1], ReadBytes(fields[2]), ReadBytes(fields[3]), fields[4]);
+                legacyScheduled = false;
+            }
+            else if (message.StartsWith(scheduledPrefix, StringComparison.Ordinal))
+                last = ParseLegacyDataResult(finished, "Scheduled", message[scheduledPrefix.Length..]);
+            else if (message.StartsWith(manualPrefix, StringComparison.Ordinal))
+                last = ParseLegacyDataResult(finished, "Manual", message[manualPrefix.Length..]);
+            else if (legacyScheduled && (message.StartsWith("D: has ", StringComparison.Ordinal) ||
+                LegacyDataRemoval.IsMatch(message) ||
+                message.StartsWith("D: deferred | ", StringComparison.Ordinal) ||
+                message.StartsWith("D: cleanup skipped | ", StringComparison.Ordinal)))
+            {
+                last = ParseLegacyDataResult(finished, "Scheduled", message[3..]);
+                legacyScheduled = false;
+            }
+        }
+        return last;
+    }
+
+    private static DiskJanitorRun ParseLegacyDataResult(DateTimeOffset finished, string source, string message)
+    {
+        long? free = ReadBytes(DataFree.Match(message).Groups["bytes"].Value);
+        if (free is not null)
+            return new(finished, "D:", source, "OK", free, free, "");
+
+        long? after = ReadBytes(FreeAfter.Match(message).Groups["bytes"].Value);
+        var removed = DataRemoval.Match(message);
+        if (removed.Success)
+            return new(finished, "D:", source, removed.Groups["count"].Value == "0" ? "No items removed" : "Cleanup complete",
+                null, after, "");
+        string outcome = message.StartsWith("Deferred", StringComparison.OrdinalIgnoreCase) ? "Deferred" :
+            message.StartsWith("Cleanup skipped", StringComparison.OrdinalIgnoreCase) ? "Completed with errors" : "No items removed";
+        int separator = message.IndexOf(" | ", StringComparison.Ordinal);
+        return new(finished, "D:", source, outcome, null, after, separator >= 0 ? message[(separator + 3)..] : message);
+    }
+
+    private static long? ReadBytes(string value) =>
+        long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out long bytes) ? bytes : null;
 
     public static DiskJanitorRun? ParseLastCompleted(IEnumerable<string> lines)
     {

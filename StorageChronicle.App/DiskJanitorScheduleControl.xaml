@@ -1,0 +1,20 @@
+<UserControl x:Class="StorageChronicle.App.DiskJanitorScheduleControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Loaded="Schedule_Loaded">
+    <GroupBox Header="Automatic checks" Padding="10" Margin="0,0,0,12">
+        <DockPanel>
+            <TextBlock x:Name="ScheduleStatus" DockPanel.Dock="Bottom" Margin="0,7,0,0" Foreground="DimGray"
+                       TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+            <WrapPanel>
+                <CheckBox x:Name="AutomaticChecks" Content="Enable automatic checks" VerticalAlignment="Center"
+                          Checked="Schedule_Changed" Unchecked="Schedule_Changed" IsEnabled="False"/>
+                <Label Content="Check every (minutes)" Target="{Binding ElementName=CheckMinutes}" Margin="12,0,4,0"/>
+                <TextBox x:Name="CheckMinutes" Width="60" Padding="6,3" VerticalAlignment="Center"
+                         TextChanged="Schedule_Changed" IsEnabled="False"/>
+                <Button x:Name="SaveSchedule" Content="Save schedule" Padding="12,4" Margin="12,0,0,0"
+                        Click="Schedule_Save" IsEnabled="False"/>
+            </WrapPanel>
+        </DockPanel>
+    </GroupBox>
+</UserControl>

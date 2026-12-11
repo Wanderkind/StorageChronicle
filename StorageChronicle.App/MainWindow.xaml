@@ -289,7 +289,14 @@
                 </Grid>
             </TabItem>
             <TabItem x:Name="DiskJanitorPage" Header="DiskJanitor">
-                <local:DiskJanitorTab/>
+                <TabControl Margin="6">
+                    <TabItem x:Name="DiskJanitorSystemTab" Header="System drive">
+                        <local:DiskJanitorTab/>
+                    </TabItem>
+                    <TabItem Header="D:">
+                        <local:DiskJanitorTab Drive="Data"/>
+                    </TabItem>
+                </TabControl>
             </TabItem>
         </TabControl>
 

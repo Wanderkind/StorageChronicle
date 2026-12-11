@@ -3,10 +3,15 @@
 # DiskJanitor capability: selected-cleanup-v1
 # DiskJanitor capability: custom-folders-v1
 # DiskJanitor capability: data-drive-cleanup-v1
+# DiskJanitor capability: data-drive-editor-v2
+# DiskJanitor capability: drive-controls-v3
 [CmdletBinding()]
 param([switch]$WhatIf, [switch]$Force, [switch]$Scheduled, [string]$TestRoot, [switch]$Manual,
     [string]$ExpectedThresholds, [string]$ExpectedPriorities, [string]$PreviewFolder,
-    [ValidateNotNullOrEmpty()][string]$DescribeDataDrive, [switch]$PreviewDataDrive)
+    [ValidateNotNullOrEmpty()][string]$DescribeDataDrive, [switch]$PreviewDataDrive,
+    [ValidateNotNullOrEmpty()][string]$DataDrivePreviewPlan,
+    [ValidatePattern('\A[0-9A-Fa-f]{64}\z')][string]$RunDataDrive,
+    [ValidateSet('System','Data','Both')][string]$ScheduledDrive = 'Both')
 
 $ErrorActionPreference = 'Stop'
 $profileRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
@@ -16,7 +21,7 @@ $windowsRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows
 if (-not $profileRoot -or -not $localRoot -or -not $roamingRoot -or -not $windowsRoot) {
     throw 'Could not resolve the current Windows user folders or system volume.'
 }
-if ($Manual -or $DescribeDataDrive -or $PreviewDataDrive) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
+if ($Manual -or $DescribeDataDrive -or $PreviewDataDrive -or $RunDataDrive) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
 $systemRoot = [IO.Path]::GetPathRoot($windowsRoot)
 if ($systemRoot -notmatch '^[A-Za-z]:\\$') { throw 'Could not resolve a local Windows system volume.' }
 $volumeLabel = $systemRoot.TrimEnd('\')
@@ -113,6 +118,14 @@ function Log([string]$Level, [string]$Message) {
     $line = '[{0}] {1} {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'), $Level, $Message
     Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
     Write-Information $line -InformationAction Continue
+}
+function Write-DataDriveOutcome([string]$Outcome, [Nullable[long]]$Before, [Nullable[long]]$After, [string]$Details) {
+    if ($WhatIf) {
+        Log 'DATA' "D: $Outcome | $Details"
+        return
+    }
+    $source = if ($RunDataDrive) { 'Manual' } else { 'Scheduled' }
+    Log 'DATA' "D: completed run | $source | $Outcome | $Before | $After | $Details"
 }
 function Skip([string]$Path, [string]$Reason) {
     if ($WhatIf) {
@@ -1169,6 +1182,14 @@ if (($DescribeDataDrive -or $PreviewDataDrive) -and
     ($Manual -or $Scheduled -or $Force -or $TestRoot -or $PreviewFolder -or ($DescribeDataDrive -and $PreviewDataDrive))) {
     throw 'Use DescribeDataDrive or PreviewDataDrive as a separate read-only operation.'
 }
+if ($DataDrivePreviewPlan -and -not $PreviewDataDrive) { throw 'DataDrivePreviewPlan is for read-only D: previews.' }
+if ($RunDataDrive -and ($Scheduled -or $Manual -or $Force -or $WhatIf -or $TestRoot -or $PreviewFolder -or
+        $DescribeDataDrive -or $PreviewDataDrive -or $ExpectedThresholds -or $ExpectedPriorities)) {
+    throw 'RunDataDrive requires its own manual invocation and the previewed plan revision.'
+}
+if ($PSBoundParameters.ContainsKey('ScheduledDrive') -and (-not $Scheduled -or $TestRoot)) {
+    throw 'ScheduledDrive is for a scheduled check only.'
+}
 if ($TestRoot) {
     $TestRoot = [IO.Path]::GetFullPath($TestRoot).TrimEnd('\')
     if (-not $Force -or $Scheduled -or [IO.Path]::GetDirectoryName($TestRoot) -ne $tempRoot -or
@@ -1205,12 +1226,20 @@ try {
     if ([IO.File]::Exists($logPath) -and ([IO.File]::GetAttributes($logPath) -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Log file is a reparse point at $logPath"
     }
-    $runScheduledDataDrive = $Scheduled -and -not $TestRoot -and
-        [IO.File]::Exists((Join-Path $priorityRoot 'data-drive-cleanup.json'))
+    $runScheduledDataDrive = $Scheduled -and -not $TestRoot -and $ScheduledDrive -ne 'System' -and
+        ($ScheduledDrive -eq 'Data' -or [IO.File]::Exists((Join-Path $priorityRoot 'data-drive-cleanup.json')))
+    if ($Scheduled -and $ScheduledDrive -eq 'Data') { return }
     if ($DescribeDataDrive -or $PreviewDataDrive) {
         . (Get-DataDriveModulePath)
         if ($DescribeDataDrive) { New-DataDrivePlan $DescribeDataDrive }
+        elseif ($DataDrivePreviewPlan) { Invoke-DataDriveCleanup -Preview -IgnoreTrigger -PlanFile $DataDrivePreviewPlan }
         else { Invoke-DataDriveCleanup -Preview -IgnoreTrigger }
+        return
+    }
+    if ($RunDataDrive) {
+        . (Get-DataDriveModulePath)
+        try { Invoke-DataDriveCleanup -ManualRun -ExpectedRevision $RunDataDrive }
+        catch { Write-DataDriveOutcome 'Completed with errors' -Details $_.Exception.Message; throw }
         return
     }
     $before = Free
@@ -1360,8 +1389,11 @@ try {
         if ($runScheduledDataDrive) {
             try {
                 . (Get-DataDriveModulePath)
-                Invoke-DataDriveCleanup -Preview:$WhatIf
-            } catch { Log 'DATA' "D: cleanup skipped | $($_.Exception.Message)" }
+                if ([IO.File]::Exists($dataDrivePlanPath)) { Invoke-DataDriveCleanup -Preview:$WhatIf }
+                else { Write-DataDriveOutcome 'No items removed' -Details 'No cleanup priorities are configured.' }
+            } catch {
+                Write-DataDriveOutcome 'Completed with errors' -Details $_.Exception.Message
+            }
         }
     } finally {
         if ($entered) { $mutex.ReleaseMutex() }

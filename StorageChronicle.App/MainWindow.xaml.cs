@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.IO;
 using System.Windows;
 using StorageChronicle.Core;
 
@@ -51,6 +52,9 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        string windowsDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (Path.GetPathRoot(windowsDirectory) is { } systemRoot)
+            DiskJanitorSystemTab.Header = systemRoot.TrimEnd(Path.DirectorySeparatorChar);
         RootPathInput.Text = System.IO.Path.GetPathRoot(
             Environment.GetFolderPath(Environment.SpecialFolder.Windows)) ?? @"C:\";
         // Opening the database and counting files per snapshot can take a long

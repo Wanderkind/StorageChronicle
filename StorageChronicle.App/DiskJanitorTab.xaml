@@ -1,9 +1,11 @@
 <UserControl x:Class="StorageChronicle.App.DiskJanitorTab"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:StorageChronicle.App"
              Loaded="Tab_Loaded" Unloaded="Tab_Unloaded">
     <Grid Margin="14">
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
@@ -34,29 +36,32 @@
                     <Label Target="{Binding ElementName=TargetInput}" Content="Cleanup _target" Padding="0,0,0,4"/>
                     <TextBox x:Name="TargetInput" Padding="7,4" TextChanged="Threshold_TextChanged"/>
                 </StackPanel>
-                <Button x:Name="SaveButton" Grid.Column="3" Content="Save settings" Padding="12,5"
-                        VerticalAlignment="Bottom" Click="Save_Click" IsEnabled="False"/>
+                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Bottom">
+                    <Button x:Name="ReloadButton" Content="Reload saved" Padding="12,5" Click="Reload_Click"/>
+                    <Button x:Name="SaveButton" Content="Save settings" Padding="12,5" Margin="8,0,0,0"
+                            Click="Save_Click" IsEnabled="False"/>
+                </StackPanel>
                 <TextBlock Grid.Row="1" Grid.ColumnSpan="4" Margin="0,8,0,0" Foreground="DimGray"
                            Text="Scheduled checks use the saved settings on their next run." TextWrapping="Wrap"/>
             </Grid>
         </GroupBox>
 
-        <Expander Grid.Row="1" x:Name="PriorityExpander" Header="Cleanup priorities" Margin="0,0,0,12">
+        <local:DiskJanitorScheduleControl x:Name="ScheduleControl" Grid.Row="1"/>
+
+        <Expander Grid.Row="2" x:Name="PriorityExpander" Header="Cleanup priorities" Margin="0,0,0,12">
             <DockPanel Margin="12,6,0,0" LastChildFill="True">
                 <TextBlock DockPanel.Dock="Bottom" x:Name="PriorityStatusText" Margin="0,6,0,0" Foreground="DimGray"
                            Text="Steps run from top to bottom. Save the order to apply it." TextWrapping="Wrap"/>
-                <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,8,0,0">
-                    <Button x:Name="ChooseFolderButton" Content="Choose folder to preview…" Padding="12,3"
-                            Click="ChooseFolder_Click" IsEnabled="False"/>
-                    <Button x:Name="AddFolderButton" Content="Add previewed folder" Padding="12,3" Margin="8,0,0,0"
-                            Click="AddFolder_Click" IsEnabled="False"/>
-                </StackPanel>
                 <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
                     <Label DockPanel.Dock="Left" Content="Available steps" Target="{Binding ElementName=AvailablePriorityChoice}"/>
-                    <Button DockPanel.Dock="Right" x:Name="AddPriorityButton" Content="Add step" Padding="12,3"
-                            Margin="8,0,0,0" Click="AddPriority_Click" IsEnabled="False"/>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                        <Button x:Name="PreviewPriorityButton" Content="Preview step…" Padding="12,3"
+                                Margin="8,0,0,0" Click="PreviewPriority_Click" IsEnabled="False"/>
+                        <Button x:Name="AddPriorityButton" Content="Add step" Padding="12,3"
+                                Margin="8,0,0,0" Click="AddPriority_Click" IsEnabled="False"/>
+                    </StackPanel>
                     <ComboBox x:Name="AvailablePriorityChoice" DisplayMemberPath="Label"
-                              SelectionChanged="Priority_SelectionChanged" IsEnabled="False"/>
+                              SelectionChanged="PriorityOption_SelectionChanged" IsEnabled="False"/>
                 </DockPanel>
                 <StackPanel DockPanel.Dock="Right" Margin="10,0,0,0">
                     <Button x:Name="RemovePriorityButton" Content="Remove step" Padding="12,3" Margin="0,0,0,4"
@@ -70,13 +75,13 @@
                     <Button x:Name="SavePriorityButton" Content="Save order" Padding="12,3"
                             Click="SavePriority_Click" IsEnabled="False"/>
                 </StackPanel>
-                <ListBox x:Name="PriorityList" DisplayMemberPath="Label" SelectionChanged="Priority_SelectionChanged" MaxHeight="150"
+                <ListBox x:Name="PriorityList" DisplayMemberPath="Label" SelectionChanged="Priority_SelectionChanged" MinHeight="78" MaxHeight="150"
                          ScrollViewer.HorizontalScrollBarVisibility="Auto"
                          AutomationProperties.Name="Cleanup priority order"/>
             </DockPanel>
         </Expander>
 
-        <GroupBox Grid.Row="2" Header="Last completed run" Padding="10" Margin="0,0,0,12">
+        <GroupBox Grid.Row="3" Header="Last completed run" Padding="10" Margin="0,0,0,12">
             <DockPanel>
                 <Button DockPanel.Dock="Right" Content="Refresh" VerticalAlignment="Top" Padding="10,4"
                         Margin="12,0,0,0" Click="Refresh_Click"/>
@@ -87,7 +92,7 @@
             </DockPanel>
         </GroupBox>
 
-        <DockPanel Grid.Row="3" Margin="0,0,0,8">
+        <DockPanel Grid.Row="4" Margin="0,0,0,8">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top" Margin="12,0,0,0">
                 <Button x:Name="PreviewButton" Content="Preview cleanup" Padding="12,6"
                         Click="Preview_Click" IsEnabled="False"/>
@@ -102,7 +107,7 @@
             </StackPanel>
         </DockPanel>
 
-        <TextBox x:Name="OutputBox" Grid.Row="4" IsReadOnly="True" TextWrapping="Wrap"
+        <TextBox x:Name="OutputBox" Grid.Row="5" IsReadOnly="True" TextWrapping="Wrap"
                  VerticalScrollBarVisibility="Auto" Padding="9" FontFamily="Consolas" FontSize="12"
                  AutomationProperties.Name="DiskJanitor run output"/>
     </Grid>

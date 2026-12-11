@@ -66,10 +66,14 @@ function Copy-InstalledScript([string]$Source, [string]$Destination) {
 
 $taskName = 'Invoke-DiskJanitor'
 $taskFolder = "\DiskJanitor-$sid"
+$launcherName = 'DiskJanitorLauncher.exe'
 $registryPath = 'HKCU:\Software\StorageChronicle\DiskJanitor'
+$registryName = 'HKEY_CURRENT_USER\Software\StorageChronicle\DiskJanitor'
 $legacy = Get-ScheduledTask -TaskName $taskName -TaskPath '\DiskJanitor\' -ErrorAction SilentlyContinue
 if ($legacy -and (Resolve-TaskSid $legacy.Principal.UserId) -eq $sid -and
-    $legacy.Actions.Count -eq 1 -and $legacy.Actions[0].Arguments -match 'Invoke-DiskJanitor\.ps1"\s+-Scheduled$') {
+    $legacy.Actions.Count -eq 1 -and
+    ($legacy.Actions[0].Arguments -match '(Invoke-DiskJanitor\.ps1"\s+-Scheduled|DiskJanitorSchedule\.ps1"\s+-Dispatch)$' -or
+        [IO.Path]::GetFileName($legacy.Actions[0].Execute) -eq $launcherName)) {
     $taskFolder = '\DiskJanitor'
 } else {
     $legacy = $null
@@ -83,6 +87,7 @@ if ($registered -and (Resolve-TaskSid $registered.Principal.UserId) -ne $sid) {
 if ($Uninstall) {
     if ($registered -and $PSCmdlet.ShouldProcess($taskFullName, 'Unregister scheduled task')) {
         Unregister-ScheduledTask -TaskName $taskName -TaskPath $taskPath -Confirm:$false
+        Remove-ItemProperty -LiteralPath $registryPath -Name ScheduleVersion -ErrorAction SilentlyContinue
     }
     return
 }
@@ -120,27 +125,30 @@ $sourceDirectory = Confirm-InstallDirectory $PSScriptRoot
 $scriptName = 'Invoke-DiskJanitor.ps1'
 $scriptPath = Join-Path $workingDirectory $scriptName
 Confirm-RegularScript (Join-Path $sourceDirectory $scriptName)
+$scheduleName = 'DiskJanitorSchedule.ps1'
+$schedulePath = Join-Path $workingDirectory $scheduleName
+Confirm-RegularScript (Join-Path $sourceDirectory $scheduleName)
+$launcherPath = Join-Path $workingDirectory $launcherName
+$launcherSource = Join-Path $sourceDirectory 'DiskJanitorLauncher.cs'
+Confirm-RegularScript $launcherSource
 $dataModule = 'DataDriveCleanup.ps1'
 $includeDataModule = '# DiskJanitor capability: data-drive-cleanup-v1' -cin
     @(Get-Content -LiteralPath (Join-Path $sourceDirectory $scriptName) -TotalCount 8)
 if ($includeDataModule) { Confirm-RegularScript (Join-Path $sourceDirectory $dataModule) }
-$escapedScript = [Security.SecurityElement]::Escape($scriptPath)
+$escapedLauncher = [Security.SecurityElement]::Escape($launcherPath)
 $escapedDirectory = [Security.SecurityElement]::Escape($workingDirectory)
-$windows = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
-if (-not $windows) { throw 'Could not resolve the Windows directory.' }
-$powershellPath = [Security.SecurityElement]::Escape((Join-Path $windows 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+$startAt = [DateTimeOffset]::UtcNow.AddMinutes(1).ToString('yyyy-MM-ddTHH:mm:sszzz', [Globalization.CultureInfo]::InvariantCulture)
 $taskXml = @"
 <?xml version="1.0"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Check the Windows volume 30 minutes after sign-in and every 30 minutes thereafter.</Description>
+    <Description>Check each DiskJanitor drive at its saved interval after Windows sign-in.</Description>
   </RegistrationInfo>
   <Triggers>
-    <LogonTrigger>
-      <Repetition><Interval>PT30M</Interval></Repetition>
-      <UserId>$sid</UserId>
-      <Delay>PT30M</Delay>
-    </LogonTrigger>
+    <TimeTrigger>
+      <Repetition><Interval>PT1M</Interval></Repetition>
+      <StartBoundary>$startAt</StartBoundary>
+    </TimeTrigger>
   </Triggers>
   <Principals>
     <Principal id="DiskJanitorUser">
@@ -159,8 +167,7 @@ $taskXml = @"
   </Settings>
   <Actions Context="DiskJanitorUser">
     <Exec>
-      <Command>$powershellPath</Command>
-      <Arguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "$escapedScript" -Scheduled</Arguments>
+      <Command>$escapedLauncher</Command>
       <WorkingDirectory>$escapedDirectory</WorkingDirectory>
     </Exec>
   </Actions>
@@ -175,30 +182,66 @@ if ($Preview) {
     $definition.XmlText
     return
 }
-if ($registered -and ($registered.Actions.Count -ne 1 -or
-        -not ([string]$registered.Actions[0].Arguments).EndsWith(('"' + $scriptPath + '" -Scheduled'), [StringComparison]::OrdinalIgnoreCase))) {
+$oldAction = '"' + $scriptPath + '" -Scheduled'
+$dispatcherAction = '"' + $schedulePath + '" -Dispatch'
+$arguments = if ($registered -and $registered.Actions.Count -eq 1) { [string]$registered.Actions[0].Arguments } else { '' }
+$currentTask = $registered -and $registered.Actions.Count -eq 1 -and -not $arguments -and
+    [string]::Equals($registered.Actions[0].Execute, $launcherPath, [StringComparison]::OrdinalIgnoreCase)
+if ($registered -and -not $currentTask -and -not $arguments.EndsWith($oldAction, [StringComparison]::OrdinalIgnoreCase) -and
+    -not $arguments.EndsWith($dispatcherAction, [StringComparison]::OrdinalIgnoreCase)) {
     throw "Task $taskFullName does not point to this DiskJanitor installation."
 }
 if (-not $PSCmdlet.ShouldProcess($taskFullName, "Install DiskJanitor in $workingDirectory")) { return }
 
-[void][IO.Directory]::CreateDirectory($workingDirectory)
-$null = Confirm-InstallDirectory $workingDirectory
-if ($includeDataModule) { Copy-InstalledScript (Join-Path $sourceDirectory $dataModule) (Join-Path $workingDirectory $dataModule) }
-Copy-InstalledScript (Join-Path $sourceDirectory $scriptName) $scriptPath
-$installerName = 'Install-DiskJanitor.ps1'
-Copy-InstalledScript (Join-Path $sourceDirectory $installerName) (Join-Path $workingDirectory $installerName)
-
-if ($registered) {
-    $registered
-} else {
+$mutex = [Threading.Mutex]::new($false, ('Global\DiskJanitor-' + $sid))
+$entered = $false
+try {
+    try { $entered = $mutex.WaitOne([TimeSpan]::FromSeconds(15)) } catch [Threading.AbandonedMutexException] { $entered = $true }
+    if (-not $entered) { throw 'DiskJanitor is busy. Retry installation after it finishes.' }
+    [void][IO.Directory]::CreateDirectory($workingDirectory)
+    $null = Confirm-InstallDirectory $workingDirectory
+    $stage = Join-Path $workingDirectory ("diskjanitor-launch-" + [guid]::NewGuid().ToString('N') + '.exe')
     try {
-        $null = $service.GetFolder($taskFolder)
-    } catch {
-        if ($_.Exception.GetBaseException().HResult -notin @(-2147024894, -2147024893)) { throw }
-        $rootFolder = $service.GetFolder('\')
-        $null = $rootFolder.CreateFolder($taskFolder.TrimStart('\'), $null)
+        Add-Type -Path $launcherSource -OutputType WindowsApplication -OutputAssembly $stage
+        Copy-InstalledScript $stage $launcherPath
+    } finally {
+        if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
     }
-    Register-ScheduledTask -TaskName $taskName -TaskPath $taskPath -Xml $definition.XmlText
+    Copy-InstalledScript $launcherSource (Join-Path $workingDirectory 'DiskJanitorLauncher.cs')
+    if ($includeDataModule) { Copy-InstalledScript (Join-Path $sourceDirectory $dataModule) (Join-Path $workingDirectory $dataModule) }
+    Copy-InstalledScript (Join-Path $sourceDirectory $scheduleName) $schedulePath
+    Copy-InstalledScript (Join-Path $sourceDirectory $scriptName) $scriptPath
+    $installerName = 'Install-DiskJanitor.ps1'
+    Copy-InstalledScript (Join-Path $sourceDirectory $installerName) (Join-Path $workingDirectory $installerName)
+
+    if (-not (Test-Path -LiteralPath $registryPath)) { New-Item -Path $registryPath -Force | Out-Null }
+    Set-ItemProperty -LiteralPath $registryPath -Name InstallDirectory -Value $workingDirectory
+    if ($registered -and -not $currentTask -and $registered.State -eq 'Disabled') {
+        foreach ($drive in 'System','Data') {
+            $name = "${drive}Schedule"
+            if ($null -eq [Microsoft.Win32.Registry]::GetValue($registryName, $name, $null)) {
+                New-ItemProperty -LiteralPath $registryPath -Name $name -PropertyType String -Value '0:30' | Out-Null
+            }
+        }
+    }
+    if ($currentTask) { $registered }
+    else {
+        foreach ($drive in 'System','Data') {
+            $name = "${drive}LastAutomaticCheck"
+            if ($null -eq [Microsoft.Win32.Registry]::GetValue($registryName, $name, $null)) {
+                New-ItemProperty -LiteralPath $registryPath -Name $name -PropertyType QWord -Value ([datetime]::UtcNow.ToFileTimeUtc()) | Out-Null
+            }
+        }
+        try { $null = $service.GetFolder($taskFolder) }
+        catch {
+            if ($_.Exception.GetBaseException().HResult -notin @(-2147024894, -2147024893)) { throw }
+            $rootFolder = $service.GetFolder('\')
+            $null = $rootFolder.CreateFolder($taskFolder.TrimStart('\'), $null)
+        }
+        Register-ScheduledTask -TaskName $taskName -TaskPath $taskPath -Xml $definition.XmlText -Force
+    }
+    New-ItemProperty -LiteralPath $registryPath -Name ScheduleVersion -PropertyType DWord -Value 1 -Force | Out-Null
+} finally {
+    if ($entered) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
 }
-if (-not (Test-Path -LiteralPath $registryPath)) { New-Item -Path $registryPath -Force | Out-Null }
-Set-ItemProperty -LiteralPath $registryPath -Name InstallDirectory -Value $workingDirectory
