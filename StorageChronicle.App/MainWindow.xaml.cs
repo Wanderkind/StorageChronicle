@@ -52,6 +52,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        VersionText.Text = "Version " + AppVersion.Display;
         string windowsDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         if (Path.GetPathRoot(windowsDirectory) is { } systemRoot)
             DiskJanitorSystemTab.Header = systemRoot.TrimEnd(Path.DirectorySeparatorChar);
@@ -73,6 +74,9 @@ public partial class MainWindow : Window
             return;
 
         bool showingJanitor = ReferenceEquals(ResultsTabs.SelectedItem, DiskJanitorPage);
+        SubtitleText.Text = showingJanitor
+            ? "Preview eligible files and review permanent cleanup."
+            : "Read-only snapshot comparison · File allocation is not the same as total volume usage.";
         Visibility visibility = showingJanitor ? Visibility.Collapsed : Visibility.Visible;
         SnapshotScanPanel.Visibility = SnapshotComparisonPanel.Visibility = SnapshotSummaryPanel.Visibility = visibility;
         SnapshotSummaryRow.Height = new GridLength(showingJanitor ? 0 : 175);
@@ -934,6 +938,35 @@ public partial class MainWindow : Window
         lines.Add("This is not an itemized explanation of Windows-managed storage.");
         lines.Add("Do not add parent and child folder totals or delete system files based on the residual.");
         return string.Join(Environment.NewLine, lines);
+    }
+
+    private bool _closeAfterCleanup;
+
+    // Closing during DiskJanitor work offers to keep the window open or to stop after the current
+    // file and close once the engine has written its final report. Other processes are never killed.
+    private async void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        if (CleanupCoordinator.Active is not { } operation)
+            return;
+        e.Cancel = true;
+        if (_closeAfterCleanup)
+            return;
+        bool? stop = ChoiceDialog.Show(this, "DiskJanitor is still working",
+            $"{operation.Description} is still running.\n\nCancel and close stops after the current file, records what was done " +
+            "and then closes StorageChronicle. Keep window open lets it finish.",
+            ("Keep window open", false, true), ("Cancel and close", true, false));
+        if (stop != true)
+            return;
+        _closeAfterCleanup = true;
+        operation.RequestStop();
+        StatusText.Text = "Stopping DiskJanitor after the current file…";
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        timer.Tick += (_, _) => Title = $"StorageChronicle — stopping after the current file ({watch.Elapsed.TotalSeconds:N0} s)";
+        timer.Start();
+        await CleanupCoordinator.WhenIdle();
+        timer.Stop();
+        Close();
     }
 
     private static string Signed(long? value) => value is null

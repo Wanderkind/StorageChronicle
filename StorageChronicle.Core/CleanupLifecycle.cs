@@ -199,6 +199,11 @@ public sealed class BoundedLog(int maxCharacters = 256 * 1024)
 
     public void Add(string line)
     {
+        lock (_lines) AddCore(line);
+    }
+
+    private void AddCore(string line)
+    {
         if (line.Length > maxCharacters)
             line = line[..maxCharacters];
         _lines.AddLast(line);
@@ -211,6 +216,11 @@ public sealed class BoundedLog(int maxCharacters = 256 * 1024)
         }
     }
 
-    public override string ToString() =>
+    public override string ToString()
+    {
+        lock (_lines) return Text();
+    }
+
+    private string Text() =>
         (Truncated ? "… earlier diagnostics were omitted …" + Environment.NewLine : "") + string.Join(Environment.NewLine, _lines);
 }

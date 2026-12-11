@@ -26,13 +26,43 @@ From non-elevated Windows PowerShell in this repository, install DiskJanitor for
 
     powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\diskjanitor\Install-DiskJanitor.ps1
 
-The default location is %LOCALAPPDATA%\DiskJanitor. For a fresh installation, use -InstallDirectory with an absolute path on a local fixed drive to choose another directory. Upgrades use the existing path to preserve settings, cooldowns, and logs. The installer records the location for the app in the current user's registry. Use -Preview to inspect the task definition or -Uninstall to remove the scheduled task. Keep `DiskJanitorLauncher.cs`, `DiskJanitorSchedule.ps1`, and `DataDriveCleanup.ps1` beside the installer and the main engine script.
+The default location is %LOCALAPPDATA%\DiskJanitor. For a fresh installation, use -InstallDirectory with an absolute path on a local fixed drive to choose another directory. Upgrades use the existing path to preserve settings, cooldowns, and logs. The installer records the location for the app in the current user's registry. Use -Preview to inspect the task definition or -Uninstall to remove the scheduled task. Keep `DiskJanitorLauncher.cs`, `DiskJanitorSchedule.ps1`, `DataDriveCleanup.ps1` and `CleanupEngine.ps1` beside the installer and the main engine script. The installer never changes schedules, thresholds or priorities that already exist.
 
 Open **Automatic checks** on either drive tab to turn its scheduled checks on or off, or enter an interval from 1 to 1,440 minutes. Select **Save schedule** on that drive. The default interval is 30 minutes. Checks are timed from the previous check: saving a schedule restarts the timer, so the next check comes one full interval after you save, and after a new sign-in the first check comes one interval after signing in. Manual preview and cleanup do not affect this timing. The task uses both saved schedules while StorageChronicle is closed. Its launcher skips PowerShell when both schedules are off and starts it without a console when a schedule is enabled. Manual preview and cleanup remain available when automatic checks are off.
 
-Open the **DiskJanitor** tab to save the urgent, preventive, and target thresholds, preview eligible items, confirm manual cleanup, and review the last completed run and the predicted time of the next automatic check. Use **Cleanup priorities** in the tab to reorder or remove built-in cleanup steps. Use **Available steps** to add a removed step back. Save the order before previewing or running cleanup. An empty saved list disables all cleanup steps. Choose **Restore default** to restore the full list and its original order. The engine reads priorities.json from %LOCALAPPDATA%\DiskJanitor. It reads settings.json and writes its logs beside the installed script. It resolves the current Windows profile and application-data folders at runtime. Cleanup remains limited to approved locations within that profile on the Windows system volume. Redirected directories outside that scope are skipped.
+Open the **DiskJanitor** tab to save the urgent, preventive, and target thresholds, preview eligible files, review and select them, run a manual cleanup, and see the last run and the predicted time of the next automatic check. The drive header shows the volume, its free space, the target and when it was measured. The action bar with **Preview cleanup**, **Delete selected…** and **Cancel** stays visible; settings scroll above the **Review** pane, which you can resize or show on its own.
 
-To include a disposable folder, open **Cleanup priorities**, choose **Custom folder** in **Available steps**, and select **Preview step…**. Review the listed files and total, then select **Add step** and **Save order**. On the Windows system drive, custom folders must be inside your profile. DiskJanitor keeps folders and checks only `.tmp`, `.log`, `.dmp`, and `.cache` files created and last modified more than 24 hours ago. It skips protected, synced, redirected, project, and built-in managed locations and applies the existing file safety checks. Each run checks what is eligible at that time. If the selected folder is replaced, remove its step and preview it again to approve the replacement.
+Use **Cleanup priorities** in the tab to reorder or remove built-in cleanup steps. Use **Available steps** to add a removed step back. Save the order before previewing or running cleanup. An empty saved list disables all cleanup steps. Choose **Restore default** to restore the full list and its original order. The engine reads priorities.json from %LOCALAPPDATA%\DiskJanitor. It reads settings.json and writes its logs beside the installed script. It resolves the current Windows profile and application-data folders at runtime. Cleanup remains limited to approved locations within that profile on the Windows system volume. Redirected directories outside that scope are skipped.
+
+To include a disposable folder, open **Cleanup priorities**, choose **Custom folder** in **Available steps**, and select **Preview step…**. Review the listed files and total, then select **Add step** and **Save order**. On the Windows system drive, custom folders must be inside your profile. DiskJanitor keeps folders and checks only `.tmp`, `.log`, `.dmp`, and `.cache` files created and last modified more than 24 hours ago. It skips protected, synced, redirected, project, and built-in managed locations and applies the existing file safety checks. A custom folder step is a rule that **includes future matches**: scheduled runs check what is eligible at that time. If the selected folder is replaced, remove its step and preview it again to approve the replacement.
+
+#### Manual cleanup is bound to what you reviewed
+
+- **Preview cleanup** is read-only. The engine lists every eligible file with its identity (volume, file ID and creation time), size and modification time, and writes that list to a private per-run folder. Nothing is deleted.
+- Every file starts selected. Clear a file's **Include** box to exclude it. Selections are temporary and do not change the saved order. Excluded files stay excluded when you preview again, and files that changed since the last review stay unselected until you decide.
+- **Delete selected…** first rechecks eligibility read-only. If any newly eligible file appeared or a selected file changed, nothing is deleted and you are asked to preview again. Otherwise only the selected, reviewed files are deleted, in priority order. Each file is opened exclusively and must still be exactly the reviewed file (same identity, size, time, not a link, not locked, still old enough, still inside an approved location). A replaced, moved, locked or linked file is skipped, never substituted.
+- A preview can be used once. Changing thresholds or priorities, reloading, an engine update or a finished attempt requires a new preview.
+- Built-in caches are deleted file by file in manual mode. Bulk tool purges (pip, npm, NuGet, opam) run only in scheduled cleanup.
+
+**Stop when** chooses how a manual run ends:
+
+| Mode | Stops when | Example, 20 GiB target |
+|---|---|---|
+| free space reaches the target (default) | measured free space is at or above the target. Unavailable when the drive already meets it. | 18 GiB free needs about 2 GiB; at 22 GiB nothing runs. |
+| a specific amount is freed | measured free space has grown by the amount, or the selection is exhausted | at 22 GiB, freeing 1 GiB aims for 23 GiB |
+| all selected files are removed | every selected file was processed | at 22 GiB, two selected files at most |
+
+Free space is measured before every file. The projection shows the expected stopping point and that the last file can overshoot. File sizes are estimates; the run reports the measured free-space change separately. Unselected files are never added to reach a goal; when the selection falls short you can run it as a best effort or return to the review. The confirmation names the drive, mode, selected count, estimated size, current free space and goal, and its default button is **Cancel**. Deleted files do not go to the Recycle Bin.
+
+**Cancel** stops after the current file and records what was deleted. Closing the window during a run offers **Keep window open** or **Cancel and close**; the run stops after the current file before the window closes. If StorageChronicle disappears, the engine stops at its next safe point. A run that ends without a final record (for example after a power loss) is shown as **Interrupted** with its last confirmed progress. Deletion is never resumed automatically. Each run ends in an explicit state: no action, deferred, target reached, selection completed, goal not reached, cancelled, interrupted, partially completed, failed or busy. Run records are kept per drive in `%LOCALAPPDATA%\DiskJanitor\runs`.
+
+#### Manual and scheduled authorization are separate
+
+Scheduled checks keep their existing policy: below the preventive trigger they clean up only on AC power after 10 minutes of idle time, below the urgent trigger at once, and they stop at the target, with the existing cooldowns, activity checks and per-run time limits. They evaluate the saved, approved rules at run time. A manual preview, exclusion or selection never changes what scheduled runs may delete.
+
+#### Engine compatibility
+
+The app shows its own version and the engine's version and compatibility in the DiskJanitor tab. This app requires engine 2.x with the `cleanup-plan-v1` capability. With an older engine, snapshot features stay available but cleanup is disabled until you install the matching engine. Engine 2.x refuses the unrestricted manual run used by older apps (preview.7 and earlier) and asks you to update the app. Run the installer from this repository (or from the `DiskJanitor` folder of a package) to upgrade; it keeps the existing folder, settings, schedules, logs and cooldowns, and adds `CleanupEngine.ps1`.
 
 ### Optional D: cleanup
 
@@ -42,7 +72,7 @@ The per-user plan is stored in `%LOCALAPPDATA%\DiskJanitor\data-drive-cleanup.js
 
 To generate a plan, pass `-DescribeDataDrive <sources.json>` to `Invoke-DiskJanitor.ps1`. The input object has a `groups` array with a full D: `path` and a `kind` of `exact` or `lichess` per entry. This command writes the plan to standard output. Review the generated plan before saving it in the per-user location. Use `-PreviewDataDrive` to list current candidates without waiting for the trigger.
 
-Manual cleanup can run during desktop use and retains each drive's file and activity checks. System-drive caches also retain their free-space limits and cooldowns.
+Manual cleanup can run during desktop use and retains each drive's file and activity checks. System-drive caches also retain their free-space limits and cooldowns. On D:, approved exact groups keep their identity and change detection: a new or changed file blocks that group. A D: run that reaches its 3-minute limit is reported as partially completed, never as a success.
 
 ## Start on Windows
 

@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:StorageChronicle.App"
         Title="StorageChronicle" Icon="Assets/StorageChronicle.ico" Height="760" Width="1120"
-        MinWidth="850" MinHeight="600" WindowStartupLocation="CenterScreen">
+        MinWidth="850" MinHeight="600" WindowStartupLocation="CenterScreen" Closing="Window_Closing">
     <Grid Margin="18">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -13,11 +13,16 @@
             <RowDefinition x:Name="SnapshotSummaryRow" Height="175" />
         </Grid.RowDefinitions>
 
-        <StackPanel Grid.Row="0" Margin="0,0,0,14">
-            <TextBlock FontSize="23" FontWeight="SemiBold" Text="StorageChronicle"/>
-            <TextBlock Foreground="DimGray"
-                       Text="Read-only snapshot comparison · File allocation is not the same as total volume usage."/>
-        </StackPanel>
+        <DockPanel Grid.Row="0" Margin="0,0,0,14">
+            <TextBlock x:Name="VersionText" DockPanel.Dock="Right" VerticalAlignment="Top"
+                       Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"
+                       AutomationProperties.Name="App version"/>
+            <StackPanel>
+                <TextBlock FontSize="23" FontWeight="SemiBold" Text="StorageChronicle"/>
+                <TextBlock x:Name="SubtitleText" Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}" TextWrapping="Wrap"
+                           Text="Read-only snapshot comparison · File allocation is not the same as total volume usage."/>
+            </StackPanel>
+        </DockPanel>
 
         <StackPanel x:Name="SnapshotScanPanel" Grid.Row="1" Margin="0,0,0,10">
             <TextBlock Text="Scan directory or volume root" FontWeight="SemiBold" Margin="0,0,0,5"/>
@@ -293,7 +298,7 @@
                     <TabItem x:Name="DiskJanitorSystemTab" Header="System drive">
                         <local:DiskJanitorTab/>
                     </TabItem>
-                    <TabItem Header="D:">
+                    <TabItem x:Name="DiskJanitorDataTab" Header="D:">
                         <local:DiskJanitorTab Drive="Data"/>
                     </TabItem>
                 </TabControl>
