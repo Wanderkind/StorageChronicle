@@ -118,6 +118,6 @@ public partial class DiskJanitorScheduleControl : UserControl
     }
 
     private static string Describe(DiskJanitorSchedule schedule) => schedule.Enabled
-        ? $"Checks start {schedule.Minutes} min after sign-in and repeat at that interval."
+        ? $"Checks run every {schedule.Minutes} min, timed from the last check. Saving restarts the timer, and the first check after you sign in comes {schedule.Minutes} min later."
         : "Automatic checks are off. Manual cleanup is available.";
 }
