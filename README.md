@@ -20,6 +20,19 @@ Windows x64 preview builds are available on the [releases page](https://github.c
 - The Windows client privilege-guidance correction adds **Copy admin commands** for fixed /on and /for checks and reports whether the app has an elevated administrator token. No automatic UAC or elevation is performed.
 - Snapshot scans and comparisons never delete or modify scanned files.
 
+## Snapshot history maintenance
+
+Open **Snapshot manager** to see every stored snapshot with its date, scan root, file count, coverage, protection and the number of cached comparison reports that use it.
+
+- **Protect** a snapshot, such as a baseline, so it can never be removed by retention or by mistake. Unprotect it separately before removing it.
+- **Remove selected snapshots…** lists the exact snapshots and dependent reports first. Removal affects only StorageChronicle's stored history, never the scanned files. It runs in one transaction that rechecks protection and dependencies under the write lock; a change, cancellation or error rolls everything back. Unrelated snapshots, reports and shadow-storage readings are kept.
+- **Cached comparison reports** are derived data. Clear selected reports, or reports older than a number of days, to save space. Comparing the same snapshots again regenerates them.
+- **Automatic history retention** is off by default and for existing databases. When you turn it on, it runs only after a successful scan (never from DiskJanitor or a scheduled task) and removes unprotected snapshots older than the age limit while keeping the newest snapshots of every scan root (the suggested setting keeps the newest two plus all protected baselines). **Preview impact** shows exactly what would be removed before you save it. Turning it off takes effect immediately.
+
+**Database storage** shows the database file, its write-ahead log or journal, and the free pages inside the file. Removing rows frees pages for reuse without shrinking the file. **Compact database…** is a separate action: it checks that the database folder is writable and that there is free space for a backup and a full rewrite, writes a backup with SQLite's online backup API, verifies the backup's integrity, foreign keys and snapshot count, and only then runs `VACUUM`. It refuses without enough space (it never deletes anything to make room) and while another StorageChronicle window or a scan holds the database. Scans and comparisons wait while maintenance runs. The report shows sizes before and after and distinguishes a committed removal from a later compaction failure.
+
+Backups are written to a `backups` folder beside the database, for example `D:\StorageChronicleData\backups\snapshots-backup-<UTC time>-<id>.db`. The two most recent compaction backups are kept. To restore, close StorageChronicle, move the damaged database and any `-wal`/`-journal` files beside it to another folder, copy the backup to the database name, and start the app. Delete old backups yourself when you no longer need them. Never delete or copy the live database or its sidecar files while the app is running.
+
 ## DiskJanitor
 
 From non-elevated Windows PowerShell in this repository, install DiskJanitor for the current user:

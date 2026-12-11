@@ -1,0 +1,92 @@
+<UserControl x:Class="StorageChronicle.App.SnapshotManagerControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Grid Margin="6">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="2*" MinHeight="120"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*" MinHeight="90"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock x:Name="StatusText" TextWrapping="Wrap" Margin="0,0,0,6" AutomationProperties.LiveSetting="Polite"
+                   Text="Manage stored snapshot history. Removing a snapshot affects only StorageChronicle's history, never the scanned files."/>
+
+        <DockPanel Grid.Row="1">
+            <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+                <TextBlock Text="Snapshots" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                <Button x:Name="ProtectButton" Content="_Protect" Padding="10,3" Margin="0,0,6,0" Click="Protect_Click"
+                        ToolTip="Protected snapshots are never removed by retention or by mistake"/>
+                <Button x:Name="UnprotectButton" Content="_Unprotect" Padding="10,3" Margin="0,0,6,0" Click="Unprotect_Click"/>
+                <Button x:Name="RemoveButton" Content="_Remove selected snapshots…" Padding="10,3" Click="Remove_Click"
+                        Style="{DynamicResource DestructiveButton}"/>
+            </WrapPanel>
+            <DataGrid x:Name="SnapshotsGrid" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False"
+                      EnableRowVirtualization="True" SelectionMode="Extended" HeadersVisibility="Column"
+                      SelectionChanged="Selection_Changed" AutomationProperties.Name="Stored snapshots">
+                <DataGrid.Columns>
+                    <DataGridTextColumn Header="#" Binding="{Binding Id}" Width="50"/>
+                    <DataGridTextColumn Header="Taken" Binding="{Binding Taken}" Width="140"/>
+                    <DataGridTextColumn Header="Scan root" Binding="{Binding Root}" Width="*"/>
+                    <DataGridTextColumn Header="Files" Binding="{Binding Files}" Width="90"/>
+                    <DataGridTextColumn Header="Coverage" Binding="{Binding Coverage}" Width="170"/>
+                    <DataGridTextColumn Header="Protection" Binding="{Binding Protection}" Width="90"/>
+                    <DataGridTextColumn Header="Reports" Binding="{Binding Reports}" Width="70"/>
+                </DataGrid.Columns>
+            </DataGrid>
+        </DockPanel>
+
+        <WrapPanel Grid.Row="2" Margin="0,8,0,4">
+            <TextBlock Text="Cached comparison reports" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,12,0"/>
+            <Button x:Name="ClearSelectedReportsButton" Content="Clear _selected reports…" Padding="10,3" Margin="0,0,6,0"
+                    Click="ClearSelectedReports_Click" Style="{DynamicResource DestructiveButton}"/>
+            <Button x:Name="ClearOldReportsButton" Content="Clear reports _older than…" Padding="10,3" Margin="0,0,6,0"
+                    Click="ClearOldReports_Click" Style="{DynamicResource DestructiveButton}"/>
+            <TextBox x:Name="ReportAgeInput" Width="50" Text="90" Padding="4,1" VerticalAlignment="Center"
+                     AutomationProperties.Name="Report age in days"/>
+            <TextBlock Text=" days · reports can be regenerated from their snapshots" VerticalAlignment="Center"/>
+        </WrapPanel>
+        <DataGrid Grid.Row="3" x:Name="ReportsGrid" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False"
+                  EnableRowVirtualization="True" SelectionMode="Extended" HeadersVisibility="Column"
+                  SelectionChanged="Selection_Changed" AutomationProperties.Name="Cached comparison reports">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="Report" Binding="{Binding Id}" Width="60"/>
+                <DataGridTextColumn Header="Snapshots" Binding="{Binding Pair}" Width="110"/>
+                <DataGridTextColumn Header="Created" Binding="{Binding Created}" Width="140"/>
+                <DataGridTextColumn Header="Changes" Binding="{Binding Changes}" Width="100"/>
+                <DataGridTextColumn Header="Folder summary" Binding="{Binding Folders}" Width="*"/>
+            </DataGrid.Columns>
+        </DataGrid>
+
+        <StackPanel Grid.Row="4" Margin="0,8,0,0">
+            <GroupBox Header="Database storage" Padding="6" Margin="0,0,0,6">
+                <DockPanel>
+                    <WrapPanel DockPanel.Dock="Right" VerticalAlignment="Top">
+                        <Button Content="Refresh" Padding="10,3" Margin="6,0,0,0" Click="Refresh_Click"/>
+                        <Button x:Name="CompactButton" Content="_Compact database…" Padding="10,3" Margin="6,0,0,0" Click="Compact_Click"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="StorageText" TextWrapping="Wrap"/>
+                </DockPanel>
+            </GroupBox>
+            <GroupBox Header="Automatic history retention (optional)" Padding="6">
+                <StackPanel>
+                    <WrapPanel>
+                        <CheckBox x:Name="RetentionEnabled" Content="After each saved scan, remove unprotected snapshots older than"
+                                  VerticalAlignment="Center" Checked="Retention_Changed" Unchecked="Retention_Changed"/>
+                        <TextBox x:Name="RetentionDays" Width="50" Margin="6,0,4,0" Padding="4,1" TextChanged="Retention_Changed"
+                                 AutomationProperties.Name="Retention age in days"/>
+                        <TextBlock Text="days, keeping at least" VerticalAlignment="Center"/>
+                        <TextBox x:Name="RetentionKeep" Width="40" Margin="6,0,4,0" Padding="4,1" TextChanged="Retention_Changed"
+                                 AutomationProperties.Name="Snapshots to keep per scan root"/>
+                        <TextBlock Text="newest per scan root" VerticalAlignment="Center"/>
+                        <Button x:Name="PreviewRetentionButton" Content="Preview impact" Padding="10,2" Margin="12,0,6,0" Click="PreviewRetention_Click"/>
+                        <Button x:Name="SaveRetentionButton" Content="Save retention" Padding="10,2" Click="SaveRetention_Click"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="RetentionText" TextWrapping="Wrap" Margin="0,4,0,0" AutomationProperties.LiveSetting="Polite"
+                               Text="Off by default. Protected snapshots are always kept. Retention runs only after a successful scan and never from DiskJanitor or a scheduled task."/>
+                </StackPanel>
+            </GroupBox>
+        </StackPanel>
+    </Grid>
+</UserControl>

@@ -66,6 +66,33 @@ public partial class MainWindow : Window
         DatabaseLocationText.Text = "Metadata database (local only): " + dbPath;
         StatusText.Text = "Opening snapshot database …";
         Loaded += async (_, _) => await InitializeDatabaseAsync(dbPath);
+        SnapshotManager.HistoryChanged += async (_, _) => await ReloadHistoryAsync();
+        SnapshotManager.BusyChanged += (_, busy) =>
+        {
+            _maintenanceBusy = busy;
+            ScanButton.IsEnabled = !busy && _repository is not null && _scanCancellation is null && _compareCancellation is null;
+            UpdateCompareButtonState();
+        };
+    }
+
+    private bool _maintenanceBusy;
+
+    // After history changes, reload every selector and drop results that referred to removed snapshots.
+    private async Task ReloadHistoryAsync()
+    {
+        var store = _repository;
+        if (store is null) return;
+        try
+        {
+            var (choices, shadows) = await Task.Run(() => (LoadChoices(store), LoadShadowChoices(store)));
+            ApplyChoices(choices);
+            ApplyShadowChoices(shadows);
+            StatusText.Text = "Snapshot history updated.";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = "Snapshot list could not be refreshed: " + ex.Message;
+        }
     }
 
     private void ResultsTabs_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
@@ -74,9 +101,15 @@ public partial class MainWindow : Window
             return;
 
         bool showingJanitor = ReferenceEquals(ResultsTabs.SelectedItem, DiskJanitorPage);
+        bool showingManager = ReferenceEquals(ResultsTabs.SelectedItem, SnapshotManagerPage);
         SubtitleText.Text = showingJanitor
             ? "Preview eligible files and review permanent cleanup."
-            : "Read-only snapshot comparison · File allocation is not the same as total volume usage.";
+            : showingManager
+                ? "Manage stored snapshot history, cached reports and database storage."
+                : "Read-only snapshot comparison · File allocation is not the same as total volume usage.";
+        if (showingManager)
+            _ = SnapshotManager.RefreshAsync();
+        showingJanitor |= showingManager;
         Visibility visibility = showingJanitor ? Visibility.Collapsed : Visibility.Visible;
         SnapshotScanPanel.Visibility = SnapshotComparisonPanel.Visibility = SnapshotSummaryPanel.Visibility = visibility;
         SnapshotSummaryRow.Height = new GridLength(showingJanitor ? 0 : 175);
@@ -96,6 +129,7 @@ public partial class MainWindow : Window
             ApplyShadowChoices(shadowChoices);
             ScanButton.IsEnabled = MeasureShadowButton.IsEnabled = true;
             StatusText.Text = "Ready.";
+            await SnapshotManager.AttachAsync(repository);
         }
         catch (Exception ex)
         {
@@ -195,7 +229,7 @@ public partial class MainWindow : Window
     private void UpdateCompareButtonState()
     {
         CompareButton.IsEnabled =
-            _repository is not null && _scanCancellation is null &&
+            _repository is not null && _scanCancellation is null && !_maintenanceBusy &&
             _compareCancellation is null && !_loadingPage &&
             BaselineChoice.SelectedItem is SnapshotChoice baseline &&
             CurrentChoice.SelectedItem is SnapshotChoice current &&
@@ -241,7 +275,9 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_maintenanceBusy) return;
         _scanCancellation = new CancellationTokenSource();
+        SnapshotManager.SetExternalBusy(true);
         ScanButton.IsEnabled = false;
         BrowseButton.IsEnabled = false;
         CompareButton.IsEnabled = false;
@@ -272,6 +308,20 @@ public partial class MainWindow : Window
             {
                 refreshNote = " Snapshot list could not be refreshed: " + ex.Message;
             }
+            // Optional retention runs only after a successful save, outside the save's transaction.
+            try
+            {
+                var retention = await Task.Run(() => store.ApplyRetentionAfterSave(DateTimeOffset.UtcNow));
+                if (retention is { Committed: true })
+                {
+                    refreshNote += " " + retention.Message;
+                    ApplyChoices(await Task.Run(() => LoadChoices(store)));
+                }
+            }
+            catch (Exception ex)
+            {
+                refreshNote += " Automatic retention did not run: " + ex.Message;
+            }
             var summary = saved.Summary;
             StatusText.Text = $"Saved snapshot #{saved.Id}: {summary.FileCount:N0} files, " +
                 $"{summary.ErrorCount:N0} read failures, " +
@@ -297,6 +347,8 @@ public partial class MainWindow : Window
             scanRunning = false;
             _scanCancellation.Dispose();
             _scanCancellation = null;
+            SnapshotManager.SetExternalBusy(false);
+            _ = SnapshotManager.RefreshAsync();
             ScanButton.IsEnabled = true;
             BrowseButton.IsEnabled = true;
             CancelButton.IsEnabled = false;
@@ -324,7 +376,9 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_maintenanceBusy) return;
         _compareCancellation = new CancellationTokenSource();
+        SnapshotManager.SetExternalBusy(true);
         BaselineChoice.IsEnabled = false;
         CurrentChoice.IsEnabled = false;
         ScanButton.IsEnabled = false;
@@ -410,6 +464,8 @@ public partial class MainWindow : Window
             showFolderProgress = false;
             _compareCancellation.Dispose();
             _compareCancellation = null;
+            SnapshotManager.SetExternalBusy(false);
+            _ = SnapshotManager.RefreshAsync();
             CancelCompareButton.IsEnabled = false;
             BaselineChoice.IsEnabled = true;
             CurrentChoice.IsEnabled = true;

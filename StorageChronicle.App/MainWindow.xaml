@@ -293,6 +293,9 @@
                     </StackPanel>
                 </Grid>
             </TabItem>
+            <TabItem x:Name="SnapshotManagerPage" Header="Snapshot manager">
+                <local:SnapshotManagerControl x:Name="SnapshotManager"/>
+            </TabItem>
             <TabItem x:Name="DiskJanitorPage" Header="DiskJanitor">
                 <TabControl Margin="2">
                     <TabItem x:Name="DiskJanitorSystemTab" Header="System drive">
