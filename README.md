@@ -57,6 +57,8 @@ Take a snapshot of a test directory, change a few files, take another snapshot, 
 
 The database is saved to D:\StorageChronicleData\snapshots.db if D:\ exists; otherwise to %LOCALAPPDATA%\StorageChronicle\snapshots.db. Override with the STORAGECHRONICLE_DB environment variable (absolute path to a .db file). **Keep the database off the monitored volume whenever practical**, or it will contribute to the volume's own usage changes.
 
+The app icon (`StorageChronicle.App/Assets/StorageChronicle.ico`, 16–256 px) is built into the executable and the main window. To change it, edit and run `python scripts/make-icon.py` (requires Pillow), then rebuild.
+
 ## Limitations
 
 This is a file-inventory comparator, not yet a full Windows disk accounting engine.

@@ -5,7 +5,11 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
+    <ApplicationIcon>Assets\StorageChronicle.ico</ApplicationIcon>
   </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Assets\StorageChronicle.ico" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\StorageChronicle.Core\StorageChronicle.Core.csproj" />
   </ItemGroup>
