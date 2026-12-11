@@ -151,44 +151,44 @@ public sealed class CleanupSelection
 {
     private readonly ImmutableHashSet<string> _excluded;
     private readonly ImmutableHashSet<string> _undecided;
+    private readonly HashSet<string> _ids;
 
-    private CleanupSelection(CleanupPlan plan, ImmutableHashSet<string> excluded, ImmutableHashSet<string> undecided)
+    private CleanupSelection(CleanupPlan plan, ImmutableHashSet<string> excluded, ImmutableHashSet<string> undecided, HashSet<string>? ids = null)
     {
         Plan = plan;
         _excluded = excluded;
         _undecided = undecided;
+        _ids = ids ?? plan.Entries.Select(entry => entry.Id).ToHashSet(StringComparer.Ordinal);
     }
 
     public CleanupPlan Plan { get; }
 
-    public static CleanupSelection All(CleanupPlan plan) =>
-        new(plan, ImmutableHashSet<string>.Empty.WithComparer(StringComparer.Ordinal),
-            ImmutableHashSet<string>.Empty.WithComparer(StringComparer.Ordinal));
+    private static ImmutableHashSet<string> Empty => ImmutableHashSet<string>.Empty.WithComparer(StringComparer.Ordinal);
+
+    public static CleanupSelection All(CleanupPlan plan) => new(plan, Empty, Empty);
 
     public static CleanupSelection None(CleanupPlan plan) =>
-        new(plan, plan.Entries.Select(entry => entry.Id).ToImmutableHashSet(StringComparer.Ordinal),
-            ImmutableHashSet<string>.Empty.WithComparer(StringComparer.Ordinal));
+        new(plan, plan.Entries.Select(entry => entry.Id).ToImmutableHashSet(StringComparer.Ordinal), Empty);
 
     public bool IsSelected(string id) => !_excluded.Contains(id) && !_undecided.Contains(id);
 
-    public CleanupSelection Exclude(string id) => Require(id, () => new(Plan, _excluded.Add(id), _undecided.Remove(id)));
+    public CleanupSelection Exclude(string id) => Require(id, () => new(Plan, _excluded.Add(id), _undecided.Remove(id), _ids));
 
-    public CleanupSelection Include(string id) => Require(id, () => new(Plan, _excluded.Remove(id), _undecided.Remove(id)));
+    public CleanupSelection Include(string id) => Require(id, () => new(Plan, _excluded.Remove(id), _undecided.Remove(id), _ids));
 
     public CleanupSelection Set(IEnumerable<string> ids, bool selected)
     {
         var excluded = _excluded.ToBuilder();
         var undecided = _undecided.ToBuilder();
-        var known = Plan.Entries.Select(entry => entry.Id).ToHashSet(StringComparer.Ordinal);
         foreach (string id in ids)
         {
-            if (!known.Contains(id))
+            if (!_ids.Contains(id))
                 throw new ArgumentException("Unknown preview entry.", nameof(ids));
             undecided.Remove(id);
             if (selected) excluded.Remove(id);
             else excluded.Add(id);
         }
-        return new(Plan, excluded.ToImmutable(), undecided.ToImmutable());
+        return new(Plan, excluded.ToImmutable(), undecided.ToImmutable(), _ids);
     }
 
     /// <summary>Selected entries in reviewed priority order.</summary>
@@ -218,7 +218,7 @@ public sealed class CleanupSelection
     }
 
     private CleanupSelection Require(string id, Func<CleanupSelection> next) =>
-        Plan.Entries.Any(entry => entry.Id == id) ? next() : throw new ArgumentException("Unknown preview entry.", nameof(id));
+        _ids.Contains(id) ? next() : throw new ArgumentException("Unknown preview entry.", nameof(id));
 }
 
 public sealed record CleanupEngineCompatibilityResult(bool CanRun, string Message);

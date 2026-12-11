@@ -3,13 +3,13 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:local="clr-namespace:StorageChronicle.App"
              Loaded="Tab_Loaded" Unloaded="Tab_Unloaded">
-    <Grid Margin="10,8,10,8">
+    <Grid Margin="8,4,8,4">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition x:Name="SettingsRow" Height="2*" MinHeight="90"/>
+            <RowDefinition x:Name="SettingsRow" Height="1*" MinHeight="60"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition x:Name="PreviewRow" Height="3*" MinHeight="120"/>
+            <RowDefinition x:Name="PreviewRow" Height="2*" MinHeight="150"/>
         </Grid.RowDefinitions>
 
         <!-- Drive header: always visible. -->
@@ -148,16 +148,14 @@
                       ResizeBehavior="PreviousAndNext" Focusable="True" ShowsPreview="False"
                       AutomationProperties.Name="Resize settings and preview" Background="Transparent"/>
 
-        <GroupBox Grid.Row="4" Padding="6">
-            <GroupBox.Header>
-                <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="Review" VerticalAlignment="Center"/>
-                    <ToggleButton x:Name="ReviewOnlyToggle" Content="Show review only" Margin="12,0,0,0" Padding="8,1"
-                                  Checked="ReviewOnly_Changed" Unchecked="ReviewOnly_Changed"
-                                  ToolTip="Hide settings to give the reviewed files the whole area"/>
-                </StackPanel>
-            </GroupBox.Header>
+        <DockPanel Grid.Row="4">
+            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+                <ToggleButton x:Name="ReviewOnlyToggle" DockPanel.Dock="Right" Content="Show review only" Padding="8,1"
+                              Checked="ReviewOnly_Changed" Unchecked="ReviewOnly_Changed"
+                              ToolTip="Hide settings to give the reviewed files the whole area"/>
+                <TextBlock Text="Review" FontWeight="SemiBold" VerticalAlignment="Center"/>
+            </DockPanel>
             <local:CleanupPreviewControl x:Name="PreviewPane"/>
-        </GroupBox>
+        </DockPanel>
     </Grid>
 </UserControl>

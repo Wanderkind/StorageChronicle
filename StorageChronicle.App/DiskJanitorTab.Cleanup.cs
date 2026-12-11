@@ -92,8 +92,8 @@ public partial class DiskJanitorTab
     private void ReviewOnly_Changed(object sender, RoutedEventArgs e)
     {
         bool only = ReviewOnlyToggle.IsChecked == true;
-        SettingsRow.MinHeight = only ? 0 : 90;
-        SettingsRow.Height = only ? new GridLength(0) : new GridLength(2, GridUnitType.Star);
+        SettingsRow.MinHeight = only ? 0 : 60;
+        SettingsRow.Height = only ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
         SettingsScroll.Visibility = Splitter.Visibility = only ? Visibility.Collapsed : Visibility.Visible;
         ReviewOnlyToggle.Content = only ? "Show settings" : "Show review only";
     }
@@ -156,7 +156,14 @@ public partial class DiskJanitorTab
     private static List<long> SelectedLengths(CleanupPlan plan, CleanupSelection selection)
     {
         var byId = plan.Entries.ToDictionary(entry => entry.Id, StringComparer.Ordinal);
-        return selection.SelectedIds.Select(id => byId[id].Length).ToList();
+        return RequestedIds(selection).Select(id => byId[id].Length).ToList();
+    }
+
+    // Each file is requested once, at its earliest approved priority.
+    private static string[] RequestedIds(CleanupSelection selection)
+    {
+        var duplicates = CleanupReview.Duplicates(selection.Plan);
+        return selection.SelectedIds.Where(id => !duplicates.Contains(id)).ToArray();
     }
 
     private static string DescribeProjection(CleanupMode mode, CleanupProjection projection, long target, long free)
@@ -351,7 +358,7 @@ public partial class DiskJanitorTab
             return;
 
         var request = new CleanupRequest(CleanupRequest.CurrentSchema, review.Plan.PlanId, review.Digest,
-            selection.SelectedIds.ToArray(), mode, requested, review.Plan.TargetBytes, review.Plan.VolumeId);
+            RequestedIds(selection), mode, requested, review.Plan.TargetBytes, review.Plan.VolumeId);
         using var operation = CleanupCoordinator.TryBegin(Drive, "DiskJanitor cleanup", destructive: true);
         if (operation is null)
         {

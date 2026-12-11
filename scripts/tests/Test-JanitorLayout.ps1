@@ -12,6 +12,9 @@ param(
     [string]$AppPath,
     [string]$Report,
     [switch]$LongPaths,
+    [switch]$Diagnose,
+    # Optional folder for local screenshots. They show only sandbox data; never commit them.
+    [string]$ScreenshotDirectory,
     [int]$Entries = 40
 )
 
@@ -71,6 +74,21 @@ function Get-LayoutBounds([string]$Scenario, $Window, [double]$Scale) {
         $entry.pass = $ok
         if (-not $ok) { $script:failures++ }
         $results.Add([pscustomobject]$entry)
+    }
+    if ($ScreenshotDirectory) {
+        Add-Type -AssemblyName System.Drawing
+        $null = [IO.Directory]::CreateDirectory($ScreenshotDirectory)
+        $bitmap = [Drawing.Bitmap]::new([int]$client.Width, [int]$client.Height)
+        $graphics = [Drawing.Graphics]::FromImage($bitmap)
+        $graphics.CopyFromScreen([int]$client.X, [int]$client.Y, 0, 0, $bitmap.Size)
+        $bitmap.Save((Join-Path $ScreenshotDirectory (($Scenario -replace '[^A-Za-z0-9]+', '-') + '.png')))
+        $graphics.Dispose(); $bitmap.Dispose()
+    }
+    if ($Diagnose) {
+        foreach ($id in 'VolumeText', 'ProjectionText', 'SettingsScroll', 'ReviewOnlyToggle', 'SummaryText', 'FilterInput', 'GroupsGrid') {
+            try { $r = (Find $Window $id 2).Current.BoundingRectangle; Write-Host ("{0,-18} {1,-16} y={2,5} h={3,5}" -f $Scenario, $id, [math]::Round($r.Y - $client.Y), [math]::Round($r.Height)) } catch { }
+        }
+        Write-Host ("{0,-18} {1,-16} h={2,5}" -f $Scenario, 'window', [math]::Round($client.Height))
     }
 }
 

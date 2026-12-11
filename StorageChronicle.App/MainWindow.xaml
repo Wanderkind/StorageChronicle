@@ -4,7 +4,7 @@
         xmlns:local="clr-namespace:StorageChronicle.App"
         Title="StorageChronicle" Icon="Assets/StorageChronicle.ico" Height="760" Width="1120"
         MinWidth="850" MinHeight="600" WindowStartupLocation="CenterScreen" Closing="Window_Closing">
-    <Grid Margin="18">
+    <Grid Margin="12">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -13,7 +13,7 @@
             <RowDefinition x:Name="SnapshotSummaryRow" Height="175" />
         </Grid.RowDefinitions>
 
-        <DockPanel Grid.Row="0" Margin="0,0,0,14">
+        <DockPanel Grid.Row="0" Margin="0,0,0,8">
             <TextBlock x:Name="VersionText" DockPanel.Dock="Right" VerticalAlignment="Top"
                        Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"
                        AutomationProperties.Name="App version"/>
@@ -79,7 +79,7 @@
                        Foreground="DimGray" Margin="0,7,0,0" TextWrapping="Wrap"/>
         </Grid>
 
-        <TabControl Grid.Row="3" x:Name="ResultsTabs" Margin="0,0,0,10"
+        <TabControl Grid.Row="3" x:Name="ResultsTabs" Margin="0,0,0,6"
                     SelectionChanged="ResultsTabs_SelectionChanged">
             <TabItem Header="File changes">
                 <Grid Margin="6">
@@ -294,7 +294,7 @@
                 </Grid>
             </TabItem>
             <TabItem x:Name="DiskJanitorPage" Header="DiskJanitor">
-                <TabControl Margin="6">
+                <TabControl Margin="2">
                     <TabItem x:Name="DiskJanitorSystemTab" Header="System drive">
                         <local:DiskJanitorTab/>
                     </TabItem>
