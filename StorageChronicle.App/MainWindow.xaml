@@ -89,7 +89,10 @@
 
         <TabControl Grid.Row="3" x:Name="ResultsTabs" Margin="0,0,0,6"
                     SelectionChanged="ResultsTabs_SelectionChanged">
-            <TabItem Header="File changes">
+            <TabItem x:Name="DashboardPage" Header="Dashboard" IsSelected="True">
+                <local:DashboardControl x:Name="Dashboard"/>
+            </TabItem>
+            <TabItem x:Name="FileChangesPage" Header="File changes">
                 <Grid Margin="6">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="*"/>

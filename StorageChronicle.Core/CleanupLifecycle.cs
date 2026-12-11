@@ -224,3 +224,34 @@ public sealed class BoundedLog(int maxCharacters = 256 * 1024)
     private string Text() =>
         (Truncated ? "… earlier diagnostics were omitted …" + Environment.NewLine : "") + string.Join(Environment.NewLine, _lines);
 }
+
+/// <summary>Stores the summary of the last complete preview per drive, for the dashboard estimate.</summary>
+public static class CleanupPreviewSummaries
+{
+    public static string PathFor(string stateRoot, string drive) => Path.Combine(stateRoot, "previews", drive.Replace(':', '-') + ".json");
+
+    public static void Save(string stateRoot, CleanupPreviewSummary summary)
+    {
+        string path = PathFor(stateRoot, summary.Drive);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        File.WriteAllText(temporary, JsonSerializer.Serialize(summary, CleanupRunRecords.Options));
+        File.Move(temporary, path, overwrite: true);
+    }
+
+    public static CleanupPreviewSummary? Read(string stateRoot, string drive)
+    {
+        string path = PathFor(stateRoot, drive);
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length > 64 * 1024 || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+                return null;
+            return JsonSerializer.Deserialize<CleanupPreviewSummary>(File.ReadAllText(path), CleanupRunRecords.Options);
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+}

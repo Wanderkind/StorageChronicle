@@ -62,6 +62,7 @@ public sealed partial class SqliteSnapshotRepository
         EnsureFolderSchema(connection);
         EnsureShadowStorageSchema(connection);
         EnsureMaintenanceSchema(connection);
+        EnsureDashboardSchema(connection);
     }
 
     public long Save(DiskSnapshot snapshot)

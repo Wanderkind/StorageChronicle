@@ -301,6 +301,16 @@ public partial class DiskJanitorTab
             if (plan.Drive != EngineDrive)
                 throw new InvalidDataException("The engine returned a preview for another drive.");
             _review = new(plan, bytes, digest);
+            if (plan.Complete)
+            {
+                var estimate = CleanupReview.Estimate(CleanupSelection.All(plan));
+                try
+                {
+                    CleanupPreviewSummaries.Save(Janitor.ConfigurationDirectory, new(1, plan.Drive, plan.VolumeId, plan.CreatedUtc,
+                        estimate.Count, estimate.EstimatedBytes, estimate.LengthBytes, true));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // only the dashboard estimate is affected
+            }
             var selection = carry is not null && carry.Plan.Drive == plan.Drive ? carry.CarryTo(plan) : CleanupSelection.All(plan);
             PreviewPane.Show(selection, DescribeSkips(plan) + run.Diagnostics);
             _lastSelection = null;
@@ -490,34 +500,17 @@ public partial class DiskJanitorTab
             string drive = EngineDrive;
             string configuration = Janitor.ConfigurationDirectory;
             string? logs = (IsDataDrive ? _installation : _janitorDirectory) is { } directory ? Path.Combine(directory, "logs") : null;
-            bool data = IsDataDrive;
-            var (record, legacy) = await Task.Run(() =>
-            {
-                var structured = CleanupRunRecords.ReadLatest(CleanupRunRecords.DirectoryFor(configuration, drive), DiskJanitorProcess.ProcessAlive);
-                var fromLogs = logs is null ? null : data ? DiskJanitorRun.ReadLastDataDriveCheck(logs) : DiskJanitorRun.ReadLastCompleted(logs);
-                return (structured, fromLogs);
-            });
-            DateTimeOffset? recordTime = record?.FinishedUtc ?? record?.LastUpdateUtc ?? record?.StartedUtc;
-            if (record is not null && (legacy is null || recordTime >= legacy.Finished))
-            {
-                LastRunText.Text = $"{recordTime!.Value.ToLocalTime():g}  ·  {record.Source}  ·  {StatusName(record.Status)}";
-                LastRunDetails.Text = $"{VolumeRoot.TrimEnd('\\')} {Format(record.FreeBeforeBytes)} free before, {Format(record.FreeAfterBytes)} after · " +
-                    $"{record.RemovedCount:N0} file(s) removed ({Format(record.RemovedBytes)} by file size)" +
-                    (string.IsNullOrWhiteSpace(record.StopReason) ? "" : Environment.NewLine + record.StopReason);
-                if (record.Status is CleanupStatus.Interrupted or CleanupStatus.Partial or CleanupStatus.Failed)
-                    LastRunText.Text += "  ·  needs attention";
-                return;
-            }
-            if (legacy is null)
+            var last = await Task.Run(() => JanitorHistory.ReadLatest(drive, configuration, logs));
+            if (last is null)
             {
                 LastRunText.Text = "No completed DiskJanitor run on this drive yet.";
                 LastRunDetails.Text = "";
                 return;
             }
-            LastRunText.Text = $"{legacy.Finished.ToLocalTime():g}  ·  {legacy.Source}  ·  {legacy.Outcome}";
-            LastRunDetails.Text = $"{legacy.Drive} {Format(legacy.BeforeBytes)} free before, {Format(legacy.AfterBytes)} after";
-            if (legacy.Details.Length > 0)
-                LastRunDetails.Text += Environment.NewLine + legacy.Details;
+            LastRunText.Text = $"{last.When.ToLocalTime():g}  ·  {last.Source}  ·  {last.Status}" + (last.NeedsAttention ? "  ·  needs attention" : "");
+            LastRunDetails.Text = $"{VolumeRoot.TrimEnd('\\')} {Format(last.FreeBefore)} free before, {Format(last.FreeAfter)} after" +
+                (last.Removed is { } removed ? $" · {removed:N0} file(s) removed ({Format(last.RemovedBytes)} by file size)" : "") +
+                (string.IsNullOrWhiteSpace(last.Reason) ? "" : Environment.NewLine + last.Reason);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

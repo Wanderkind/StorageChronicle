@@ -1,7 +1,35 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <!-- Destructive actions are named explicitly ("Delete…") and use a distinct, bold, dark-red label.
-         In Windows high contrast the system colors are used unchanged. -->
+    <!-- Shared look for every page. Colors come from Windows system colors so high contrast themes
+         apply; status is always stated in words, never by color alone. -->
+    <BooleanToVisibilityConverter x:Key="BooleanToVisibility"/>
+
+    <!-- Secondary explanatory text. -->
+    <Style x:Key="Caption" TargetType="TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"/>
+        <Setter Property="TextWrapping" Value="Wrap"/>
+        <Setter Property="FontSize" Value="11"/>
+    </Style>
+
+    <!-- Consistent spacing inside grouped sections. -->
+    <Style TargetType="GroupBox">
+        <Setter Property="Padding" Value="8"/>
+    </Style>
+
+    <!-- Keyboard focus is always visible. -->
+    <Style x:Key="{x:Static SystemParameters.FocusVisualStyleKey}">
+        <Setter Property="Control.Template">
+            <Setter.Value>
+                <ControlTemplate>
+                    <Rectangle Margin="-2" StrokeThickness="2" StrokeDashArray="1 2" SnapsToDevicePixels="True"
+                               Stroke="{DynamicResource {x:Static SystemColors.ControlTextBrushKey}}"/>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Destructive actions are named explicitly ("Delete…", "Remove…", "Clear…") and use a distinct, bold,
+         dark-red label. In Windows high contrast the system colors are used unchanged. -->
     <Style x:Key="DestructiveButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
         <Setter Property="Foreground" Value="#8B1A1A"/>
         <Setter Property="FontWeight" Value="SemiBold"/>

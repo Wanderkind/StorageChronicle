@@ -67,6 +67,9 @@ public partial class MainWindow : Window
         StatusText.Text = "Opening snapshot database …";
         Loaded += async (_, _) => await InitializeDatabaseAsync(dbPath);
         SnapshotManager.HistoryChanged += async (_, _) => await ReloadHistoryAsync();
+        Dashboard.OpenDriveRequested += async (_, key) => await OpenDriveAsync(key);
+        Dashboard.OpenManagerRequested += (_, _) => ResultsTabs.SelectedItem = SnapshotManagerPage;
+        Dashboard.CompareRequested += (_, pair) => OpenComparison(pair.Baseline, pair.Current);
         SnapshotManager.BusyChanged += (_, busy) =>
         {
             _maintenanceBusy = busy;
@@ -102,11 +105,17 @@ public partial class MainWindow : Window
 
         bool showingJanitor = ReferenceEquals(ResultsTabs.SelectedItem, DiskJanitorPage);
         bool showingManager = ReferenceEquals(ResultsTabs.SelectedItem, SnapshotManagerPage);
+        bool showingDashboard = ReferenceEquals(ResultsTabs.SelectedItem, DashboardPage);
         SubtitleText.Text = showingJanitor
             ? "Preview eligible files and review permanent cleanup."
             : showingManager
                 ? "Manage stored snapshot history, cached reports and database storage."
-                : "Read-only snapshot comparison · File allocation is not the same as total volume usage.";
+                : showingDashboard
+                    ? "Overview of drives, history and cleanup from stored evidence · read-only."
+                    : "Read-only snapshot comparison · File allocation is not the same as total volume usage.";
+        if (showingDashboard && _dashboardReady)
+            _ = Dashboard.RefreshAsync();
+        showingManager |= showingDashboard;
         if (showingManager)
             _ = SnapshotManager.RefreshAsync();
         DrivePanel.Visibility = showingJanitor ? Visibility.Visible : Visibility.Collapsed;
@@ -132,11 +141,17 @@ public partial class MainWindow : Window
             ApplyShadowChoices(shadowChoices);
             ScanButton.IsEnabled = MeasureShadowButton.IsEnabled = true;
             StatusText.Text = "Ready.";
+            Dashboard.Attach(repository);
+            _dashboardReady = true;
+            _ = Dashboard.RefreshAsync();
             await SnapshotManager.AttachAsync(repository);
         }
         catch (Exception ex)
         {
             StatusText.Text = "Could not initialize database: " + ex.Message;
+            Dashboard.Attach(null);
+            _dashboardReady = true;
+            _ = Dashboard.RefreshAsync().ContinueWith(_ => Dispatcher.Invoke(() => Dashboard.ShowDatabaseError(ex.Message)));
             ScanButton.IsEnabled = CompareButton.IsEnabled = MeasureShadowButton.IsEnabled = false;
             MessageBox.Show(this,
                 "Could not open the snapshot database:\n" + dbPath + "\n\n" + ex.Message,
@@ -1000,6 +1015,34 @@ public partial class MainWindow : Window
     }
 
     private bool _drivesLoaded;
+    private bool _dashboardReady;
+
+    // Links from the dashboard keep unrelated drafts: they only switch pages and selections.
+    private async Task OpenDriveAsync(string key)
+    {
+        ResultsTabs.SelectedItem = DiskJanitorPage;
+        await EnsureDrivesAsync();
+        foreach (var item in DriveTabs.Items.OfType<System.Windows.Controls.TabItem>())
+        {
+            if (item.Content is DiskJanitorTab tab && tab.Drive == key)
+            {
+                DriveTabs.SelectedItem = item;
+                return;
+            }
+        }
+    }
+
+    private void OpenComparison(long baseline, long current)
+    {
+        ResultsTabs.SelectedItem = FileChangesPage;
+        if ((CurrentChoice.ItemsSource as IEnumerable<SnapshotChoice>)?.FirstOrDefault(choice => choice.Id == current) is not { } currentChoice)
+            return;
+        CurrentChoice.SelectedItem = currentChoice;
+        if ((BaselineChoice.ItemsSource as IEnumerable<SnapshotChoice>)?.FirstOrDefault(choice => choice.Id == baseline) is { } baselineChoice)
+            BaselineChoice.SelectedItem = baselineChoice;
+        ComparisonHintText.Text = $"Snapshots #{baseline} and #{current} are selected. Select Compare to build the report.";
+        CompareButton.Focus();
+    }
 
     private static string SystemMount =>
         Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows)) ?? @"C:\";
