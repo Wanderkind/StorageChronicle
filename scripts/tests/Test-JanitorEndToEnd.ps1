@@ -1,0 +1,165 @@
+#Requires -Version 5.1
+<#
+End-to-end manual cleanup test of the repository DiskJanitor engine against a disposable fixture
+profile (dj-fixture-* in this user's Temp). The engine's -FixtureProfile switch moves every user
+root, setting, log, cooldown and run record into the fixture, so HKCU, the installed engine, the
+live profile and scheduled tasks are never read for cleanup or changed. Only fixture files are deleted.
+Run it outside `dotnet test`: manual cleanup correctly defers while build or test tools run.
+Exit code = number of failed checks.
+#>
+[CmdletBinding()]
+param([string]$EngineDirectory)
+
+$ErrorActionPreference = 'Stop'
+if (-not $EngineDirectory) { $EngineDirectory = Join-Path (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)) 'diskjanitor' }
+$EngineDirectory = [IO.Path]::GetFullPath($EngineDirectory).TrimEnd('\')
+$localData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+$registered = $null
+try { $registered = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\StorageChronicle\DiskJanitor', 'InstallDirectory', $null) } catch { }
+foreach ($live in @((Join-Path $localData 'DiskJanitor'), $registered)) {
+    if ($live -and [string]::Equals([IO.Path]::GetFullPath($live).TrimEnd('\'), $EngineDirectory, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Refusing to test the installed DiskJanitor engine or live configuration. Use the repository copy.'
+    }
+}
+
+Add-Type -AssemblyName System.Web.Extensions
+$serializer = [Web.Script.Serialization.JavaScriptSerializer]::new()
+$serializer.MaxJsonLength = [int]::MaxValue
+$engine = Join-Path $EngineDirectory 'Invoke-DiskJanitor.ps1'
+$powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$fixture = Join-Path (Join-Path $localData 'Temp') ('dj-fixture-' + [guid]::NewGuid().ToString('N'))
+$temp = Join-Path $fixture 'profile\AppData\Local\Temp'
+$config = Join-Path $fixture 'config'
+$failures = 0
+$old = [datetime]::UtcNow.AddDays(-3)
+
+function Check([string]$Name, [scriptblock]$Body) {
+    try { & $Body; Write-Host "PASS $Name" }
+    catch { $script:failures++; Write-Host "FAIL $Name :: $($_.Exception.Message) $($_.InvocationInfo.PositionMessage)" }
+}
+function Assert-True($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
+function Assert-Equal($Expected, $Actual, [string]$Message) { if ($Expected -ne $Actual) { throw "$Message (expected '$Expected', got '$Actual')" } }
+
+function New-Fixture([string]$Name) {
+    $path = Join-Path $temp $Name
+    [IO.File]::WriteAllBytes($path, [byte[]]::new(4096))
+    [IO.File]::SetCreationTimeUtc($path, $old)
+    [IO.File]::SetLastWriteTimeUtc($path, $old)
+    return $path
+}
+
+function Invoke-Engine([string[]]$Arguments, [switch]$WithoutFixture) {
+    $ErrorActionPreference = 'Continue'
+    $fixtureArguments = if ($WithoutFixture) { @() } else { @('-FixtureProfile', $fixture) }
+    $output = & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $engine @Arguments @fixtureArguments 2>&1
+    $events = @(foreach ($line in $output) {
+        $text = [string]$line
+        if ($text.StartsWith('@@DJ1 ')) { $serializer.DeserializeObject($text.Substring(6)) }
+    })
+    $result = $events | Where-Object { $_['type'] -eq 'result' } | Select-Object -Last 1
+    $plan = $events | Where-Object { $_['type'] -eq 'plan' } | Select-Object -Last 1
+    [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = ($output | ForEach-Object { [string]$_ }) -join "`n"
+        Result = if ($result) { $result['result'] } else { $null }; Plan = $plan; Events = $events }
+}
+
+function New-Transfer { $path = Join-Path $fixture ('t-' + [guid]::NewGuid().ToString('N')); $null = [IO.Directory]::CreateDirectory($path); $path }
+
+function Invoke-Preview {
+    $directory = New-Transfer
+    $run = Invoke-Engine @('-Manual', '-WhatIf', '-Drive', 'System', '-PlanDirectory', $directory)
+    Assert-True ($run.Result) "preview reported a result ($($run.Output))"
+    Assert-Equal 'PreviewComplete' $run.Result['status'] "preview status ($($run.Result['stopReason']))"
+    $bytes = [IO.File]::ReadAllBytes((Join-Path $directory 'plan.json'))
+    $plan = $serializer.DeserializeObject([Text.Encoding]::UTF8.GetString($bytes))
+    [pscustomobject]@{ Directory = $directory; Digest = $run.Plan['digest']; Plan = $plan; Bytes = $bytes }
+}
+
+function Invoke-Execute($Preview, [string[]]$SelectPaths, [string]$Mode = 'AllSelected') {
+    $directory = New-Transfer
+    [IO.File]::WriteAllBytes((Join-Path $directory 'plan.json'), $Preview.Bytes)
+    $selected = @(foreach ($entry in $Preview.Plan['entries']) { if ($SelectPaths -contains $entry['path']) { $entry['id'] } })
+    $request = [ordered]@{ schemaVersion = 1; planId = $Preview.Plan['planId']; planDigest = $Preview.Digest; selected = $selected
+        mode = $Mode; requestedBytes = $null; targetBytes = $Preview.Plan['targetBytes']; volumeId = $Preview.Plan['volumeId'] }
+    [IO.File]::WriteAllText((Join-Path $directory 'request.json'), $serializer.Serialize($request))
+    Invoke-Engine @('-Manual', '-Drive', 'System', '-ExecutePlan', $directory, '-PlanDigest', $Preview.Digest)
+}
+
+try {
+    $null = [IO.Directory]::CreateDirectory($temp)
+    $null = [IO.Directory]::CreateDirectory($config)
+    [IO.File]::WriteAllText((Join-Path $config 'priorities.json'), '["old-temp"]')
+    $a = New-Fixture 'A.tmp'
+    $b = New-Fixture 'B.tmp'
+
+    Check 'Unrestricted manual runs from older apps are refused' {
+        # Fails validation before reading or changing anything, so no fixture is needed.
+        $run = Invoke-Engine @('-Manual', '-ExpectedThresholds', '8:15:20') -WithoutFixture
+        Assert-True ($run.ExitCode -ne 0) 'legacy manual run must fail'
+        Assert-True ($run.Output -match 'reviewed plan') "actionable message ($($run.Output))"
+        Assert-True ([IO.File]::Exists($a) -and [IO.File]::Exists($b)) 'nothing deleted'
+    }
+
+    $first = $null
+    Check 'Preview lists eligible files and changes nothing' {
+        $script:first = Invoke-Preview
+        $paths = @($first.Plan['entries'] | ForEach-Object { $_['path'] })
+        Assert-True ($paths -contains $a -and $paths -contains $b) "A and B are listed ($($paths -join ', '))"
+        Assert-True ([IO.File]::Exists($a) -and [IO.File]::Exists($b)) 'preview deleted nothing'
+    }
+
+    $c = $null
+    Check 'A newly eligible file blocks execution until another review' {
+        $script:c = New-Fixture 'C.tmp'
+        $run = Invoke-Execute $first @($a)
+        Assert-Equal 'ReviewRequired' $run.Result['status'] "status ($($run.Result['stopReason']))"
+        $difference = $run.Events | Where-Object { $_['type'] -eq 'difference' } | Select-Object -Last 1
+        Assert-Equal 1 $difference['new'] 'one new file'
+        Assert-True ([IO.File]::Exists($a) -and [IO.File]::Exists($b) -and [IO.File]::Exists($c)) 'nothing deleted'
+    }
+
+    Check 'A used preview cannot be replayed' {
+        $run = Invoke-Execute $first @($a)
+        Assert-Equal 'Failed' $run.Result['status'] 'replay fails'
+        Assert-True ($run.Result['stopReason'] -match 'already used|not issued') "reason ($($run.Result['stopReason']))"
+    }
+
+    Check 'After another review only the selected file disappears' {
+        $second = Invoke-Preview
+        $run = Invoke-Execute $second @($a)
+        $reasons = if ($run.Result['skippedReasons']) { ($run.Result['skippedReasons'].Keys) -join '; ' } else { '' }
+        Assert-Equal 'SelectionCompleted' $run.Result['status'] "status ($($run.Result['stopReason']) $reasons)"
+        Assert-Equal 1 $run.Result['removedCount'] 'one file removed'
+        Assert-True (-not [IO.File]::Exists($a)) 'A removed'
+        Assert-True ([IO.File]::Exists($b) -and [IO.File]::Exists($c)) 'B and C kept'
+        $record = Get-ChildItem -LiteralPath (Join-Path $config 'runs\System') -Filter '*.json' | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+        $saved = $serializer.DeserializeObject([IO.File]::ReadAllText($record.FullName))
+        Assert-Equal 'SelectionCompleted' $saved['status'] 'run record agrees with the result'
+        Assert-Equal 'Manual' $saved['source'] 'manual source recorded'
+    }
+
+    Check 'A file replaced after review is never deleted' {
+        $third = Invoke-Preview
+        [IO.File]::Delete($b)
+        $null = New-Fixture 'B.tmp'
+        $run = Invoke-Execute $third @($b)
+        Assert-Equal 'ReviewRequired' $run.Result['status'] 'a changed selection requires review'
+        Assert-True ([IO.File]::Exists($b)) 'replacement kept'
+    }
+
+    Check 'A request naming an unreviewed file is rejected' {
+        $fourth = Invoke-Preview
+        $directory = New-Transfer
+        [IO.File]::WriteAllBytes((Join-Path $directory 'plan.json'), $fourth.Bytes)
+        $request = [ordered]@{ schemaVersion = 1; planId = $fourth.Plan['planId']; planDigest = $fourth.Digest; selected = @('e999')
+            mode = 'AllSelected'; requestedBytes = $null; targetBytes = $fourth.Plan['targetBytes']; volumeId = $fourth.Plan['volumeId'] }
+        [IO.File]::WriteAllText((Join-Path $directory 'request.json'), $serializer.Serialize($request))
+        $run = Invoke-Engine @('-Manual', '-Drive', 'System', '-ExecutePlan', $directory, '-PlanDigest', $fourth.Digest)
+        Assert-Equal 'Failed' $run.Result['status'] 'unknown selection fails'
+        Assert-True ([IO.File]::Exists($b) -and [IO.File]::Exists($c)) 'nothing deleted'
+    }
+} finally {
+    if ([IO.Directory]::Exists($fixture)) { Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Write-Host "End-to-end checks failed: $failures"
+exit $failures

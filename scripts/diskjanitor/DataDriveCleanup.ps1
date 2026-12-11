@@ -1,8 +1,10 @@
 # D: cleanup uses its own per-user plan of approved files and folders.
 # DiskJanitor capability: data-drive-editor-v2
 # DiskJanitor capability: drive-controls-v3
+# DiskJanitor capability: cleanup-plan-v1
 $dataDriveRoot = 'D:\'
 $dataDriveClock = [Diagnostics.Stopwatch]::StartNew()
+$dataThresholds = $null
 $dataDriveBudget = [TimeSpan]::FromMinutes(3)
 $dataDrivePlanPath = Join-Path $priorityRoot 'data-drive-cleanup.json'
 $lichessName = '\Alichess_db_standard_rated_[0-9]{4}-(?:0[1-9]|1[0-2])\.pgn(?:\.zst)?\z'
@@ -42,6 +44,9 @@ function Open-DataDrive([ref]$Identity) {
 function Get-DataDriveFree([string]$VolumeRoot) {
     return [IO.DriveInfo]::new($VolumeRoot).AvailableFreeSpace
 }
+
+# Tests replace this function to simulate the time limit without waiting.
+function Get-DataDriveElapsed { $dataDriveClock.Elapsed }
 
 function Get-DataDriveDeferral {
     return Busy $preventiveWorkNames $preventiveWorkCommand '^(dotnet|javaw?|node)$'
@@ -116,7 +121,7 @@ function Get-DataDriveFiles([IO.FileSystemInfo]$Root) {
     $count = 0
     while ($pending.Count) {
         foreach ($item in $pending.Pop().EnumerateFileSystemInfos()) {
-            if (++$count -gt 10000 -or $dataDriveClock.Elapsed -ge $dataDriveBudget) { throw 'Data-drive inventory budget exhausted.' }
+            if (++$count -gt 10000 -or (Get-DataDriveElapsed) -ge $dataDriveBudget) { throw 'Data-drive inventory budget exhausted.' }
             if ($item.Attributes -band $unsafeDataAttributes) { throw "Protected or redirected item: $($item.FullName)" }
             if ($item -is [IO.DirectoryInfo]) { $pending.Push($item) }
             else { $item }
@@ -174,7 +179,7 @@ function Get-DataDriveGroupFiles($Group, [IO.FileSystemInfo]$Item) {
         if ($Item -isnot [IO.DirectoryInfo] -or $Item.Name -cne 'lichess-database') { throw 'Invalid Lichess rule folder.' }
         $count = 0
         foreach ($file in $Item.EnumerateFiles()) {
-            if (++$count -gt 10000 -or $dataDriveClock.Elapsed -ge $dataDriveBudget) { throw 'Data-drive inventory budget exhausted.' }
+            if (++$count -gt 10000 -or (Get-DataDriveElapsed) -ge $dataDriveBudget) { throw 'Data-drive inventory budget exhausted.' }
             if ($file.Name -cmatch $lichessName -and -not ($file.Attributes -band $unsafeDataAttributes)) {
                 try {
                     $fileIdentity = Read-DataDriveFile $file $day
@@ -202,16 +207,39 @@ function Get-DataDriveGroupFiles($Group, [IO.FileSystemInfo]$Item) {
     }
 }
 
-function Invoke-DataDriveCleanup([switch]$Preview, [switch]$IgnoreTrigger, [switch]$ManualRun,
+function Add-DataPlanEntry([IO.FileInfo]$Item, $Group, [int]$Rank) {
+    if ($planEntries.Count -ge $cleanupMaxEntries) {
+        if (-not $script:planIncomplete) { $script:planIncomplete = "The preview reached the $cleanupMaxEntries-file review limit." }
+        return
+    }
+    $facts = [DiskJanitorPlan.Native]::Inspect($Item.FullName)
+    $parent = [DiskJanitorPlan.Native]::DirectoryIdentity($Item.DirectoryName)
+    if ($facts.Directory -or $facts.Written -ge $day.ToFileTimeUtc() -or $facts.Created -ge $day.ToFileTimeUtc()) {
+        throw "$($Item.FullName) | changed while previewing"
+    }
+    $key = Get-CleanupKey $Item.FullName
+    if ($planKeys.ContainsKey($key)) { return } # The earliest approved group owns a file.
+    $rule = 'data:' + (Get-CleanupSha256 ([Text.UTF8Encoding]::new($false).GetBytes(([string]$Group.path).ToUpperInvariant()))).Substring(0, 16)
+    $label = if ($Group.kind -ceq 'lichess') { "$($Group.path) (monthly downloads)" } else { [string]$Group.path }
+    $reason = if ($Group.kind -ceq 'lichess') { 'matches the approved monthly download name and is older than 24 hours' }
+        else { 'approved file, unchanged since approval and older than 24 hours' }
+    $planEntries.Add((New-CleanupPlanEntry ('e' + $planEntries.Count) $rule $label $Rank $Item.FullName $facts $parent $reason))
+    $planKeys[$key] = $true
+    $planCutoffs[$key] = $day.ToFileTimeUtc()
+}
+
+function Invoke-DataDriveCleanup([switch]$Preview, [switch]$IgnoreTrigger, [switch]$CollectPlan,
         [string]$ExpectedRevision, [string]$PlanFile = $dataDrivePlanPath) {
     $plan = Read-DataDriveJson ([IO.Path]::GetFullPath($PlanFile)) -CheckThresholds -ExpectedRevision $ExpectedRevision
     $thresholds = Get-DataDriveThresholds $plan
+    $script:dataThresholds = $thresholds
+    $script:dataVolumeIdentity = $plan.volumeIdentity
     if ($IgnoreTrigger -and -not $plan.groups.Count) {
         Log 'DATA' 'D: preview found 0 candidates totaling 0 bytes (0 MiB).'
         return
     }
     $beforeData = Get-DataDriveFree $dataDriveRoot
-    if (-not $IgnoreTrigger -and -not $ManualRun -and $beforeData -ge $thresholds.Trigger) {
+    if (-not $IgnoreTrigger -and $beforeData -ge $thresholds.Trigger) {
         Write-DataDriveOutcome 'OK' $beforeData $beforeData
         return
     }
@@ -219,7 +247,6 @@ function Invoke-DataDriveCleanup([switch]$Preview, [switch]$IgnoreTrigger, [swit
         Write-DataDriveOutcome 'No items removed' $beforeData $beforeData 'No cleanup steps are enabled in the saved priorities.'
         return
     }
-    $ignoreTarget = $ManualRun -and $beforeData -ge $thresholds.Target
     $volumeIdentity = ''
     $volumeHandle = Open-DataDrive ([ref]$volumeIdentity)
     try {
@@ -227,7 +254,7 @@ function Invoke-DataDriveCleanup([switch]$Preview, [switch]$IgnoreTrigger, [swit
         if ($volumeIdentity -cne $plan.volumeIdentity) { throw 'D: volume changed since the plan was approved.' }
         if (-not $Preview) {
             $reason = Get-DataDriveDeferral
-            if (-not $reason -and -not $ManualRun -and $beforeData -ge $thresholds.Urgent) {
+            if (-not $reason -and $beforeData -ge $thresholds.Urgent) {
                 $reason = Get-PreventivePowerDeferral
             }
             if ($reason) { Write-DataDriveOutcome 'Deferred' $beforeData (Get-DataDriveFree $dataDriveRoot) $reason; return }
@@ -235,7 +262,10 @@ function Invoke-DataDriveCleanup([switch]$Preview, [switch]$IgnoreTrigger, [swit
         $count = 0
         $bytes = 0L
         $firstFailure = $null
+        $deadlineHit = $false
+        $groupIndex = -1
         :groups foreach ($group in $plan.groups) {
+            $groupIndex++
             $folderHandle = $null
             try {
                 if ($group.path -isnot [string]) { throw 'Invalid saved D: group path.' }
@@ -247,30 +277,34 @@ function Invoke-DataDriveCleanup([switch]$Preview, [switch]$IgnoreTrigger, [swit
                 } elseif ($group.folderIdentity) { throw 'Approved directory was replaced by a file.' }
                 $files = @(Get-DataDriveGroupFiles $group $root)
                 foreach ($file in $files) {
-                    if ($dataDriveClock.Elapsed -ge $dataDriveBudget) {
-                        if ($Preview) { Log 'DATA' 'D: preview incomplete | The inventory time limit was reached.'; return }
+                    if ((Get-DataDriveElapsed) -ge $dataDriveBudget) {
+                        # A time limit is never a plain success: previews become incomplete and runs partial.
+                        if ($Preview) {
+                            Log 'DATA' 'D: preview incomplete | The inventory time limit was reached.'
+                            if (-not $script:planIncomplete) { $script:planIncomplete = 'The D: inventory reached its 3-minute time limit.' }
+                        }
+                        $deadlineHit = $true
                         break groups
                     }
                     if (-not $Preview) {
                         $freeNow = Get-DataDriveFree $dataDriveRoot
-                        if (-not $ignoreTarget -and $freeNow -ge $thresholds.Target) { break groups }
-                        if (-not $ManualRun) {
-                            if ($count -eq 0 -and $freeNow -ge $thresholds.Trigger) {
-                                Write-DataDriveOutcome 'OK' $beforeData $freeNow
+                        if ($freeNow -ge $thresholds.Target) { break groups }
+                        if ($count -eq 0 -and $freeNow -ge $thresholds.Trigger) {
+                            Write-DataDriveOutcome 'OK' $beforeData $freeNow
+                            return
+                        }
+                        if ($freeNow -ge $thresholds.Urgent) {
+                            $reason = Get-PreventivePowerDeferral
+                            if ($reason) {
+                                Write-DataDriveOutcome 'Deferred' $beforeData $freeNow $reason
                                 return
-                            }
-                            if ($freeNow -ge $thresholds.Urgent) {
-                                $reason = Get-PreventivePowerDeferral
-                                if ($reason) {
-                                    Write-DataDriveOutcome 'Deferred' $beforeData $freeNow $reason
-                                    return
-                                }
                             }
                         }
                     }
                     try {
                         $null = Confirm-DataDriveItem $file.Item.FullName
                         $null = Read-DataDriveFile $file.Item $day $file.Identity -Delete:(-not $Preview)
+                        if ($CollectPlan) { Add-DataPlanEntry $file.Item $group $groupIndex }
                         $count++
                         $bytes += $file.Item.Length
                         $action = if ($Preview) { 'would remove' } else { 'removed' }
@@ -278,6 +312,7 @@ function Invoke-DataDriveCleanup([switch]$Preview, [switch]$IgnoreTrigger, [swit
                     } catch {
                         $failure = $_.Exception.GetBaseException()
                         Log 'DATA' "D: skipped | $($failure.Message)"
+                        if ($CollectPlan -and $planSkips.Count -lt $cleanupMaxSkips) { $planSkips.Add([ordered]@{ path = $file.Item.FullName; reason = $failure.Message }) }
                         if (-not $firstFailure -and $failure -isnot [IO.FileNotFoundException] -and
                             $failure -isnot [IO.DirectoryNotFoundException]) { $firstFailure = $failure.Message }
                     }
@@ -285,6 +320,10 @@ function Invoke-DataDriveCleanup([switch]$Preview, [switch]$IgnoreTrigger, [swit
             } catch {
                 $failure = $_.Exception.GetBaseException()
                 Log 'DATA' "D: skipped group $($group.path) | $($failure.Message)"
+                if ($CollectPlan -and $planSkips.Count -lt $cleanupMaxSkips) { $planSkips.Add([ordered]@{ path = [string]$group.path; reason = $failure.Message }) }
+                if ($failure.Message -match 'budget exhausted' -and -not $script:planIncomplete) {
+                    $script:planIncomplete = 'The D: inventory reached its time or file-count limit.'
+                }
                 if (-not $firstFailure -and $failure -isnot [IO.FileNotFoundException] -and
                     $failure -isnot [IO.DirectoryNotFoundException]) { $firstFailure = $failure.Message }
             }
@@ -293,10 +332,83 @@ function Invoke-DataDriveCleanup([switch]$Preview, [switch]$IgnoreTrigger, [swit
         $after = Get-DataDriveFree $dataDriveRoot
         if ($Preview) { Log 'DATA' "D: preview found $count candidates totaling $(Size $bytes)." }
         else {
-            $outcome = if ($firstFailure) { 'Completed with errors' }
+            $outcome = if ($deadlineHit) { 'Partial' } elseif ($firstFailure) { 'Completed with errors' }
                 elseif ($count -gt 0) { 'Cleanup complete' } else { 'No items removed' }
+            $details = if ($deadlineHit) { "Stopped at the 3-minute time limit before every approved file was checked. $firstFailure".Trim() } else { $firstFailure }
             Log 'DATA' "D: removed $count candidates totaling $(Size $bytes)."
-            Write-DataDriveOutcome $outcome $beforeData $after $firstFailure
+            Write-DataDriveOutcome $outcome $beforeData $after $details
         }
     } finally { $volumeHandle.Dispose() }
+}
+
+# Reviewed-plan preview and execution for D:. The read-only inventory above is the engine's own
+# eligibility check; execution deletes only selected reviewed files it still finds eligible.
+function Invoke-DataDrivePlanProtocol([string]$StateRoot) {
+    $planItem = Get-Item -LiteralPath $dataDrivePlanPath -Force -ErrorAction SilentlyContinue
+    if ($planItem) {
+        if ($planItem.PSIsContainer -or ($planItem.Attributes -band $unsafeDataAttributes)) { throw 'Expected a regular D: cleanup plan.' }
+        $savedBytes = [IO.File]::ReadAllBytes($planItem.FullName)
+        $revision = Get-CleanupSha256 $savedBytes
+        Invoke-DataDriveCleanup -Preview -IgnoreTrigger -CollectPlan -ExpectedRevision $revision.ToUpperInvariant()
+        $target = [long]$dataThresholds.Target
+    } else {
+        $revision = Get-CleanupSha256 ([Text.Encoding]::UTF8.GetBytes('no-data-drive-plan'))
+        $target = 20GB
+    }
+    $volumeId = [DiskJanitorPlan.Native]::VolumeId($dataDriveRoot)
+    $free = Get-DataDriveFree $dataDriveRoot
+    $protocolResult['volumeId'] = $volumeId
+    $protocolResult['freeBeforeBytes'] = $free
+    $protocolResult['freeAfterBytes'] = $free
+    if ($PlanDirectory) {
+        $warnings = @(if ($planIncomplete) { $planIncomplete })
+        $plan = New-CleanupPlan 'Data' $volumeId $dataDriveRoot $revision $revision (-not $planIncomplete) $warnings $target $free $planEntries $planSkips
+        $null = Write-CleanupPlanFile $PlanDirectory $plan $StateRoot
+        $protocolResult['planId'] = $plan.planId
+        $protocolResult['selectedCount'] = $plan.entryCount
+        $protocolResult['selectedBytes'] = $plan.totalBytes
+        $status = if ($planIncomplete) { 'PreviewIncomplete' } else { 'PreviewComplete' }
+        return Complete-CleanupResult $protocolResult $status $planIncomplete $null
+    }
+    if ([string]$transfer.Plan['volumeId'] -cne $volumeId) { throw 'D: changed since the preview. Preview again.' }
+    if ([string]$transfer.Plan['settingsRevision'] -cne $revision) { throw 'The saved D: settings changed since the preview. Preview again.' }
+    if ([long]$transfer.Plan['targetBytes'] -ne $target) { throw 'The D: target changed since the preview. Preview again.' }
+    if ($planIncomplete) {
+        return Complete-CleanupResult $protocolResult 'ReviewRequired' "Could not recheck every reviewed location: $planIncomplete" $protocolRecord
+    }
+    $fresh = @{}
+    foreach ($entry in $planEntries) {
+        $key = Get-CleanupKey $entry.path
+        $fresh[$key] = [pscustomobject]@{ path = $entry.path; identity = $entry.identity; length = $entry.length
+            lastWriteFileTimeUtc = $entry.lastWriteFileTimeUtc; cutoff = $planCutoffs[$key]; ruleId = $entry.ruleId }
+    }
+    $difference = Compare-CleanupPlan $transfer.Plan $fresh @($transfer.Request['selected'])
+    if ($difference.New.Count -or $difference.Changed.Count) {
+        $examples = @(@($difference.New) + @($difference.Changed) | Select-Object -First 20)
+        Write-CleanupEvent @{ type = 'difference'; new = $difference.New.Count; changed = $difference.Changed.Count
+            missing = $difference.Missing.Count; examples = $examples }
+        $reason = "Eligibility changed since the preview: $($difference.New.Count) newly eligible, $($difference.Changed.Count) selected changed. Preview again."
+        return Complete-CleanupResult $protocolResult 'ReviewRequired' $reason $protocolRecord
+    }
+    $volumeIdentity = ''
+    $volumeHandle = Open-DataDrive ([ref]$volumeIdentity)
+    try {
+        if ($volumeIdentity -cne $dataVolumeIdentity) { throw 'D: volume changed since the plan was approved.' }
+        Write-CleanupEvent @{ type = 'phase'; phase = 'execute'; message = 'Removing reviewed files' }
+        $gate = {
+            param($RuleId)
+            $reason = Get-DataDriveDeferral
+            if ($reason) { return @{ Stop = $true; Reason = "Manual cleanup paused: $reason." } }
+        }
+        $revalidate = {
+            param($Entry, $FreshEntry)
+            try { $null = Confirm-DataDriveItem $Entry['path']; $null } catch { $_.Exception.GetBaseException().Message }
+        }
+        $onRemoved = { param($Entry) Log 'DATA' "D: removed $($Entry['path']) | $(Size ([long]$Entry['length']))" }
+        $result = Invoke-CleanupPlanExecution -Plan $transfer.Plan -Request $transfer.Request -Fresh $fresh `
+            -GetFree { Get-DataDriveFree $dataDriveRoot } -Now { [datetime]::UtcNow } -Deadline ([datetime]::UtcNow + $dataDriveBudget) `
+            -Result $protocolResult -GroupGate $gate -Revalidate $revalidate -OnRemoved $onRemoved -RecordPath $protocolRecord
+    } finally { $volumeHandle.Dispose() }
+    Write-DataDriveOutcome ([string]$result.status) $result.freeBeforeBytes $result.freeAfterBytes ([string]$result.stopReason)
+    return $result
 }
