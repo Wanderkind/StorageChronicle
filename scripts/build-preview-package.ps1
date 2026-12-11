@@ -3,7 +3,11 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)]
-    [string]$VerificationFile
+    [string]$VerificationFile,
+    # The release version, for example v0.1.0-preview.8 or v0.2.0. It is validated and used for the
+    # build, the package name, the engine manifest and the version shown in the app.
+    [Parameter(Mandatory=$true)]
+    [string]$Version
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,7 +35,8 @@ foreach ($line in Get-Content -LiteralPath $evidencePath) {
         $map[$matches[1]] = $matches[2]
     }
 }
-foreach ($name in @('Commit','TestTotal','TestPassed','TestFailed','TestNotExecuted','TestReport')) {
+$release = & (Join-Path $PSScriptRoot 'Get-ReleaseVersion.ps1') -Tag $Version | ConvertFrom-Json
+foreach ($name in @('Commit','TestTotal','TestPassed','TestFailed','TestNotExecuted','TestReport','EngineLifecycle','EngineEndToEnd')) {
     if (-not $map.ContainsKey($name)) { throw "Verification evidence missing $name." }
 }
 if ($map['Commit'] -ne $commit) {
@@ -48,7 +53,10 @@ if (-not [int]::TryParse($map['TestTotal'], [ref]$testTotal) -or
     -not [int]::TryParse($map['TestNotExecuted'], [ref]$testSkipped)) {
     throw 'Test totals in verification evidence are not integers.'
 }
-if ($testTotal -lt 74 -or $testPassed -ne $testTotal -or
+if ($map['EngineLifecycle'] -ne 'pass' -or $map['EngineEndToEnd'] -ne 'pass') {
+    throw 'The isolated DiskJanitor engine harnesses must pass before packaging.'
+}
+if ($testTotal -lt 150 -or $testPassed -ne $testTotal -or
     $testFailed -ne 0 -or $testSkipped -ne 0) {
     throw "Release gate not satisfied: $testPassed/$testTotal, failed=$testFailed, skipped=$testSkipped."
 }
@@ -70,7 +78,7 @@ if ([int]$counters.GetAttribute('total') -ne $testTotal -or
 
 $shortSha = $commit.Substring(0, 12)
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$name = "StorageChronicle-preview-win-x64-$shortSha-$stamp"
+$name = "StorageChronicle-$($release.SemVer)-win-x64-$shortSha-$stamp"
 $targetRoot = Join-Path $repo 'artifacts\preview'
 $publishDir = Join-Path $targetRoot "$name-files"
 $zipPath = Join-Path $targetRoot "$name.zip"
@@ -82,7 +90,9 @@ New-Item -ItemType Directory -Force -Path $targetRoot | Out-Null
 Write-Host "=== Verified source commit: $commit ==="
 Write-Host "=== Windows tests: $testPassed/$testTotal ==="
 Write-Host "=== Building local portable Windows preview (no GitHub release) ==="
-dotnet publish .\StorageChronicle.App\StorageChronicle.App.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=false -p:DebugSymbols=false -p:DebugType=none -warnaserror --output "$publishDir"
+dotnet publish .\StorageChronicle.App\StorageChronicle.App.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=false -p:DebugSymbols=false -p:DebugType=none -warnaserror `
+    "-p:Version=$($release.SemVer)" "-p:FileVersion=$($release.FileVersion)" "-p:AssemblyVersion=$($release.AssemblyVersion)" `
+    "-p:SourceRevisionId=$commit" -p:IncludeSourceRevisionInInformationalVersion=true --output "$publishDir"
 if ($LASTEXITCODE -ne 0) { throw 'Release preview publish failed.' }
 
 $exe = Join-Path $publishDir 'StorageChronicle.App.exe'
@@ -90,15 +100,36 @@ if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw "Expected Windows application executable missing: $exe"
 }
 
+# The packaged executable must report exactly the intended release and commit.
+$engineSource = Join-Path $PSScriptRoot 'diskjanitor'
+$engineTarget = Join-Path $publishDir 'DiskJanitor'
+$null = New-Item -ItemType Directory -Path $engineTarget
+$engineFiles = 'Invoke-DiskJanitor.ps1', 'CleanupEngine.ps1', 'DataDriveCleanup.ps1', 'DiskJanitorSchedule.ps1', 'DiskJanitorLauncher.cs', 'Install-DiskJanitor.ps1'
+foreach ($file in $engineFiles) { Copy-Item -LiteralPath (Join-Path $engineSource $file) -Destination (Join-Path $engineTarget $file) }
+$engineVersion = (Get-Content -LiteralPath (Join-Path $engineTarget 'Invoke-DiskJanitor.ps1') -TotalCount 16 |
+    Where-Object { $_ -like '# DiskJanitor engine version: *' } | Select-Object -First 1) -replace '^# DiskJanitor engine version: ', ''
+$manifest = [ordered]@{
+    appVersion = $release.SemVer; commit = $commit; engineVersion = $engineVersion; protocol = 'cleanup-plan-v1'
+    files = @(foreach ($file in $engineFiles) {
+        [ordered]@{ name = "DiskJanitor/$file"; sha256 = (Get-FileHash -LiteralPath (Join-Path $engineTarget $file) -Algorithm SHA256).Hash.ToLowerInvariant() }
+    })
+}
+$manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $publishDir 'engine-manifest.json') -Encoding UTF8
+& (Join-Path $PSScriptRoot 'tests\Test-PackageVersion.ps1') -PackageDirectory $publishDir -Version $Version -Commit $commit
+if ($LASTEXITCODE -ne 0) { throw 'The packaged executable does not report the intended version.' }
+
 $instructions = @(
-    'StorageChronicle portable preview — NOT a signed or final release'
+    "StorageChronicle $($release.SemVer) portable build — NOT a signed release"
     "Commit: $commit"
+    "DiskJanitor engine: $engineVersion (protocol cleanup-plan-v1)"
     "Windows test evidence: $testPassed/$testTotal pass"
     'Extract the entire ZIP to a new directory on a Windows x64 computer.'
     'Launch StorageChronicle.App.exe as your NORMAL user, not administrator.'
-    'Existing snapshot metadata remains in D:\StorageChronicleData\snapshots.db when D: is available.'
-    'Do not move/delete snapshot databases, and do not delete Windows system files based on residuals.'
-    'Test snapshot history, file/folder comparisons, coverage, reconciliation and the VSS permissions display.'
+    'The app opens the snapshot database chosen before (STORAGECHRONICLE_DB, or the default location) and never moves it.'
+    'Snapshot features work without DiskJanitor. To use cleanup, install the matching engine from the DiskJanitor folder:'
+    '  powershell -NoProfile -ExecutionPolicy Bypass -File .\DiskJanitor\Install-DiskJanitor.ps1'
+    'Upgrades keep the existing engine folder, settings, priorities, schedules, logs and cooldowns.'
+    'Do not delete Windows system files based on residuals.'
     'This package has not been automatically installed or published.'
 )
 $instructions | Set-Content -LiteralPath (Join-Path $publishDir 'README_PREVIEW.txt') -Encoding UTF8

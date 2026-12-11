@@ -6,6 +6,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <ApplicationIcon>Assets\StorageChronicle.ico</ApplicationIcon>
+    <!-- Release builds pass one validated version (see scripts/build-preview-package.ps1).
+         Unversioned development builds are labelled as such in the app. -->
+    <Version Condition="'$(Version)' == ''">0.0.0-dev</Version>
+    <Product>StorageChronicle</Product>
   </PropertyGroup>
   <ItemGroup>
     <Resource Include="Assets\StorageChronicle.ico" />

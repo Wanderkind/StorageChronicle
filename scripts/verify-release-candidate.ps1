@@ -1,7 +1,7 @@
 # Offline Windows release-candidate verification. No Git operations, push,
 # merge, GitHub Actions, cleanup, elevation, or source-file mutation.
 [CmdletBinding()]
-param([switch]$RunApp, [int]$MinimumTests = 74)
+param([switch]$RunApp, [switch]$UiTests, [int]$MinimumTests = 150)
 
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
@@ -54,6 +54,19 @@ if ($failed -ne 0 -or $notExecuted -ne 0 -or $total -lt $MinimumTests -or $passe
     throw "Release gate failed: total=$total, passed=$passed, failed=$failed, notExecuted=$notExecuted; minimum=$MinimumTests."
 }
 
+# Isolated engine harnesses run after dotnet test exits, because manual cleanup correctly
+# defers while build or test tools are running.
+$harnesses = [ordered]@{ EngineLifecycle = 'Test-JanitorLifecycle.ps1'; EngineEndToEnd = 'Test-JanitorEndToEnd.ps1' }
+if ($UiTests) { $harnesses['UiLayout'] = 'Test-JanitorLayout.ps1' }
+$harnessResults = [ordered]@{}
+foreach ($key in $harnesses.Keys) {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo "scripts\tests\$($harnesses[$key])") |
+        Where-Object { $_ -notlike '@@DJ1 *' } | Out-Host
+    $harnessResults[$key] = if ($LASTEXITCODE -eq 0) { 'pass' } else { 'fail' }
+    if ($LASTEXITCODE -ne 0) { throw "$($harnesses[$key]) failed." }
+}
+if (-not $UiTests) { $harnessResults['UiLayout'] = 'not run' }
+
 $evidence = @(
     "StorageChronicle Windows release verification"
     "VerifiedUtc=$((Get-Date).ToUniversalTime().ToString('o'))"
@@ -65,7 +78,7 @@ $evidence = @(
     "TestNotExecuted=$notExecuted"
     "TestReport=$trxPath"
     "SDK=$((dotnet --version).Trim())"
-)
+) + @(foreach ($key in $harnessResults.Keys) { "$key=$($harnessResults[$key])" })
 $evidencePath = Join-Path $reportDir "verification.txt"
 $evidence | Set-Content -LiteralPath $evidencePath -Encoding UTF8
 Write-Host "=== PASS: $passed/$total tests, no warnings in build ==="
