@@ -65,8 +65,15 @@ function Invoke-Engine([string[]]$Arguments, [switch]$WithoutFixture) {
 function New-Transfer { $path = Join-Path $fixture ('t-' + [guid]::NewGuid().ToString('N')); $null = [IO.Directory]::CreateDirectory($path); $path }
 
 function Invoke-Preview {
-    $directory = New-Transfer
-    $run = Invoke-Engine @('-Manual', '-WhatIf', '-Drive', 'System', '-PlanDirectory', $directory)
+    # Manual cleanup correctly defers while it cannot verify build or installer activity (for
+    # example a slow process query right after a build). Retry such a deferral a few times.
+    for ($attempt = 1; $attempt -le 4; $attempt++) {
+        $directory = New-Transfer
+        $run = Invoke-Engine @('-Manual', '-WhatIf', '-Drive', 'System', '-PlanDirectory', $directory)
+        if (-not $run.Result -or $run.Result['status'] -ne 'Deferred') { break }
+        Write-Host "Preview deferred ($($run.Result['stopReason'])); retrying."
+        Start-Sleep -Seconds 10
+    }
     Assert-True ($run.Result) "preview reported a result ($($run.Output))"
     Assert-Equal 'PreviewComplete' $run.Result['status'] "preview status ($($run.Result['stopReason']))"
     $bytes = [IO.File]::ReadAllBytes((Join-Path $directory 'plan.json'))

@@ -58,6 +58,8 @@ if ($failed -ne 0 -or $notExecuted -ne 0 -or $total -lt $MinimumTests -or $passe
 # defers while build or test tools are running.
 $harnesses = [ordered]@{ EngineLifecycle = 'Test-JanitorLifecycle.ps1'; EngineEndToEnd = 'Test-JanitorEndToEnd.ps1' }
 if ($UiTests) { $harnesses['UiLayout'] = 'Test-JanitorLayout.ps1' }
+# Lingering build servers can make process inspection slow, which correctly defers manual cleanup.
+dotnet build-server shutdown | Out-Null
 $harnessResults = [ordered]@{}
 foreach ($key in $harnesses.Keys) {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo "scripts\tests\$($harnesses[$key])") |
