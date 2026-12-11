@@ -81,13 +81,15 @@
             </DockPanel>
         </Expander>
 
-        <GroupBox Grid.Row="3" Header="Last completed run" Padding="10" Margin="0,0,0,12">
+        <GroupBox Grid.Row="3" Header="Last and next run" Padding="10" Margin="0,0,0,12">
             <DockPanel>
                 <Button DockPanel.Dock="Right" Content="Refresh" VerticalAlignment="Top" Padding="10,4"
                         Margin="12,0,0,0" Click="Refresh_Click"/>
                 <StackPanel>
                     <TextBlock x:Name="LastRunText" FontWeight="SemiBold" Text="Reading DiskJanitor history…" TextWrapping="Wrap"/>
                     <TextBlock x:Name="LastRunDetails" Foreground="DimGray" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="NextRunText" Margin="0,8,0,0" TextWrapping="Wrap"
+                               AutomationProperties.LiveSetting="Polite"/>
                 </StackPanel>
             </DockPanel>
         </GroupBox>

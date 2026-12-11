@@ -58,7 +58,10 @@ public partial class DiskJanitorTab : UserControl
     {
         InitializeComponent();
         _refreshTimer.Tick += async (_, _) => await RefreshLastRunAsync();
+        ScheduleControl.ScheduleSaved += (_, _) => UpdateNextRun();
     }
+
+    private void UpdateNextRun() => NextRunText.Text = ScheduleControl.DescribeNextCheck(DateTime.UtcNow);
 
     private async void Tab_Loaded(object sender, RoutedEventArgs e)
     {
@@ -82,6 +85,7 @@ public partial class DiskJanitorTab : UserControl
             return;
         ReloadEditor();
         ScheduleControl.Reload();
+        UpdateNextRun();
     }
 
     private void ReloadEditor()
@@ -514,6 +518,7 @@ public partial class DiskJanitorTab : UserControl
     {
         if (_refreshing)
             return;
+        UpdateNextRun();
         _refreshing = true;
         try
         {
