@@ -129,11 +129,17 @@ try {
     Start-Sleep -Milliseconds 700
     Check 'saving a keep count deleted nothing' (@(Get-ChildItem -LiteralPath $backups -File).Count -eq 3)
     Invoke-Element (Find $window 'ReviewBackupsButton')
-    Start-Sleep -Milliseconds 800
+    $main = $A::FromHandle($process.MainWindowHandle)
+    $dialog = $null
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    while (-not $dialog -and [DateTime]::UtcNow -lt $deadline) {
+        $dialog = $main.FindFirst($Tree::Children, [Windows.Automation.PropertyCondition]::new($A::NameProperty, 'Delete old backups?'))
+        if (-not $dialog) { Start-Sleep -Milliseconds 200 }
+    }
+    # Activate the dialog (another app may own the foreground); WPF then restores its focused element.
+    if ($dialog) { $dialog.SetFocus(); Start-Sleep -Milliseconds 400 }
     $focused = $A::FocusedElement
     Check 'review dialog focuses Cancel' ($focused.Current.Name -eq 'Cancel') $focused.Current.Name
-    $main = $A::FromHandle($process.MainWindowHandle)
-    $dialog = $main.FindFirst($Tree::Children, [Windows.Automation.PropertyCondition]::new($A::NameProperty, 'Delete old backups?'))
     $dialogMessage = if ($dialog) { $dialog.FindFirst($Tree::Descendants, [Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, [Windows.Automation.ControlType]::Text)).Current.Name } else { '' }
     Check 'review lists exact files, total and newest recovery point' ($dialogMessage -match 'Delete 1 old backup' -and $dialogMessage -match 'Total:' -and $dialogMessage -match 'newest recovery point' -and $dialogMessage -notmatch [regex]::Escape((Split-Path -Leaf $manual))) $dialogMessage
     Click-Dialog 'Cancel'

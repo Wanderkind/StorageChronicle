@@ -509,6 +509,63 @@ public sealed class SnapshotMaintenanceTests : IDisposable
         Assert.Null(store.ApplyRetentionAfterSave(Base.AddYears(2)));
     }
 
+    private static void LimitPages(SqliteConnection connection, int pages)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = $"PRAGMA max_page_count={pages};";
+        command.ExecuteScalar();
+    }
+
+    /// <summary>
+    /// v0.2.1 section 7, disk exhaustion (simulation): SQLite is limited to a few pages so the backup write
+    /// or VACUUM runs out of space part-way. A preflight refusal and a mid-operation failure are reported
+    /// differently; old backups and committed history stay readable.
+    /// </summary>
+    [Fact]
+    public void StorageFaultsDuringBackupOrVacuumKeepHistoryAndOldBackups()
+    {
+        var (store, _, _, _) = Fixture();
+        string backups = Path.Combine(_root, "backups");
+        string older = store.BackupTo(backups);
+        string olderHash = Hash(older);
+        var history = store.List().Select(snapshot => (snapshot.Id, snapshot.FileCount)).ToArray();
+        long pages = store.MeasureStorage().PageCount;
+
+        var preflight = store.Compact(backups, _ => 1024, CancellationToken.None);
+        Assert.False(preflight.Completed);
+        Assert.Contains("Not enough free space", preflight.Message);
+
+        store.ConfigureBackupDestination = connection => LimitPages(connection, 2);
+        var backupFull = store.Compact(backups, _ => long.MaxValue, CancellationToken.None);
+        store.ConfigureBackupDestination = null;
+        Assert.False(backupFull.Completed);
+        Assert.Contains("backup could not be created", backupFull.Message);
+        Assert.Equal([older], Directory.GetFiles(backups).Select(Path.GetFullPath)); // no partial file is left behind
+
+        // VACUUM fails after the verified backup with SQLITE_FULL (13), as on a disk that filled up. SQLite's
+        // VACUUM is atomic, so the database must be unchanged afterwards.
+        store.ConfigureVacuumConnection = _ => throw new SqliteException("database or disk is full (simulated)", 13);
+        var vacuumFull = store.Compact(backups, _ => long.MaxValue, CancellationToken.None);
+        store.ConfigureVacuumConnection = null;
+        Assert.False(vacuumFull.Completed);
+        Assert.Contains("the disk is full", vacuumFull.Message);
+        Assert.NotNull(vacuumFull.BackupPath); // the verified backup written before VACUUM is kept
+
+        Assert.Equal(history, store.List().Select(snapshot => (snapshot.Id, snapshot.FileCount)).ToArray());
+        Assert.Equal(pages, store.MeasureStorage().PageCount);
+        AssertHealthy(store);
+        Assert.Equal(olderHash, Hash(older));
+        foreach (string backup in new[] { older, vacuumFull.BackupPath! })
+        {
+            SqliteConnection.ClearAllPools();
+            string copy = Path.Combine(_root, "restore-" + Guid.NewGuid().ToString("N") + ".db");
+            File.Copy(backup, copy);
+            var restored = new SqliteSnapshotRepository(copy);
+            Assert.Equal(history, restored.List().Select(snapshot => (snapshot.Id, snapshot.FileCount)).ToArray());
+            AssertHealthy(restored);
+        }
+    }
+
     private static string Hash(string path) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)));
 
     [Fact]

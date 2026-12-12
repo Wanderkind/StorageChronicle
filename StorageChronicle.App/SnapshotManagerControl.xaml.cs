@@ -103,11 +103,13 @@ public partial class SnapshotManagerControl : UserControl
 
     private void ShowStorage(SqliteSnapshotRepository store, DatabaseStorage storage)
     {
-        StorageText.Text = $"{store.DatabasePath}\nFile {Mib(storage.DatabaseBytes)}" +
+        StorageText.Text = $"File {Mib(storage.DatabaseBytes)}" +
             (storage.WalBytes > 0 ? $" · write-ahead log {Mib(storage.WalBytes)}" : "") +
             (storage.JournalBytes > 0 ? $" · journal {Mib(storage.JournalBytes)}" : "") +
-            $" · {Mib(storage.ReusableBytes)} of free pages inside the file. Removing history frees pages for reuse " +
-            "without shrinking the file; Compact database rewrites it after a verified backup. Never delete the live database or its -wal/-journal files.";
+            $" · {Mib(storage.ReusableBytes)} of free pages. Compact rewrites the file after a verified backup.";
+        StorageText.ToolTip = $"{store.DatabasePath}\nRemoving history frees pages for reuse without shrinking the file; Compact database " +
+            "rewrites it after a verified backup. Never delete the live database or its -wal/-journal files.";
+        System.Windows.Automation.AutomationProperties.SetHelpText(StorageText, (string)StorageText.ToolTip);
     }
 
     private static string BackupFolder(SqliteSnapshotRepository store) => Path.Combine(Path.GetDirectoryName(store.DatabasePath)!, "backups");
@@ -118,14 +120,15 @@ public partial class SnapshotManagerControl : UserControl
         BackupKeep.Text = keep?.ToString(CultureInfo.CurrentCulture) ?? "";
         var verified = backups.Where(item => item.Status == BackupStatus.Verified).ToList();
         string summary = verified.Count == 0
-            ? $"No verified backups made by StorageChronicle are recorded for this database in {folder}."
-            : $"{verified.Count:N0} verified backup(s) made by StorageChronicle, {Mib(verified.Sum(item => item.SizeBytes))}, in {folder}. " +
-              $"Newest: {verified[0].VerifiedUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}.";
+            ? "No verified StorageChronicle backups are recorded for this database."
+            : $"{verified.Count:N0} verified StorageChronicle backup(s), {Mib(verified.Sum(item => item.SizeBytes))}; newest " +
+              $"{verified[0].VerifiedUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}.";
+        BackupsText.ToolTip = folder;
         int unavailable = backups.Count - verified.Count;
         if (unavailable > 0)
             summary += $" {unavailable:N0} recorded backup(s) are missing, changed or unsafe and will never be removed.";
-        BackupsText.Text = summary + " Other files in that folder, including copies and older backups, are never touched. " +
-            (keep is null ? "Removal is off: nothing is proposed until you save a keep count." : "Review old backups lists exactly what would be removed and asks first.");
+        BackupsText.Text = summary + " Other files there are never touched. " +
+            (keep is null ? "Removal is off until you save a keep count." : "Review lists exactly what would be removed and asks first.");
     }
 
     private bool ReadBackupKeepDraft(out int? keep, out string? error)

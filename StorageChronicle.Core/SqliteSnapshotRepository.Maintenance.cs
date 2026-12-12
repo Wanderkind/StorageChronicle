@@ -72,6 +72,10 @@ public sealed partial class SqliteSnapshotRepository
     /// <summary>Test hook: runs after automatic retention planned and before it starts removing.</summary>
     internal Action? AfterRetentionPlanned { get; set; }
 
+    /// <summary>Test hooks for storage faults: configure the backup destination or the VACUUM connection.</summary>
+    internal Action<SqliteConnection>? ConfigureBackupDestination { get; set; }
+    internal Action<SqliteConnection>? ConfigureVacuumConnection { get; set; }
+
     private static void EnsureMaintenanceSchema(SqliteConnection connection)
     {
         using var command = connection.CreateCommand();
@@ -443,12 +447,21 @@ public sealed partial class SqliteSnapshotRepository
         Directory.CreateDirectory(directory);
         string path = Path.Combine(directory, $"{Path.GetFileNameWithoutExtension(DatabasePath)}-backup-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.db");
         long snapshots;
-        using (var source = Open())
-        using (var destination = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false }.ToString()))
+        try
         {
+            using var source = Open();
+            using var destination = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false }.ToString());
             destination.Open();
+            ConfigureBackupDestination?.Invoke(destination);
             snapshots = Scalar(source, "SELECT count(*) FROM snapshots;");
             source.BackupDatabase(destination);
+        }
+        catch
+        {
+            // A write that fails part-way (for example a full disk) never leaves a partial file behind.
+            SqliteConnection.ClearAllPools();
+            try { File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            throw;
         }
         try
         {
@@ -519,6 +532,7 @@ public sealed partial class SqliteSnapshotRepository
         try
         {
             using var connection = Open();
+            ConfigureVacuumConnection?.Invoke(connection);
             Execute(connection, null, "VACUUM;");
         }
         catch (SqliteException ex)

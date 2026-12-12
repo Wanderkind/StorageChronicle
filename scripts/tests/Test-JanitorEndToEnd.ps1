@@ -206,6 +206,52 @@ try {
         foreach ($path in $order[1], $order[2]) { [IO.File]::Delete($path) }
     }
 
+    # v0.2.1 section 7, worker loss (deterministic substitute for power interruption): the engine is
+    # killed right after its first confirmed removal. History stays readable, the run is Interrupted with
+    # its confirmed progress, never a success, and the used plan is never replayed.
+    Check 'A worker killed mid-run is recorded as interrupted and never replayed' {
+        $made = @(foreach ($name in 'K1.tmp', 'K2.tmp', 'K3.tmp') { New-Fixture $name })
+        $preview = Invoke-Preview
+        $order = @($preview.Plan['entries'] | Where-Object { $made -contains $_['path'] } | ForEach-Object { $_['path'] })
+        $hooks = Join-Path $fixture 'hooks'
+        $null = [IO.Directory]::CreateDirectory($hooks)
+        [IO.File]::WriteAllText((Join-Path $hooks 'pause-after-removals'), '')
+        $directory = New-Transfer
+        [IO.File]::WriteAllBytes((Join-Path $directory 'plan.json'), $preview.Bytes)
+        $selected = @(foreach ($entry in $preview.Plan['entries']) { if ($made -contains $entry['path']) { $entry['id'] } })
+        $request = [ordered]@{ schemaVersion = 1; planId = $preview.Plan['planId']; planDigest = $preview.Digest; selected = $selected
+            mode = 'AllSelected'; requestedBytes = $null; targetBytes = $preview.Plan['targetBytes']; volumeId = $preview.Plan['volumeId'] }
+        [IO.File]::WriteAllText((Join-Path $directory 'request.json'), $serializer.Serialize($request))
+        $start = [Diagnostics.ProcessStartInfo]::new($powershell, ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Manual -Drive System -ExecutePlan "{1}" -PlanDigest {2} -FixtureProfile "{3}"' -f $engine, $directory, $preview.Digest, $fixture))
+        $start.UseShellExecute = $false
+        $start.RedirectStandardOutput = $true
+        $start.CreateNoWindow = $true
+        $process = [Diagnostics.Process]::Start($start)
+        $null = $process.StandardOutput.ReadToEndAsync()
+        try {
+            $deadline = [datetime]::UtcNow.AddSeconds(120)
+            while (-not [IO.File]::Exists((Join-Path $hooks 'removed-1')) -and -not $process.HasExited -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+            Assert-True ([IO.File]::Exists((Join-Path $hooks 'removed-1')) -and -not $process.HasExited) 'the engine paused after its first removal'
+            Start-Sleep -Milliseconds 700 # past the 500 ms progress-record interval
+            $process.Kill() # abrupt loss of the worker
+            Assert-True ($process.WaitForExit(30000)) 'the worker is gone'
+        } finally {
+            if (-not $process.HasExited) { $process.Kill() }
+            Remove-Item -LiteralPath $hooks -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Assert-True (-not [IO.File]::Exists($order[0]) -and [IO.File]::Exists($order[1]) -and [IO.File]::Exists($order[2])) 'only the first file was removed'
+        $null = Invoke-Preview # the next engine start classifies unfinished records
+        $records = @(Get-ChildItem -LiteralPath (Join-Path $config 'runs\System') -Filter '*.json' | ForEach-Object { $serializer.DeserializeObject([IO.File]::ReadAllText($_.FullName)) })
+        $killed = @($records | Where-Object { $_['planId'] -eq $preview.Plan['planId'] })
+        Assert-Equal 1 $killed.Count 'one record for the killed run'
+        Assert-Equal 'Interrupted' $killed[0]['status'] "the killed run is interrupted ($($killed[0]['status']))"
+        Assert-True ([int]$killed[0]['removedCount'] -le 1 -and $killed[0]['stopReason'] -match 'never resumed') "confirmed progress kept ($($killed[0]['removedCount']))"
+        $replay = Invoke-Execute $preview @($order[1], $order[2])
+        Assert-Equal 'Failed' $replay.Result['status'] 'the interrupted plan is never replayed'
+        Assert-True ([IO.File]::Exists($order[1]) -and [IO.File]::Exists($order[2])) 'nothing else was deleted'
+        foreach ($path in $order[1], $order[2]) { [IO.File]::Delete($path) }
+    }
+
     # v0.2.1 task 3: the real engine reports a typed outcome to the in-process dispatcher. Scheduled checks
     # run here only as a dry run (-WhatIf) in the fixture profile; nothing can be deleted.
     Check 'A scheduled dry run reports its outcome to the dispatcher' {

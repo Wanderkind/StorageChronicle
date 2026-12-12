@@ -136,7 +136,7 @@ try {
         [void][LayoutNative]::ShowWindow($handle, 9)
         [void][LayoutNative]::SetWindowPos($handle, [IntPtr]::Zero, 40, 40, [int]($size.W * $scale), [int]($size.H * $scale), 0x0004)
         Start-Sleep -Milliseconds 500
-        foreach ($page in @(@{ Tab = 'Dashboard'; Ids = @('SeriesChoice', 'RecordButton') }, @{ Tab = 'Snapshot manager'; Ids = @('SnapshotsGrid', 'RemoveButton', 'CompactButton', 'SaveRetentionButton') })) {
+        foreach ($page in @(@{ Tab = 'Dashboard'; Ids = @('SeriesChoice', 'RecordButton') }, @{ Tab = 'Snapshot manager'; Ids = @('SnapshotsGrid', 'RemoveButton', 'CompactButton', 'BackupKeep', 'SaveBackupKeepButton', 'ReviewBackupsButton', 'SaveRetentionButton') })) {
             (FindName $window $page.Tab).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
             Start-Sleep -Milliseconds 600
             $client = $window.Current.BoundingRectangle
@@ -156,6 +156,21 @@ try {
     Start-Sleep -Milliseconds 500
 
     # Switching drives keeps the review on the first drive.
+    # v0.2.1: every new action is keyboard-focusable and has an accessible name (Narrator reads the name;
+    # a screen reader itself is not automated here).
+    (FindName $window 'Snapshot manager').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    Start-Sleep -Milliseconds 500
+    foreach ($id in 'BackupKeep', 'SaveBackupKeepButton', 'ReviewBackupsButton', 'CompactButton') {
+        $element = Find $window $id
+        $named = -not [string]::IsNullOrWhiteSpace($element.Current.Name)
+        $focusable = $element.Current.IsKeyboardFocusable -or -not $element.Current.IsEnabled
+        $results.Add([pscustomobject]@{ scenario = 'accessibility'; element = $id; name = $element.Current.Name; keyboardFocusable = $element.Current.IsKeyboardFocusable
+            enabled = $element.Current.IsEnabled; pass = ($named -and $focusable) })
+        if (-not ($named -and $focusable)) { $failures++ }
+    }
+    Select-Element (FindName $window 'DiskJanitor')
+    Start-Sleep -Milliseconds 300
+
     $dataTab = Find $window 'DiskJanitorDataTab'
     Select-Element $dataTab
     Start-Sleep -Milliseconds 500
