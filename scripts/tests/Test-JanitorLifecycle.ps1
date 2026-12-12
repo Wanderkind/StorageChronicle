@@ -300,6 +300,18 @@ try {
         Assert-True ($saved['stopReason'] -match '3 file') 'last confirmed progress is kept'
     }
 
+    Check 'A manual run stops at the next safe point when StorageChronicle is gone' {
+        $owner = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\PING.EXE') -ArgumentList '-n', '3', '127.0.0.1' -WindowStyle Hidden -PassThru
+        $script:cleanupStopReason = $null
+        $script:cleanupStopHandle = $null
+        Initialize-CleanupStop '' $owner.Id
+        Assert-True (-not (Test-CleanupStopRequested)) 'no stop while the owner runs'
+        $owner.WaitForExit()
+        Assert-True ((Test-CleanupStopRequested) -match 'closed') 'the owner is gone'
+        $script:cleanupOwnerProcess = $null
+        $script:cleanupStopReason = $null
+    }
+
     Check 'Requests and transfers are rejected when unsafe' {
         $folder = Join-Path $root 'requests'
         $paths = @(New-Fixture $folder 'q1.tmp'; New-Fixture $folder 'q2.tmp')

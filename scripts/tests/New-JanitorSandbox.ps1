@@ -6,7 +6,7 @@ registry, a private configuration folder and an empty snapshot database location
 Prints the sandbox path. Refuses to overlap the live configuration or installed engine.
 #>
 [CmdletBinding()]
-param([string]$Root, [int]$Entries = 40, [switch]$LongPaths, [switch]$DisconnectedDrive)
+param([string]$Root, [int]$Entries = 40, [switch]$LongPaths, [switch]$DisconnectedDrive, [int]$SlowSeconds = 0)
 
 $ErrorActionPreference = 'Stop'
 if (-not $Root) { $Root = Join-Path ([IO.Path]::GetTempPath()) ('sc-ui-' + [guid]::NewGuid().ToString('N')) }
@@ -49,7 +49,12 @@ $stub = $header + @(
     'function Emit($e) { $e["v"] = 1; $e["run"] = $run; [Console]::Out.WriteLine("@@DJ1 " + $serializer.Serialize($e)); [Console]::Out.Flush() }'
     'function Result($status, $count, $bytes, $reason) { Emit @{ type = "result"; result = [ordered]@{ schemaVersion = 1; runId = $run; drive = $Drive; source = "Manual"; status = $status; stopReason = $reason; selectedCount = $count; selectedBytes = $bytes; removedCount = 0; removedBytes = 0; skippedCount = 0; freeBeforeBytes = 21474836480; freeAfterBytes = 21474836480; startedUtc = [DateTime]::UtcNow.ToString("o"); finishedUtc = [DateTime]::UtcNow.ToString("o") } } }'
     'Emit @{ type = "progress"; phase = "inventory"; rule = "Stub rule"; eligible = 0 }'
-    'Start-Sleep -Milliseconds 400'
+    '$slow = Join-Path $PSScriptRoot "slow-seconds.txt"'
+    'if (Test-Path -LiteralPath $slow) {'
+    '    $stop = if ($StopEvent) { [Threading.EventWaitHandle]::OpenExisting($StopEvent) } else { $null }'
+    '    $until = [DateTime]::UtcNow.AddSeconds([int](Get-Content -LiteralPath $slow))'
+    '    while ([DateTime]::UtcNow -lt $until) { if ($stop -and $stop.WaitOne(0)) { Result "Cancelled" 0 0 "Cancelled by the user."; exit 0 }; Start-Sleep -Milliseconds 100 }'
+    '} else { Start-Sleep -Milliseconds 400 }'
     'if ($PlanDirectory) {'
     '    $entries = [Collections.Generic.List[object]]::new(); $count = [int](Get-Content -LiteralPath (Join-Path $PSScriptRoot "entries.txt"))'
     '    $long = [IO.File]::Exists((Join-Path $PSScriptRoot "long-paths.txt"))'
@@ -74,6 +79,7 @@ foreach ($name in 'CleanupEngine.ps1', 'DataDriveCleanup.ps1', 'DiskJanitorSched
     [IO.File]::WriteAllLines((Join-Path $engine $name), $header, [Text.UTF8Encoding]::new($true))
 }
 [IO.File]::WriteAllText((Join-Path $engine 'entries.txt'), [string]$Entries)
+if ($SlowSeconds -gt 0) { [IO.File]::WriteAllText((Join-Path $engine 'slow-seconds.txt'), [string]$SlowSeconds) }
 if ($LongPaths) { [IO.File]::WriteAllText((Join-Path $engine 'long-paths.txt'), '1') }
 $registry = [ordered]@{
     InstallDirectory = @{ kind = 'String'; value = $engine }

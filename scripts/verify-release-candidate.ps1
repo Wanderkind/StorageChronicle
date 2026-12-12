@@ -66,6 +66,7 @@ if ($UiTests) {
     $harnesses['UiSnapshotManager'] = 'Test-SnapshotManagerUi.ps1'
     $harnesses['UiEnrolledDrive'] = 'Test-EnrolledDriveUi.ps1'
     $harnesses['UiDashboard'] = 'Test-DashboardUi.ps1'
+    $harnesses['UiCloseDuringRun'] = 'Test-CloseDuringRunUi.ps1'
 }
 # Lingering build servers can make process inspection slow, which correctly defers manual cleanup.
 dotnet build-server shutdown | Out-Null
@@ -76,7 +77,7 @@ foreach ($key in $harnesses.Keys) {
     $harnessResults[$key] = if ($LASTEXITCODE -eq 0) { 'pass' } else { 'fail' }
     if ($LASTEXITCODE -ne 0) { throw "$($harnesses[$key]) failed." }
 }
-if (-not $UiTests) { foreach ($key in 'UiLayout', 'UiSnapshotManager', 'UiEnrolledDrive', 'UiDashboard') { $harnessResults[$key] = 'not run' } }
+if (-not $UiTests) { foreach ($key in 'UiLayout', 'UiSnapshotManager', 'UiEnrolledDrive', 'UiDashboard', 'UiCloseDuringRun') { $harnessResults[$key] = 'not run' } }
 
 $evidence = @(
     "StorageChronicle Windows release verification"
