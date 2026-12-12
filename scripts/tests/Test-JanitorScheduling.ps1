@@ -11,6 +11,13 @@ param()
 $ErrorActionPreference = 'Stop'
 $engineDirectory = Join-Path (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)) 'diskjanitor'
 . (Join-Path $engineDirectory 'DiskJanitorSchedule.ps1')
+# Every dispatch log line goes to a temporary folder, never to the repository's engine folder.
+$logDirectory = Join-Path ([IO.Path]::GetTempPath()) ('sc-dispatch-' + [guid]::NewGuid().ToString('N'))
+$DispatchLogDirectory = $logDirectory
+# The compiled launcher stays loaded until this process ends, so earlier runs' copies are removed here.
+Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'sc-launcher-*.dll' -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTimeUtc -lt [datetime]::UtcNow.AddMinutes(-10) } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
 $failures = 0
 function Check([string]$Name, [bool]$Condition, [string]$Detail = '') {
     if ($Condition) { Write-Host "PASS $Name" } else { $script:failures++; Write-Host "FAIL $Name $Detail" }
@@ -224,8 +231,7 @@ Check 'the installer uses the shared default and never enables a schedule' ($ins
 # error and the second completes a no-action check. Each runs exactly once, the failure stays visible in
 # the persisted log and registry, no success is recorded for it, and it gets a bounded retry instead of
 # waiting a full interval.
-$logDirectory = Join-Path ([IO.Path]::GetTempPath()) ('sc-dispatch-' + [guid]::NewGuid().ToString('N'))
-$DispatchLogDirectory = $logDirectory
+if ([IO.Directory]::Exists($logDirectory)) { [IO.Directory]::Delete($logDirectory, $true) } # start this check with an empty log
 try {
     $registry = New-FakeRegistry @{ SystemSchedule = '1:30'; DataSchedule = '1:30' }
     $calls = @{ System = 0; Data = 0 }
