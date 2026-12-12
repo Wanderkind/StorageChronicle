@@ -419,6 +419,8 @@ public partial class DiskJanitorTab
                 summary += Environment.NewLine + string.Join(Environment.NewLine, (difference.Examples ?? []).Select(path => "• " + path));
                 OperationText.Text = "Nothing was deleted because eligibility changed. Select Preview cleanup to review again.";
             }
+            else if (run.Result.ReviewRequired)
+                OperationText.Text = ReviewRequiredText(run.Result);
             else
                 OperationText.Text = summary;
             PreviewPane.ShowMessage(summary, run.Diagnostics);
@@ -476,6 +478,18 @@ public partial class DiskJanitorTab
         _ => status.ToString()
     };
 
+    /// <summary>What a stop on a changed reviewed file means; the used plan never runs again.</summary>
+    internal static string ReviewRequiredText(CleanupResult result)
+    {
+        string file = result.OffendingEntry?.Path is { Length: > 0 } path ? Path.GetFileName(path) : "a selected file";
+        string why = result.OffendingEntry?.Message is { Length: > 0 } message ? $" ({message})" : "";
+        string done = result.RemovedCount > 0
+            ? $"{result.RemovedCount:N0} reviewed file(s) were removed before it"
+            : "Nothing was deleted";
+        string rest = result.UnattemptedCount is { } left ? $"; {left:N0} selected file(s) were not attempted" : "";
+        return $"Stopped: {file} changed after the review{why}. {done}{rest}. Select Preview cleanup to review again.";
+    }
+
     private static string Describe(CleanupResult result)
     {
         string text = StatusName(result.Status) + ".";
@@ -489,6 +503,8 @@ public partial class DiskJanitorTab
             text += " " + result.StopReason;
         if (result.SkippedReasons is { Count: > 0 } reasons)
             text += " Skipped: " + string.Join("; ", reasons.Take(5).Select(pair => $"{pair.Value:N0} × {pair.Key}"));
+        if (result.ReviewRequired && result.OffendingEntry is { } offending)
+            text += $" Stopped at {offending.Path} ({offending.Code}). The plan was used up; preview again.";
         return text;
     }
 

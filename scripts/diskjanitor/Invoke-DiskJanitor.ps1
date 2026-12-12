@@ -1391,6 +1391,7 @@ function Complete-SystemProtocol {
         param($Entry)
         Write-Removed $Entry['path'] ([long]$Entry['length'])
         $removedByRule[[string]$Entry['ruleId']] = 1 + [int]$removedByRule[[string]$Entry['ruleId']]
+        Wait-CleanupFixtureBarrier
     }
     $deadline = [datetime]::UtcNow + ($runBudget - $runClock.Elapsed)
     $result = Invoke-CleanupPlanExecution -Plan $transfer.Plan -Request $transfer.Request -Fresh $fresh `
@@ -1455,6 +1456,7 @@ if ($protocol) {
     . $cleanupEngineItem.FullName
     Initialize-CleanupNative
     Initialize-CleanupStop $StopEvent $OwnerPid
+    if ($FixtureProfile) { $cleanupFixtureHooks = Join-Path $FixtureProfile 'hooks' }
     $planEntries = [Collections.Generic.List[object]]::new()
     $planSkips = [Collections.Generic.List[object]]::new()
     $planKeys = @{}

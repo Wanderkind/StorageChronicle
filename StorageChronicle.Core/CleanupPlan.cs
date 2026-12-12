@@ -133,7 +133,23 @@ public sealed record CleanupResult(
     /// <summary>Measured change in free space, which is not the same as summed file sizes.</summary>
     [JsonIgnore]
     public long? MeasuredFreeChangeBytes => FreeBeforeBytes is { } before && FreeAfterBytes is { } after ? after - before : null;
+
+    /// <summary>
+    /// True when the reviewed selection is no longer valid: a selected file was missing, changed, relinked or
+    /// no longer permitted, so the engine stopped. The plan is used up; preview again before cleaning up.
+    /// Older records without this field read as false.
+    /// </summary>
+    public bool ReviewRequired { get; init; }
+
+    /// <summary>The selected entry that stopped the run, with a structured code such as identity-changed.</summary>
+    public CleanupOffendingEntry? OffendingEntry { get; init; }
+
+    /// <summary>Selected files never attempted because the run stopped first. Null in older records.</summary>
+    public int? UnattemptedCount { get; init; }
 }
+
+/// <summary>The reviewed entry at which a manual run stopped, and why.</summary>
+public sealed record CleanupOffendingEntry(string? Id, string? Path, string? RuleId, string? Code, string? Message);
 
 /// <summary>The current revisions of the engine settings the plan depends on.</summary>
 public sealed record CleanupRevisions(string SettingsRevision, string PrioritiesRevision);

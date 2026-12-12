@@ -118,6 +118,7 @@ namespace DiskJanitorPlan {
                 if (handle.IsInvalid) {
                     int error = Marshal.GetLastWin32Error();
                     if (error == 2 || error == 3) return "no longer present";
+                    if (error == 32 || error == 33) return "in use by another program";
                     return "exclusive access failed: " + new Win32Exception(error).Message;
                 }
                 if (!MatchesPath(handle, path)) return "opened path differs from the reviewed file";
@@ -470,12 +471,14 @@ function New-CleanupResult([string]$Drive, [string]$Source, [string]$Status, [st
         removedBytes = 0L; skippedCount = 0; freeBeforeBytes = $null; freeAfterBytes = $null
         startedUtc = (Get-CleanupUtcText ([datetime]::UtcNow)); finishedUtc = $null; skippedReasons = @{}; errors = @()
         ownerProcessId = $process.Id; ownerStartUtc = (Get-CleanupUtcText $process.StartTime); lastUpdateUtc = $null
+        reviewRequired = $false; offendingEntry = $null; unattemptedCount = $null
     }
 }
 
 function Complete-CleanupResult($Result, [string]$Status, [string]$Reason, [string]$RecordPath) {
     $Result['status'] = $Status
     if ($Reason) { $Result['stopReason'] = $Reason }
+    if ($Status -ceq 'ReviewRequired') { $Result['reviewRequired'] = $true }
     $Result['finishedUtc'] = Get-CleanupUtcText ([datetime]::UtcNow)
     if ($RecordPath) { Write-CleanupRunRecord $RecordPath $Result }
     Write-CleanupEvent @{ type = 'result'; result = $Result }
@@ -484,11 +487,60 @@ function Complete-CleanupResult($Result, [string]$Status, [string]$Reason, [stri
 
 # --- Execution ---------------------------------------------------------------------------------
 
+# Test-only pause point. Set only by Invoke-DiskJanitor -FixtureProfile, which confines a run to a
+# disposable dj-fixture-* folder. When <fixture>\hooks\pause-after-removals exists, the engine writes
+# removed-<n> after each confirmed removal and waits up to 30 seconds for continue-<n>, so a harness
+# can change a later reviewed file at a deterministic moment. It never changes any file itself.
+$cleanupFixtureHooks = $null
+$cleanupFixtureRemovals = 0
+function Wait-CleanupFixtureBarrier {
+    if (-not $script:cleanupFixtureHooks -or -not [IO.File]::Exists((Join-Path $script:cleanupFixtureHooks 'pause-after-removals'))) { return }
+    $script:cleanupFixtureRemovals++
+    [IO.File]::WriteAllText((Join-Path $script:cleanupFixtureHooks "removed-$script:cleanupFixtureRemovals"), '')
+    $release = Join-Path $script:cleanupFixtureHooks "continue-$script:cleanupFixtureRemovals"
+    $deadline = [datetime]::UtcNow.AddSeconds(30)
+    while (-not [IO.File]::Exists($release) -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+}
+
+<#
+Classifies a revalidation or deletion problem into a structured code and action. Only an activity
+guard (a program the rule waits for) and a file held open by another program are skipped; those
+guards existed before review and keep their meaning. Every other problem - a missing, replaced,
+changed or relinked file, a changed folder or volume, lost rule permission or eligibility, a failed
+native check or anything unrecognized - stops the whole manual operation and requires a new review.
+Callbacks may also return a hashtable @{ Code; Action = 'Skip' or 'Stop'; Message }.
+#>
+function Get-CleanupProblemAction($Problem) {
+    if ($Problem -is [Collections.IDictionary]) {
+        $action = if ([string]$Problem['Action'] -ceq 'Skip') { 'Skip' } else { 'Stop' }
+        $code = if ($Problem['Code']) { [string]$Problem['Code'] } else { 'validation-failed' }
+        return @{ Code = $code; Action = $action; Message = [string]$Problem['Message'] }
+    }
+    $text = [string](@($Problem) -join '; ')
+    $code = switch -Regex ($text) {
+        '^skipped while ' { 'activity-guard'; break }
+        '^in use by another program$' { 'locked'; break }
+        '^no longer present$' { 'missing'; break }
+        '^no longer eligible$' { 'not-eligible'; break }
+        'replaced since review' { 'identity-changed'; break }
+        'changed since review' { 'metadata-changed'; break }
+        'path differs|reparse|hard link|now a folder|redirect|junction|link' { 'location-changed'; break }
+        'volume' { 'volume-changed'; break }
+        'newer than the applicable age limit|requires less than|not an approved|not approved|outside' { 'rule-permission'; break }
+        default { 'validation-failed' }
+    }
+    $action = if ($code -in 'activity-guard', 'locked') { 'Skip' } else { 'Stop' }
+    return @{ Code = $code; Action = $action; Message = $text }
+}
+
 <#
 Deletes only selected, reviewed entries that the caller's fresh recomputation still found
 eligible, in reviewed priority order. Before each deletion it checks the stop signal, the
 deadline, measured free space and the per-rule gate, then revalidates the file through an
 exclusive handle and deletes through that handle. It never substitutes another candidate.
+A reviewed file that is missing, changed, relinked or no longer permitted stops the whole
+operation: no later entry is attempted, and the result requires a new review (ReviewRequired
+before any deletion, Partial with reviewRequired after confirmed work).
 #>
 function Invoke-CleanupPlanExecution {
     param(
@@ -546,6 +598,8 @@ function Invoke-CleanupPlanExecution {
     $reason = $null
     $currentRule = $null
     $ruleBlocked = $null
+    $offending = $null
+    $attempted = 0
     $lastRecord = [datetime]::UtcNow
     foreach ($entry in $ordered) {
         $stop = Test-CleanupStopRequested
@@ -561,17 +615,26 @@ function Invoke-CleanupPlanExecution {
             if ($gate -is [hashtable] -and $gate.Stop) { $status = 'Deferred'; $reason = [string]$gate.Reason; break }
             if ($gate) { $ruleBlocked = [string]$gate }
         }
+        $attempted++
         if ($ruleBlocked) { & $skip $entry $ruleBlocked; continue }
         $freshEntry = $Fresh[(Get-CleanupKey $entry['path'])]
-        if (-not $freshEntry) { & $skip $entry 'no longer eligible'; continue }
-        $problem = & $Revalidate $entry $freshEntry
-        if (-not $problem) {
-            try { $problem = & $Delete $entry $freshEntry } catch { $problem = "deletion failed ($($_.Exception.Message))" }
+        $problem = $null
+        if (-not $freshEntry) { $problem = 'no longer eligible' }
+        else {
+            try { $problem = & $Revalidate $entry $freshEntry }
+            catch { $problem = @{ Code = 'validation-failed'; Action = 'Stop'; Message = "could not be checked ($($_.Exception.Message))" } }
+            if (-not $problem) {
+                try { $problem = & $Delete $entry $freshEntry }
+                catch { $problem = @{ Code = 'delete-failed'; Action = 'Stop'; Message = "deletion failed ($($_.Exception.Message))" } }
+            }
         }
         if ($problem) {
-            & $skip $entry $problem
-            if ($problem -notin @('no longer present', 'no longer eligible') -and $errors.Count -lt 20) { $errors.Add("$($entry['path']) | $problem") }
-            continue
+            $class = Get-CleanupProblemAction $problem
+            if ($errors.Count -lt 20) { $errors.Add("$($entry['path']) | $($class.Message)") }
+            if ($class.Action -ceq 'Skip') { & $skip $entry $class.Message; continue }
+            $offending = [ordered]@{ id = [string]$entry['id']; path = [string]$entry['path']; ruleId = [string]$entry['ruleId']
+                code = $class.Code; message = $class.Message }
+            break
         }
         $Result['removedCount']++
         $Result['removedBytes'] = [long]$Result['removedBytes'] + [long]$entry['length']
@@ -586,6 +649,16 @@ function Invoke-CleanupPlanExecution {
     }
     try { $Result['freeAfterBytes'] = [long](& $GetFree) } catch { $errors.Add("Free space after cleanup is unavailable ($($_.Exception.Message)).") }
     $Result['errors'] = @($errors)
+    $Result['unattemptedCount'] = [Math]::Max(0, $ordered.Count - $attempted)
+    if ($offending) {
+        $Result['reviewRequired'] = $true
+        $Result['offendingEntry'] = $offending
+        $Result['skippedCount'] = [int]$Result['skippedCount']
+        $status = if ([int]$Result['removedCount'] -gt 0) { 'Partial' } else { 'ReviewRequired' }
+        $reason = "Stopped at $([IO.Path]::GetFileName($offending.path)): $($offending.message). " +
+            "$($Result['removedCount']) file(s) were removed before it; $($Result['unattemptedCount']) selected file(s) were not attempted. " +
+            'The reviewed selection is no longer valid. Preview again before cleaning up.'
+    }
     if (-not $status) {
         $after = $Result['freeAfterBytes']
         if ($mode -ceq 'AllSelected') {

@@ -101,15 +101,17 @@ function New-FakeVolume([long]$Free) {
     return $volume
 }
 
-function Invoke-Fixture($Transfer, $Fresh, $Volume, [datetime]$Deadline = [datetime]::MaxValue, [scriptblock]$Delete, [string]$Record) {
+function Invoke-Fixture($Transfer, $Fresh, $Volume, [datetime]$Deadline = [datetime]::MaxValue, [scriptblock]$Delete, [string]$Record,
+        [scriptblock]$AfterRemoved = { param($Entry) }, [scriptblock]$Revalidate) {
     $parameters = @{
         Plan = $Transfer.Plan; Request = $Transfer.Request; Fresh = $Fresh; Deadline = $Deadline
         GetFree = { if ($Volume.Fail) { throw 'fixture volume unavailable' }; $Volume.Free }.GetNewClosure()
         Now = { $Volume.Clock = $Volume.Clock + $Volume.Step; $Volume.Clock }.GetNewClosure()
         Result = (New-CleanupResult 'System' 'Manual' 'Running' $null)
-        OnRemoved = { param($Entry) $Volume.Free += [long]$Entry['length'] }.GetNewClosure()
+        OnRemoved = { param($Entry) $Volume.Free += [long]$Entry['length']; & $AfterRemoved $Entry }.GetNewClosure()
     }
     if ($Delete) { $parameters.Delete = $Delete }
+    if ($Revalidate) { $parameters.Revalidate = $Revalidate }
     if ($Record) { $parameters.RecordPath = $Record }
     $script:cleanupStopReason = $null
     return Invoke-CleanupPlanExecution @parameters
@@ -150,43 +152,187 @@ try {
         Assert-True ([IO.File]::Exists($b) -and [IO.File]::Exists($c)) 'B and C must remain'
     }
 
-    Check 'Replaced, changed, locked, moved or linked files are never deleted' {
-        $folder = Join-Path $root 'races'
-        $names = 'replaced.tmp','changed.tmp','locked.tmp','moved.tmp','hardlink.tmp','parent\inner.tmp'
-        $paths = foreach ($name in $names) { New-Fixture $folder $name }
-        $entries = Get-FixtureEntries $paths
+    # Each original guard runs as an independent case on the first selected file X, followed by an
+    # unchanged sentinel Z. A stop must keep X (or its replacement) and never attempt Z. (v0.2.1 split
+    # the former single multi-error fixture, whose skip-and-continue expectation was the defect.)
+    function Invoke-GuardCase([string]$Name, [scriptblock]$Mutate, [scriptblock]$Revalidate, [switch]$DropFromFresh) {
+        $folder = Join-Path $root "guard-$Name"
+        $x = New-Fixture $folder 'x.tmp'
+        $z = New-Fixture $folder 'z.tmp'
+        $entries = Get-FixtureEntries @($x, $z)
         $fresh = ConvertTo-Fresh $entries
-        $reviewed = New-ReviewedPlan $entries
-        $transfer = Write-Request $reviewed @($entries | ForEach-Object { $_.id })
+        if ($DropFromFresh) { $fresh.Remove((Get-CleanupKey $x)) }
+        $transfer = Write-Request (New-ReviewedPlan $entries) @('e0', 'e1')
+        $undo = if ($Mutate) { & $Mutate $x $folder }
+        try { $result = Invoke-Fixture $transfer $fresh (New-FakeVolume 0) -Revalidate $Revalidate }
+        finally { if ($undo -is [IDisposable]) { $undo.Dispose() } }
+        [pscustomobject]@{ Result = $result; X = $x; Z = $z; Folder = $folder }
+    }
+    function Assert-Blocked($Case, [string]$Code, [string]$Label) {
+        Assert-Equal 'ReviewRequired' $Case.Result.status "$Label blocks before any deletion"
+        Assert-True ($Case.Result.reviewRequired -eq $true) "$Label requires review"
+        Assert-Equal 0 $Case.Result.removedCount "$Label removes nothing"
+        Assert-Equal 1 $Case.Result.unattemptedCount "$Label leaves the sentinel unattempted"
+        Assert-Equal $Code $Case.Result.offendingEntry['code'] "$Label code"
+        Assert-True ([IO.File]::Exists($Case.Z)) "$Label keeps the sentinel"
+    }
+    $noCheck = { param($Entry, $FreshEntry) $null }
 
-        [IO.File]::Delete($paths[0]); $null = New-Fixture $folder 'replaced.tmp'
-        [IO.File]::WriteAllBytes($paths[1], [byte[]]::new(101)); [IO.File]::SetLastWriteTimeUtc($paths[1], $old)
-        $lock = [IO.File]::Open($paths[2], 'Open', 'Read', 'Read')
-        [IO.File]::Move($paths[3], (Join-Path $folder 'moved-away.tmp'))
-        $linkOutput = cmd.exe /c mklink /H "$(Join-Path $folder 'second-link.tmp')" "$($paths[4])" 2>&1
-        Assert-Equal 0 $LASTEXITCODE "hard link fixture ($linkOutput)"
-        $parent = [IO.Path]::GetDirectoryName($paths[5])
+    Check 'Guard: a replaced first file stops the run' {
+        $case = Invoke-GuardCase 'replaced' { param($X) [IO.File]::Delete($X); $null = New-Fixture ([IO.Path]::GetDirectoryName($X)) 'x.tmp' } $noCheck
+        Assert-Blocked $case 'identity-changed' 'replacement'
+        Assert-True ([IO.File]::Exists($case.X)) 'the replacement survives'
+    }
+    Check 'Guard: a changed first file stops the run' {
+        $case = Invoke-GuardCase 'changed' { param($X) [IO.File]::WriteAllBytes($X, [byte[]]::new(101)); [IO.File]::SetLastWriteTimeUtc($X, $old) } $noCheck
+        Assert-Blocked $case 'metadata-changed' 'change'
+        Assert-True ([IO.File]::Exists($case.X)) 'the changed file survives'
+    }
+    Check 'Guard: a missing (moved) file stops the run' {
+        $case = Invoke-GuardCase 'moved' { param($X, $Folder) [IO.File]::Move($X, (Join-Path $Folder 'moved-away.tmp')) } $noCheck
+        Assert-Blocked $case 'missing' 'missing file'
+        Assert-True ([IO.File]::Exists((Join-Path $case.Folder 'moved-away.tmp'))) 'the moved file survives'
+    }
+    Check 'Guard: a new hard link stops the run' {
+        $case = Invoke-GuardCase 'hardlink' {
+            param($X, $Folder)
+            $output = cmd.exe /c mklink /H "$(Join-Path $Folder 'second-link.tmp')" "$X" 2>&1
+            Assert-Equal 0 $LASTEXITCODE "hard link fixture ($output)"
+        } $noCheck
+        Assert-Blocked $case 'location-changed' 'hard link'
+        Assert-True ([IO.File]::Exists($case.X)) 'the linked file survives'
+    }
+    Check 'Guard: a parent folder swapped for a junction stops the run' {
+        # The reviewed file sits in a subfolder that is replaced by a junction.
+        $folder = Join-Path $root 'guard-junction2'
+        $inner = New-Fixture $folder 'parent\inner.tmp'
+        $z = New-Fixture $folder 'z.tmp'
+        $entries = Get-FixtureEntries @($inner, $z)
+        $transfer = Write-Request (New-ReviewedPlan $entries) @('e0', 'e1')
+        $parent = [IO.Path]::GetDirectoryName($inner)
         [IO.Directory]::Move($parent, "$parent-original")
-        $junctionTarget = Join-Path $folder 'elsewhere'
-        $null = New-Fixture $junctionTarget 'inner.tmp'
-        $junctionOutput = cmd.exe /c mklink /J "$parent" "$junctionTarget" 2>&1
-        Assert-Equal 0 $LASTEXITCODE "junction fixture ($junctionOutput)"
-        try {
-            $result = Invoke-Fixture $transfer $fresh (New-FakeVolume 0)
-        } finally { $lock.Dispose() }
-        Assert-Equal 0 $result.removedCount 'no replacement may be deleted'
-        Assert-Equal 'Partial' $result.status 'skips are reported as a partial selection'
-        foreach ($path in @($paths[0], $paths[1], $paths[2], (Join-Path $folder 'moved-away.tmp'), $paths[4], (Join-Path $junctionTarget 'inner.tmp'), (Join-Path "$parent-original" 'inner.tmp'))) {
-            Assert-True ([IO.File]::Exists($path)) "fixture survived: $path"
+        $target = Join-Path $folder 'elsewhere'
+        $null = New-Fixture $target 'inner.tmp'
+        $output = cmd.exe /c mklink /J "$parent" "$target" 2>&1
+        Assert-Equal 0 $LASTEXITCODE "junction fixture ($output)"
+        try { $result = Invoke-Fixture $transfer (ConvertTo-Fresh $entries) (New-FakeVolume 0) -Revalidate $noCheck }
+        finally { cmd.exe /c rmdir "$parent" | Out-Null }
+        Assert-Equal 'ReviewRequired' $result.status 'changed folder blocks'
+        Assert-Equal 'location-changed' $result.offendingEntry['code'] 'changed folder code'
+        Assert-True ([IO.File]::Exists((Join-Path $target 'inner.tmp')) -and [IO.File]::Exists((Join-Path "$parent-original" 'inner.tmp')) -and [IO.File]::Exists($z)) 'all files survive'
+    }
+    Check 'Guard: a file no longer eligible in the fresh recomputation stops the run' {
+        $case = Invoke-GuardCase 'ineligible' $null $noCheck -DropFromFresh
+        Assert-Blocked $case 'not-eligible' 'ineligible file'
+        Assert-True ([IO.File]::Exists($case.X)) 'the ineligible file survives'
+    }
+    Check 'Guard: lost rule permission stops the run' {
+        $case = Invoke-GuardCase 'permission' $null { param($Entry, $FreshEntry) 'requires less than 8 GiB free' }
+        Assert-Blocked $case 'rule-permission' 'rule permission'
+    }
+    Check 'Guard: a lost volume stops the run' {
+        $case = Invoke-GuardCase 'volume' $null { param($Entry, $FreshEntry) @{ Code = 'volume-changed'; Action = 'Stop'; Message = 'the volume changed since the plan was approved' } }
+        Assert-Blocked $case 'volume-changed' 'lost volume'
+    }
+    Check 'Guard: a native check failure between preflight and deletion stops the run' {
+        $case = Invoke-GuardCase 'native' $null { param($Entry, $FreshEntry) throw 'simulated native failure' }
+        Assert-Blocked $case 'validation-failed' 'native failure'
+        $case = Invoke-GuardCase 'native-delete' $null $noCheck
+        Assert-True (-not [IO.File]::Exists($case.X)) 'control: an unchanged pair is removed normally'
+        $case = Invoke-GuardCase 'unknown' $null { param($Entry, $FreshEntry) 'something unexpected' }
+        Assert-Blocked $case 'validation-failed' 'an unrecognized problem'
+    }
+    Check 'Guard: a locked file and an activity guard are skipped, not stopped' {
+        $case = Invoke-GuardCase 'locked' { param($X) [IO.File]::Open($X, 'Open', 'Read', 'Read') } $noCheck
+        Assert-Equal 'Partial' $case.Result.status 'a lock is a partial selection'
+        Assert-True ($case.Result.reviewRequired -ne $true) 'a lock needs no new review'
+        Assert-True ([IO.File]::Exists($case.X)) 'the locked file survives'
+        Assert-True (-not [IO.File]::Exists($case.Z)) 'the next file is still removed'
+        Assert-True ((($case.Result.skippedReasons.Keys) -join ' ') -match 'in use') 'lock reason'
+        $case = Invoke-GuardCase 'activity' $null { param($Entry, $FreshEntry) if ($Entry['id'] -eq 'e0') { 'skipped while setup is running' } }
+        Assert-Equal 'Partial' $case.Result.status 'an activity guard is a partial selection'
+        Assert-True ([IO.File]::Exists($case.X) -and -not [IO.File]::Exists($case.Z)) 'only the guarded file is kept'
+    }
+
+    # v0.2.1 task 2: a reviewed file that changes during execution stops the whole manual operation.
+    Check 'ChangedMiddleEntryStopsRemainingSelection' {
+        foreach ($mode in 'AllSelected', 'ReachTarget', 'FreeAmount') {
+            foreach ($laterGroup in $false, $true) {
+                $folder = Join-Path $root "middle-$mode-$laterGroup"
+                $paths = @(foreach ($name in 'A.tmp', 'B.tmp', 'C.tmp') { New-Fixture $folder $name })
+                $entries = Get-FixtureEntries $paths
+                if ($laterGroup) { $entries[2]['rank'] = 1; $entries[2]['ruleId'] = 'fixture-later' }
+                $requested = if ($mode -eq 'FreeAmount') { 1000000 } else { $null }
+                $transfer = Write-Request (New-ReviewedPlan $entries 1000000) @('e0', 'e1', 'e2') $mode $requested -Target 1000000
+                $attempts = [Collections.Generic.List[string]]::new()
+                $delete = {
+                    param($Entry, $FreshEntry)
+                    $attempts.Add($Entry['path'])
+                    [DiskJanitorPlan.Native]::Remove($Entry['path'], $Entry['identity'], [long]$Entry['lastWriteFileTimeUtc'], [long]$Entry['length'], [long]$FreshEntry.cutoff, $true)
+                }.GetNewClosure()
+                $stamp = $old
+                $replaceB = {
+                    param($Entry)
+                    if ($Entry['path'] -ceq $paths[0]) {
+                        [IO.File]::Delete($paths[1])
+                        [IO.File]::WriteAllBytes($paths[1], [byte[]]::new(100))
+                        [IO.File]::SetCreationTimeUtc($paths[1], $stamp)
+                        [IO.File]::SetLastWriteTimeUtc($paths[1], $stamp)
+                    }
+                }.GetNewClosure()
+                $result = Invoke-Fixture $transfer (ConvertTo-Fresh $entries) (New-FakeVolume 0) -Delete $delete -AfterRemoved $replaceB
+                $label = "$mode, C in a later group: $laterGroup"
+                Assert-True (-not [IO.File]::Exists($paths[0])) "A removed ($label)"
+                Assert-True ([IO.File]::Exists($paths[1])) "replacement B survives ($label)"
+                Assert-True ([IO.File]::Exists($paths[2])) "unchanged C survives ($label)"
+                Assert-True (-not $attempts.Contains($paths[2])) "no deletion attempt reaches C ($label)"
+                Assert-Equal 'Partial' $result.status "partial after confirmed work ($label)"
+                Assert-True ($result.reviewRequired -eq $true) "review required ($label)"
+                Assert-Equal 1 $result.removedCount "confirmed removals ($label)"
+                Assert-Equal 1 $result.unattemptedCount "C counted as unattempted ($label)"
+                Assert-Equal 'e1' $result.offendingEntry['id'] "offending entry ($label)"
+                Assert-Equal 'identity-changed' $result.offendingEntry['code'] "structured code ($label)"
+            }
         }
-        $reasons = ($result.skippedReasons.Keys | Sort-Object) -join ' / '
-        Assert-True ($reasons -match 'replaced') "replacement reason ($reasons)"
-        Assert-True ($reasons -match 'changed') "change reason ($reasons)"
-        Assert-True ($reasons -match 'exclusive access') "lock reason ($reasons)"
-        Assert-True ($reasons -match 'no longer present') "move reason ($reasons)"
-        Assert-True ($reasons -match 'hard links') "hard link reason ($reasons)"
-        Assert-True ($reasons -match 'path differs|reparse') "junction reason ($reasons)"
-        cmd.exe /c rmdir "$parent" | Out-Null
+    }
+
+    Check 'ChangedMiddleEntryStopsRemainingSelection on the D: data path checks' {
+        # The data path uses the same executor with its own per-item check. Point the data root at the
+        # fixture's volume and run the same mid-run replacement in all three modes.
+        $priorityRoot = Join-Path $root 'data-middle-config'
+        $installRoot = Join-Path $root 'data-middle-install'
+        function Log { }
+        $dataDriveRoot = [IO.Path]::GetPathRoot($root)
+        function Test-UnderPath([string]$Path, [string]$Root) { # as in Invoke-DiskJanitor.ps1
+            $rootPath = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+            $path = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+            return $path -eq $rootPath -or $path.StartsWith($rootPath + '\', [StringComparison]::OrdinalIgnoreCase)
+        }
+        . (Join-Path $EngineDirectory 'DataDriveCleanup.ps1')
+        $dataCheck = { param($Entry, $FreshEntry) Get-DataDriveEntryProblem $Entry }
+        foreach ($mode in 'AllSelected', 'ReachTarget', 'FreeAmount') {
+            $folder = Join-Path $root "data-middle-$mode"
+            $paths = @(foreach ($name in 'A.bin', 'B.bin', 'C.bin') { New-Fixture $folder $name })
+            $entries = Get-FixtureEntries $paths 'data-fixture'
+            $requested = if ($mode -eq 'FreeAmount') { 1000000 } else { $null }
+            $transfer = Write-Request (New-ReviewedPlan $entries 1000000) @('e0', 'e1', 'e2') $mode $requested -Target 1000000
+            $removeB = { param($Entry) if ($Entry['path'] -ceq $paths[0]) { [IO.File]::Move($paths[1], "$($paths[1]).moved") } }.GetNewClosure()
+            $result = Invoke-Fixture $transfer (ConvertTo-Fresh $entries) (New-FakeVolume 0) -AfterRemoved $removeB -Revalidate $dataCheck
+            Assert-Equal "Partial" $result.status "data path partial ($mode) $($result.offendingEntry.message)"
+            Assert-True ($result.reviewRequired -eq $true) "data path review required ($mode)"
+            Assert-Equal 'missing' $result.offendingEntry['code'] "data path code ($mode)"
+            Assert-True ([IO.File]::Exists("$($paths[1]).moved") -and [IO.File]::Exists($paths[2])) "data path keeps B and C ($mode)"
+        }
+        $folder = Join-Path $root 'data-protected'
+        $paths = @(New-Fixture $folder 'x.bin'; New-Fixture $folder 'z.bin')
+        $entries = Get-FixtureEntries $paths 'data-fixture'
+        $transfer = Write-Request (New-ReviewedPlan $entries) @('e0', 'e1')
+        [IO.File]::SetAttributes($folder, [IO.FileAttributes]::Directory -bor [IO.FileAttributes]::System)
+        try { $result = Invoke-Fixture $transfer (ConvertTo-Fresh $entries) (New-FakeVolume 0) -Revalidate $dataCheck }
+        finally { [IO.File]::SetAttributes($folder, [IO.FileAttributes]::Directory) }
+        Assert-Equal 'ReviewRequired' $result.status 'a folder that became protected blocks'
+        Assert-Equal 'location-changed' $result.offendingEntry['code'] 'protected folder code'
+        Assert-True ([IO.File]::Exists($paths[0]) -and [IO.File]::Exists($paths[1])) 'nothing deleted'
     }
 
     Check 'Stop modes and free-space edge cases' {

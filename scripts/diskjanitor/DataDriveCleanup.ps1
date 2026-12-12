@@ -28,6 +28,20 @@ function Confirm-DataDriveItem([string]$Path) {
     Get-Item -LiteralPath $Path -Force
 }
 
+# Per-item check before a reviewed D: deletion. Any failure is a structured stop: the shared
+# executor never skips past a data-drive path that can no longer be confirmed.
+function Get-DataDriveEntryProblem($Entry) {
+    try { $null = Confirm-DataDriveItem $Entry['path']; return $null }
+    catch {
+        $message = $_.Exception.GetBaseException().Message
+        $code = if ($_.Exception -is [Management.Automation.ItemNotFoundException] -or
+            $_.Exception.GetBaseException() -is [IO.FileNotFoundException] -or $_.Exception.GetBaseException() -is [IO.DirectoryNotFoundException]) { 'missing' }
+            elseif ($message -match 'redirected|Protected') { 'location-changed' }
+            else { 'validation-failed' }
+        return @{ Code = $code; Action = 'Stop'; Message = $message }
+    }
+}
+
 function Open-DataDrive([ref]$Identity) {
     $drive = [IO.DriveInfo]::new($dataDriveRoot)
     if ($dataDriveRoot -eq $systemRoot -or $drive.DriveType -notin 'Fixed', 'Removable' -or -not $drive.IsReady -or
@@ -489,10 +503,7 @@ function Invoke-DataDrivePlanProtocol([string]$StateRoot) {
             $reason = Get-DataDriveDeferral
             if ($reason) { return @{ Stop = $true; Reason = "Manual cleanup paused: $reason." } }
         }
-        $revalidate = {
-            param($Entry, $FreshEntry)
-            try { $null = Confirm-DataDriveItem $Entry['path']; $null } catch { $_.Exception.GetBaseException().Message }
-        }
+        $revalidate = { param($Entry, $FreshEntry) Get-DataDriveEntryProblem $Entry }
         $onRemoved = { param($Entry) Log 'DATA' "$dataDriveLabel removed $($Entry['path']) | $(Size ([long]$Entry['length']))" }
         $result = Invoke-CleanupPlanExecution -Plan $transfer.Plan -Request $transfer.Request -Fresh $fresh `
             -GetFree { Get-DataDriveFree $dataDriveRoot } -Now { [datetime]::UtcNow } -Deadline ([datetime]::UtcNow + $dataDriveBudget) `

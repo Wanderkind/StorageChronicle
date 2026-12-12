@@ -153,6 +153,59 @@ try {
         Assert-True ([IO.File]::Exists($b)) 'replacement kept'
     }
 
+    # v0.2.1 task 2 on the real system path: the engine pauses after its first confirmed removal
+    # (fixture-only pause point), the harness replaces the next reviewed file, and the run must stop.
+    Check 'A reviewed file replaced during execution stops the remaining selection' {
+        $names = 'M1.tmp', 'M2.tmp', 'M3.tmp'
+        $made = @(foreach ($name in $names) { New-Fixture $name })
+        $preview = Invoke-Preview
+        $order = @($preview.Plan['entries'] | Where-Object { $made -contains $_['path'] } | ForEach-Object { $_['path'] })
+        Assert-Equal 3 $order.Count 'the three files are reviewed'
+        $hooks = Join-Path $fixture 'hooks'
+        $null = [IO.Directory]::CreateDirectory($hooks)
+        [IO.File]::WriteAllText((Join-Path $hooks 'pause-after-removals'), '')
+        $directory = New-Transfer
+        [IO.File]::WriteAllBytes((Join-Path $directory 'plan.json'), $preview.Bytes)
+        $selected = @(foreach ($entry in $preview.Plan['entries']) { if ($made -contains $entry['path']) { $entry['id'] } })
+        $request = [ordered]@{ schemaVersion = 1; planId = $preview.Plan['planId']; planDigest = $preview.Digest; selected = $selected
+            mode = 'AllSelected'; requestedBytes = $null; targetBytes = $preview.Plan['targetBytes']; volumeId = $preview.Plan['volumeId'] }
+        [IO.File]::WriteAllText((Join-Path $directory 'request.json'), $serializer.Serialize($request))
+        $start = [Diagnostics.ProcessStartInfo]::new($powershell, ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Manual -Drive System -ExecutePlan "{1}" -PlanDigest {2} -FixtureProfile "{3}"' -f $engine, $directory, $preview.Digest, $fixture))
+        $start.UseShellExecute = $false
+        $start.RedirectStandardOutput = $true
+        $start.CreateNoWindow = $true
+        $process = [Diagnostics.Process]::Start($start)
+        $output = $process.StandardOutput.ReadToEndAsync()
+        try {
+            $deadline = [datetime]::UtcNow.AddSeconds(120)
+            while (-not [IO.File]::Exists((Join-Path $hooks 'removed-1')) -and -not $process.HasExited -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+            # Never read $output.Result here: it blocks until the engine exits.
+            Assert-True ([IO.File]::Exists((Join-Path $hooks 'removed-1')) -and -not $process.HasExited) 'the engine paused after its first removal'
+            Assert-True (-not [IO.File]::Exists((Join-Path $hooks 'removed-2'))) 'the engine is still paused at the first removal'
+            Assert-True ([IO.File]::Exists($order[1]) -and [IO.File]::Exists($order[2])) 'the later files are still present'
+            Assert-True (-not [IO.File]::Exists($order[0])) 'the first reviewed file was removed'
+            [IO.File]::Delete($order[1])
+            $null = New-Fixture ([IO.Path]::GetFileName($order[1]))
+            [IO.File]::WriteAllText((Join-Path $hooks 'continue-1'), '')
+            Assert-True ($process.WaitForExit(120000)) 'the engine finished'
+        } finally {
+            if (-not $process.HasExited) { $process.Kill() }
+            Remove-Item -LiteralPath $hooks -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $events = @(foreach ($line in ($output.Result -split "`r?`n")) { if ($line.StartsWith('@@DJ1 ')) { $serializer.DeserializeObject($line.Substring(6)) } })
+        $result = ($events | Where-Object { $_['type'] -eq 'result' } | Select-Object -Last 1)['result']
+        Assert-Equal 'Partial' $result['status'] "status ($($result['stopReason']))"
+        Assert-True ($result['reviewRequired'] -eq $true) 'review required'
+        Assert-Equal 1 $result['removedCount'] 'one confirmed removal'
+        Assert-Equal 1 $result['unattemptedCount'] 'the third file was not attempted'
+        Assert-Equal $order[1] $result['offendingEntry']['path'] 'the replaced file is named'
+        Assert-Equal 'identity-changed' $result['offendingEntry']['code'] 'structured code'
+        Assert-True ([IO.File]::Exists($order[1]) -and [IO.File]::Exists($order[2])) 'the replacement and the unchanged third file survive'
+        $replay = Invoke-Execute $preview @($order[2])
+        Assert-Equal 'Failed' $replay.Result['status'] 'the stopped plan cannot be reused'
+        foreach ($path in $order[1], $order[2]) { [IO.File]::Delete($path) }
+    }
+
     Check 'A request naming an unreviewed file is rejected' {
         $fourth = Invoke-Preview
         $directory = New-Transfer
