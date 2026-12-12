@@ -98,6 +98,20 @@ $order.Clear()
 $null = Invoke-DiskJanitorDispatch $registry ({ $signIn.AddMinutes(30) }.GetNewClosure()) ({ $signIn }.GetNewClosure()) ({ param($Drive) $order.Add($Drive) }.GetNewClosure()) 2>$null 3>$null
 Check 'invalid or disabled drives are skipped without affecting others' (($order -join ',') -eq 'System') ($order -join ',')
 
+# Regression: the scheduled task passes plain script blocks that use the caller's own variable names
+# ($signIn), exactly as DiskJanitorSchedule.ps1 -Dispatch does. They must not resolve to parameters.
+$registry = New-FakeRegistry @{ SystemSchedule = '1:30'; DataSchedule = '0:30' }
+$now = $signIn.AddMinutes(31)
+$engine = [pscustomobject]@{ FullName = 'fake-engine' }
+$calls = [Collections.Generic.List[string]]::new()
+$null = Invoke-DiskJanitorDispatch $registry { $now } { $signIn } {
+    param($Drive)
+    $calls.Add("$($engine.FullName) $Drive")
+}
+Check 'the dispatcher works with the plain script blocks the task passes' (($calls -join ',') -eq 'fake-engine System') ($calls -join ',')
+$dispatchSource = Get-Content -LiteralPath (Join-Path $engineDirectory 'DiskJanitorSchedule.ps1') -Raw
+Check 'the task still passes { $signIn } as the sign-in source' ($dispatchSource -match 'Invoke-DiskJanitorDispatch \$registry \{ \[datetime\]::UtcNow \} \{ \$signIn \}')
+
 Remove-Item -LiteralPath $output -Force -ErrorAction SilentlyContinue
 Write-Host "Scheduling checks failed: $failures"
 exit $failures

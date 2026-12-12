@@ -37,28 +37,29 @@ One poll of the scheduled task. Each due drive gets its checkpoint before its ch
 or failing check never repeats in the same poll, and drives never write each other's values.
 $Registry needs GetValue(name, default), SetValue(name, value, kind) and GetValueNames().
 #>
-function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$Now, [scriptblock]$SignIn, [scriptblock]$Run, [switch]$Quick) {
+# Parameter names are deliberately unusual: PowerShell names are case-insensitive, and a caller's
+# script block such as { $signIn } must still find the caller's variable, not a parameter here.
+function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$UtcClock, [scriptblock]$SignInSource, [scriptblock]$RunDrive, [switch]$Quick) {
     $drives = Get-DiskJanitorDriveKeys $Registry
     $schedules = @{}
     foreach ($drive in $drives) { $schedules[$drive] = Read-DiskJanitorSchedule $Registry $drive }
     if ($Quick) {
-        $pollTime = & $Now
+        $pollTime = & $UtcClock
         $any = $false
         foreach ($drive in $drives) {
             if (Test-DiskJanitorInterval $pollTime $schedules[$drive] (Read-DiskJanitorScheduleLast $Registry $drive)) { $any = $true; break }
         }
         if (-not $any) { return @() }
     }
-    $signInTime = & $SignIn
+    $signInTime = [datetime](& $SignInSource)
     $ran = [Collections.Generic.List[string]]::new()
     foreach ($drive in $drives) {
         $schedule = Read-DiskJanitorSchedule $Registry $drive
-        # Names are case-insensitive in PowerShell, so a local named like the $Now parameter would replace it.
-        $checkTime = & $Now
+        $checkTime = & $UtcClock
         if (-not (Test-DiskJanitorDue $signInTime $checkTime $schedule (Read-DiskJanitorScheduleLast $Registry $drive))) { continue }
         $Registry.SetValue("${drive}LastAutomaticCheck", $checkTime.ToFileTimeUtc(), [Microsoft.Win32.RegistryValueKind]::QWord)
         $ran.Add($drive)
-        try { & $Run $drive }
+        try { & $RunDrive $drive }
         catch { Write-Error -ErrorAction Continue "$drive automatic check failed. $($_.Exception.Message)" }
     }
     return ,$ran
@@ -140,6 +141,20 @@ function Read-DiskJanitorScheduleLast($Key, [string]$Drive) {
     if ($last -is [long] -and $last -gt 0 -and $last -le 2650467743999999999L) { [datetime]::FromFileTimeUtc($last) }
 }
 
+# The task discards console output, so dispatch problems are written to logs\dispatcher.log
+# (kept under 256 KiB). The engine's own history ignores this file.
+function Write-DispatchLog([string]$Message) {
+    try {
+        $logs = Join-Path $PSScriptRoot 'logs'
+        $item = Get-Item -LiteralPath $logs -Force -ErrorAction SilentlyContinue
+        if ($item -and (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) { return }
+        $null = [IO.Directory]::CreateDirectory($logs)
+        $path = Join-Path $logs 'dispatcher.log'
+        if ([IO.File]::Exists($path) -and (Get-Item -LiteralPath $path).Length -gt 256KB) { [IO.File]::Delete($path) }
+        Add-Content -LiteralPath $path -Value ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'), $Message) -Encoding UTF8
+    } catch { }
+}
+
 if ($Dispatch -or $Status) {
     $ErrorActionPreference = 'Stop'
     $registry = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\StorageChronicle\DiskJanitor', [bool]$Dispatch)
@@ -168,15 +183,19 @@ if ($Dispatch -or $Status) {
         $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         $mutex = [Threading.Mutex]::new($false, ('Global\DiskJanitor-' + $sid))
         try { $entered = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $entered = $true }
-        if (-not $entered) { return }
+        if (-not $entered) { Write-DispatchLog 'Skipped this poll: another DiskJanitor session is running.'; return }
         $engine = Get-Item -LiteralPath (Join-Path $PSScriptRoot 'Invoke-DiskJanitor.ps1') -Force
         if ($engine.PSIsContainer -or ($engine.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw 'DiskJanitor requires a regular engine file.'
         }
-        $null = Invoke-DiskJanitorDispatch $registry { [datetime]::UtcNow } { $signIn } {
+        $ran = Invoke-DiskJanitorDispatch $registry { [datetime]::UtcNow } { $signIn } {
             param($Drive)
             & $engine.FullName -Scheduled -ScheduledDrive $Drive
         }
+        if ($ran.Count) { Write-DispatchLog "Checked: $($ran -join ', ')." }
+    } catch {
+        if ($Dispatch) { Write-DispatchLog "Dispatch failed: $($_.Exception.Message) $($_.InvocationInfo.PositionMessage)" }
+        throw
     } finally {
         if ($entered) { $mutex.ReleaseMutex() }
         if ($mutex) { $mutex.Dispose() }
