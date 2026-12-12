@@ -151,6 +151,6 @@ This is a file-inventory comparator, not yet a full Windows disk accounting engi
 - The SQLite database contains filenames and paths: treat it as **private local data**, never commit it.
 - On platforms other than Windows, the scanner records allocated size as unknown; the desktop app requires Windows.
 
-For the final integration gate, see [Pre-main audit and release verification](docs/PRE_MAIN_AUDIT_20261114.md) and run `scripts/verify-release-candidate.ps1` on Windows. It generates Git-ignored TRX evidence under `artifacts/qa/`. Do not treat an unassigned volume-space residual as a file-cleanup recommendation.
+For what each repair task changed and how it was verified, see [Verification map for v0.2.0](docs/VERIFICATION_v0.2.0.md). For the final integration gate, see [Pre-main audit and release verification](docs/PRE_MAIN_AUDIT_20261114.md) and run `scripts/verify-release-candidate.ps1` on Windows. It generates Git-ignored TRX evidence under `artifacts/qa/`. Do not treat an unassigned volume-space residual as a file-cleanup recommendation.
 
 See [Phase 1A scope and checks](docs/PHASE1A.md), [Phase 1B streaming validation](docs/PHASE1B.md),  [Phase 1C disk-backed comparison](docs/PHASE1C.md), and [Phase 1D folder growth summaries](docs/PHASE1D.md). See also [Phase 1E scan coverage](docs/PHASE1E.md) [Phase 1F reconciliation](docs/PHASE1F.md), and [Phase 1G VSS observations](docs/PHASE1G.md).
