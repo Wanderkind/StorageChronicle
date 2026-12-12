@@ -45,7 +45,12 @@ function New-FakeRegistry([hashtable]$Values) {
     $writes = [Collections.Generic.List[string]]::new()
     $registry = [pscustomobject]@{ Store = $store; Writes = $writes }
     $registry | Add-Member ScriptMethod GetValue { param($name, $default) if ($this.Store.ContainsKey($name)) { $this.Store[$name] } else { $default } }
-    $registry | Add-Member ScriptMethod SetValue { param($name, $value, $kind) $this.Store[$name] = [long]$value; $this.Writes.Add($name) }
+    $registry | Add-Member ScriptMethod SetValue {
+        param($name, $value, $kind)
+        $this.Store[$name] = switch ([string]$kind) { 'QWord' { [long]$value } 'DWord' { [int]$value } default { [string]$value } }
+        $this.Writes.Add($name)
+    }
+    $registry | Add-Member ScriptMethod DeleteValue { param($name, $throw) if ($this.Store.ContainsKey($name)) { $this.Store.Remove($name); $this.Writes.Add("-$name") } }
     $registry | Add-Member ScriptMethod GetValueNames { [string[]]@($this.Store.Keys) }
     return $registry
 }
@@ -78,7 +83,15 @@ foreach ($systemOn in $false, $true) {
         Check "$name data timing" ($dataRuns -eq $(if ($dataOn) { '06:53,07:53' } else { '' })) $dataRuns
         Check "$name disconnected drive runs on its own timer without blocking others" (($runs[$extra] -join ',') -eq '06:23,06:53,07:23,07:53') ($runs[$extra] -join ',')
         $writes = $registry.Writes | Group-Object | ForEach-Object { "$($_.Name)=$($_.Count)" }
-        $expectedWrites = @(if ($systemOn) { 'SystemLastAutomaticCheck=4' }; if ($dataOn) { 'DataLastAutomaticCheck=2' }; "${extra}LastAutomaticCheck=4")
+        # v0.2.1: each attempt records its own attempt time, ID and outcome beside the timing anchor. These fake
+        # checks report no outcome (or a non-transient failure), so they are failures with normal cadence.
+        $dueCounts = [ordered]@{}
+        if ($systemOn) { $dueCounts['System'] = 4 }
+        if ($dataOn) { $dueCounts['Data'] = 2 }
+        $dueCounts[$extra] = 4
+        $expectedWrites = foreach ($due in $dueCounts.Keys) {
+            foreach ($value in 'LastAttempt', 'LastAttemptId', 'LastAutomaticCheck', 'LastOutcome') { "$due$value=$($dueCounts[$due])" }
+        }
         Check "$name writes only each due drive's own checkpoint" ((($writes | Sort-Object) -join ';') -eq (($expectedWrites | Sort-Object) -join ';')) ($writes -join ';')
         Check "$name never changes schedules" ($registry.Store['SystemSchedule'] -is [string] -and $registry.Store['DataSchedule'] -is [string])
     }
@@ -111,6 +124,118 @@ $null = Invoke-DiskJanitorDispatch $registry { $now } { $signIn } {
 Check 'the dispatcher works with the plain script blocks the task passes' (($calls -join ',') -eq 'fake-engine System') ($calls -join ',')
 $dispatchSource = Get-Content -LiteralPath (Join-Path $engineDirectory 'DiskJanitorSchedule.ps1') -Raw
 Check 'the task still passes { $signIn } as the sign-in source' ($dispatchSource -match 'Invoke-DiskJanitorDispatch \$registry \{ \[datetime\]::UtcNow \} \{ \$signIn \}')
+
+# v0.2.1 task 3: FailedDispatchDoesNotAdvanceSuccess. Two drives are due; the first throws a transient
+# error and the second completes a no-action check. Each runs exactly once, the failure stays visible in
+# the persisted log and registry, no success is recorded for it, and it gets a bounded retry instead of
+# waiting a full interval.
+$logDirectory = Join-Path ([IO.Path]::GetTempPath()) ('sc-dispatch-' + [guid]::NewGuid().ToString('N'))
+$DispatchLogDirectory = $logDirectory
+try {
+    $registry = New-FakeRegistry @{ SystemSchedule = '1:30'; DataSchedule = '1:30' }
+    $calls = @{ System = 0; Data = 0 }
+    $now = $signIn.AddMinutes(30)
+    $result = Invoke-DiskJanitorDispatch $registry ({ $now }.GetNewClosure()) ({ $signIn }.GetNewClosure()) ({
+        param($Drive)
+        $calls[$Drive]++
+        if ($Drive -eq 'System') { throw [IO.IOException]::new('the engine file is locked (fake)') }
+        @{ outcome = 'NoAction'; reason = 'D: is at or above its trigger (fake)'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'FailedDispatchDoesNotAdvanceSuccess: each due drive runs exactly once' ($calls.System -eq 1 -and $calls.Data -eq 1) "System=$($calls.System) Data=$($calls.Data)"
+    Check 'FailedDispatchDoesNotAdvanceSuccess: no success is recorded for the failed drive' (-not $registry.Store.ContainsKey('SystemLastSuccessfulCheck'))
+    Check 'FailedDispatchDoesNotAdvanceSuccess: the succeeding drive records its success' ($registry.Store['DataLastSuccessfulCheck'] -is [long])
+    Check 'FailedDispatchDoesNotAdvanceSuccess: separate outcomes' ([string]$registry.Store['SystemLastOutcome'] -match '^Failed' -and [string]$registry.Store['DataLastOutcome'] -match '^NoAction') "$($registry.Store['SystemLastOutcome']) / $($registry.Store['DataLastOutcome'])"
+    Check 'FailedDispatchDoesNotAdvanceSuccess: a transient failure retries in 5 minutes, not a full interval' ($registry.Store['SystemNextRetry'] -eq $now.AddMinutes(5).ToFileTimeUtc()) "$($registry.Store['SystemNextRetry'])"
+    $log = if ([IO.File]::Exists((Join-Path $logDirectory 'dispatcher.log'))) { [IO.File]::ReadAllText((Join-Path $logDirectory 'dispatcher.log')) } else { '' }
+    Check 'FailedDispatchDoesNotAdvanceSuccess: the persisted log keeps the failure' ($log -match 'System: .*Failed' -and $log -match 'Data: .*NoAction' -and $log -notmatch 'Checked: System') $log
+    $typed = @($result | Where-Object { $_.Drive -eq 'System' })
+    Check 'FailedDispatchDoesNotAdvanceSuccess: typed per-drive results' ($typed.Count -eq 1 -and $typed[0].Outcome -eq 'Failed' -and $typed[0].RetryEligible -and $typed[0].AttemptId) ($result | Out-String)
+
+    # Polls once a minute from $From to $To minutes after sign-in and returns the minutes with an attempt.
+    function Invoke-Polls($Registry, [int]$From, [int]$To, [scriptblock]$Engine) {
+        $attempts = [Collections.Generic.List[int]]::new()
+        $clock = [pscustomobject]@{ Now = $signIn }
+        for ($minute = $From; $minute -le $To; $minute++) {
+            $clock.Now = $signIn.AddMinutes($minute)
+            $tick = $minute
+            $run = { param($Drive, $Result) $attempts.Add($tick); & $Engine $Drive $Result }.GetNewClosure()
+            $null = Invoke-DiskJanitorDispatch $Registry ({ $clock.Now }.GetNewClosure()) ({ $signIn }.GetNewClosure()) $run -Quick 2>$null
+        }
+        return ,$attempts
+    }
+    $transient = { param($Drive) throw [IO.IOException]::new('locked (fake)') }
+    $fine = { param($Drive) @{ outcome = 'NoAction'; reason = 'fine'; deleted = $false } }
+
+    $registry = New-FakeRegistry @{ SystemSchedule = '1:60'; DataSchedule = '0:60' }
+    $attempts = Invoke-Polls $registry 0 170 $transient
+    Check 'retries: one after 5 min, another 15 min later, then the normal cadence' (($attempts -join ',') -eq '60,65,80,140,145,160') ($attempts -join ',')
+    Check 'retries: exhaustion clears the retry state' (-not $registry.Store.ContainsKey('SystemNextRetry') -or $registry.Store['SystemNextRetry'] -gt $signIn.AddMinutes(160).ToFileTimeUtc())
+
+    $registry = New-FakeRegistry @{ SystemSchedule = '1:3'; DataSchedule = '0:60' }
+    $attempts = Invoke-Polls $registry 0 30 $transient
+    Check 'short interval: retries coalesce with the regular cadence, never more often' (($attempts -join ',') -eq '3,6,9,12,15,18,21,24,27,30') ($attempts -join ',')
+
+    $registry = New-FakeRegistry @{ SystemSchedule = '1:1440'; DataSchedule = '0:60' }
+    $attempts = Invoke-Polls $registry 0 3000 $fine
+    Check 'long interval: one check a day' (($attempts -join ',') -eq '1440,2880') ($attempts -join ',')
+
+    $registry = New-FakeRegistry @{ SystemSchedule = '1:30'; DataSchedule = '0:60' }
+    $first = Invoke-Polls $registry 0 45 $fine
+    $afterSleep = Invoke-Polls $registry 400 410 $fine
+    Check 'sleep: one check on resume, no catch-up storm' (($first -join ',') -eq '30' -and ($afterSleep -join ',') -eq '400') "$($first -join ',') / $($afterSleep -join ',')"
+
+    $registry = New-FakeRegistry @{ SystemSchedule = '1:60'; DataSchedule = '0:60' }
+    $null = Invoke-Polls $registry 0 60 $transient
+    Check 'disable: a pending retry exists first' ($registry.Store.ContainsKey('SystemNextRetry'))
+    $registry.Store['SystemSchedule'] = '0:60'
+    $attempts = Invoke-Polls $registry 61 70 $transient
+    Check 'disable: no attempt and the obsolete retry is cleared' ($attempts.Count -eq 0 -and -not $registry.Store.ContainsKey('SystemNextRetry') -and -not $registry.Store.ContainsKey('SystemRetryCount'))
+    $registry.Store['SystemSchedule'] = '1:60'
+    $attempts = Invoke-Polls $registry 71 125 $fine
+    Check 're-enable: no inherited retry; the next check follows the normal timing' (($attempts -join ',') -eq '120') ($attempts -join ',')
+
+    $registry = New-FakeRegistry @{ SystemSchedule = '1:60'; DataSchedule = '0:60' }
+    $turnOff = { param($Drive) $registry.Store['SystemSchedule'] = '0:60'; throw [IO.IOException]::new('locked (fake)') }.GetNewClosure()
+    $null = Invoke-Polls $registry 0 60 $turnOff
+    Check 'a schedule turned off during an attempt never gets a retry' (-not $registry.Store.ContainsKey('SystemNextRetry'))
+
+    $registry = New-FakeRegistry @{ SystemSchedule = '0:60'; DataSchedule = '0:60'; "${extra}Schedule" = '1:60' }
+    $attempts = Invoke-Polls $registry 0 125 { param($Drive) @{ outcome = 'Deferred'; reason = 'Not connected. Automatic checks are paused and history is kept.'; deleted = $false } }
+    Check 'missing drive: a deferral keeps the normal cadence and is not a success' (($attempts -join ',') -eq '60,120' -and -not $registry.Store.ContainsKey("${extra}LastSuccessfulCheck") -and [string]$registry.Store["${extra}LastOutcome"] -match '^Deferred: Not connected') "$($attempts -join ',') $($registry.Store["${extra}LastOutcome"])"
+
+    $registry = New-FakeRegistry @{ SystemSchedule = '1:60'; DataSchedule = '0:60' }
+    $attempts = Invoke-Polls $registry 0 90 { param($Drive, $Result) $Result['deleted'] = $true; throw [IO.IOException]::new('failed after deleting (fake)') }
+    Check 'a failure after a deletion is never replayed' (($attempts -join ',') -eq '60' -and -not $registry.Store.ContainsKey('SystemNextRetry')) ($attempts -join ',')
+
+    $registry = New-FakeRegistry @{ SystemSchedule = '1:60'; DataSchedule = '0:60' }
+    $partialRun = { param($Drive) @{ outcome = 'Partial'; reason = 'time limit'; deleted = $true } }
+    $attempts = Invoke-Polls $registry 0 90 $partialRun
+    Check 'a partial check is a failure without retry or success' (($attempts -join ',') -eq '60' -and -not $registry.Store.ContainsKey('SystemLastSuccessfulCheck') -and -not $registry.Store.ContainsKey('SystemNextRetry'))
+
+    foreach ($case in @(
+            @{ Name = 'no reported outcome'; Engine = { param($Drive) } },
+            @{ Name = 'a non-zero exit'; Engine = { param($Drive) $global:LASTEXITCODE = 3; @{ outcome = 'NoAction'; deleted = $false } } },
+            @{ Name = 'an authorization error'; Engine = { param($Drive) throw [UnauthorizedAccessException]::new('denied (fake)') } },
+            @{ Name = 'a settings error'; Engine = { param($Drive) throw 'Settings rejected (fake)' } })) {
+        $registry = New-FakeRegistry @{ SystemSchedule = '1:60'; DataSchedule = '0:60' }
+        $attempts = Invoke-Polls $registry 0 90 $case.Engine
+        Check "$($case.Name) is never a success or a retry" (($attempts -join ',') -eq '60' -and -not $registry.Store.ContainsKey('SystemLastSuccessfulCheck') -and
+            -not $registry.Store.ContainsKey('SystemNextRetry') -and [string]$registry.Store['SystemLastOutcome'] -match '^(Unknown|Failed)') "$($attempts -join ',') $($registry.Store['SystemLastOutcome'])"
+    }
+
+    # A crash after the attempt was recorded: the next polls do not retry it every minute.
+    $registry = New-FakeRegistry @{ SystemSchedule = '1:60'; DataSchedule = '0:60'; SystemLastAttempt = $signIn.AddMinutes(60).ToFileTimeUtc() }
+    $attempts = Invoke-Polls $registry 61 125 $fine
+    Check 'restart after an unfinished attempt waits for the normal timing' (($attempts -join ',') -eq '120') ($attempts -join ',')
+
+    # The persisted log names each attempt and avoids the profile path.
+    $registry = New-FakeRegistry @{ SystemSchedule = '1:60'; DataSchedule = '0:60' }
+    $profileDirectory = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+    $null = Invoke-Polls $registry 0 60 ({ param($Drive) throw [IO.IOException]::new("locked: $profileDirectory\x.tmp") }.GetNewClosure())
+    $log = [IO.File]::ReadAllText((Join-Path $logDirectory 'dispatcher.log'))
+    Check 'the persisted log redacts the profile path' ($log -match '%USERPROFILE%' -and $log.IndexOf($profileDirectory, [StringComparison]::OrdinalIgnoreCase) -lt 0)
+    Check 'the persisted log names the retry' ($log -match 'System: Regular attempt [0-9a-f]{32} Failed: .* Retry at ')
+} finally { Remove-Item -LiteralPath $logDirectory -Recurse -Force -ErrorAction SilentlyContinue }
 
 Remove-Item -LiteralPath $output -Force -ErrorAction SilentlyContinue
 Write-Host "Scheduling checks failed: $failures"

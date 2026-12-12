@@ -206,6 +206,41 @@ try {
         foreach ($path in $order[1], $order[2]) { [IO.File]::Delete($path) }
     }
 
+    # v0.2.1 task 3: the real engine reports a typed outcome to the in-process dispatcher. Scheduled checks
+    # run here only as a dry run (-WhatIf) in the fixture profile; nothing can be deleted.
+    Check 'A scheduled dry run reports its outcome to the dispatcher' {
+        $probe = Join-Path $fixture 'scheduled-probe.ps1'
+        $text = '$result = @{ outcome = $null; reason = $null; deleted = $false }' + "`r`n" +
+            ('$null = & ''{0}'' -Scheduled -ScheduledDrive System -WhatIf -FixtureProfile ''{1}'' -ScheduledResult $result' -f $engine, $fixture) + "`r`n" +
+            '''@@RESULT '' + ($result | ConvertTo-Json -Compress)'
+        [IO.File]::WriteAllText($probe, $text, [Text.UTF8Encoding]::new($true))
+        $settings = Join-Path $config 'settings.json'
+        $kept = New-Fixture 'scheduled-kept.tmp'
+        try {
+            [IO.File]::WriteAllText($settings, '{"urgentGiB":1,"preventiveGiB":2,"targetGiB":3}')
+            $output = & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $probe 2>&1 | ForEach-Object { [string]$_ }
+            $line = $output | Where-Object { $_.StartsWith('@@RESULT ') } | Select-Object -Last 1
+            Assert-True $line "a result was reported ($($output -join ' '))"
+            $result = $serializer.DeserializeObject($line.Substring(9))
+            Assert-Equal 'NoAction' $result['outcome'] "above the trigger is a completed no-action check ($($result['reason']))"
+            Assert-True (-not $result['deleted']) 'nothing deleted'
+
+            [IO.File]::WriteAllText($settings, '{"urgentGiB":100000,"preventiveGiB":100001,"targetGiB":100002}')
+            $output = & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $probe 2>&1 | ForEach-Object { [string]$_ }
+            $line = $output | Where-Object { $_.StartsWith('@@RESULT ') } | Select-Object -Last 1
+            $result = $serializer.DeserializeObject($line.Substring(9))
+            Assert-True ($result['outcome'] -in 'NoAction', 'Deferred') "a dry run below the trigger reports an outcome ($($result['outcome']): $($result['reason']))"
+            Assert-True (-not $result['deleted']) 'a dry run deletes nothing'
+            Assert-True ([IO.File]::Exists($kept)) 'the fixture file is kept'
+            $ErrorActionPreference = 'Continue' # the refusal arrives on stderr
+            $refused = & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $engine -Scheduled -ScheduledDrive System -FixtureProfile $fixture 2>&1 | Out-String
+            $ErrorActionPreference = 'Stop'
+            Assert-True ($refused -match 'scheduled dry run') "a scheduled run in a fixture must be a dry run ($refused)"
+        } finally {
+            Remove-Item -LiteralPath $settings, $probe, $kept -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     Check 'A request naming an unreviewed file is rejected' {
         $fourth = Invoke-Preview
         $directory = New-Transfer

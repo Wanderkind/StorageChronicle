@@ -21,9 +21,19 @@ param([switch]$WhatIf, [switch]$Force, [switch]$Scheduled, [string]$TestRoot, [s
     [ValidatePattern('\A[0-9a-f]{64}\z')][string]$PlanDigest,
     [ValidatePattern('\ALocal\\StorageChronicle-Stop-[0-9a-f]{32}\z')][string]$StopEvent,
     [ValidateRange(1, 2147483647)][int]$OwnerPid,
-    [ValidateNotNullOrEmpty()][string]$FixtureProfile)
+    [ValidateNotNullOrEmpty()][string]$FixtureProfile,
+    # Filled in by the in-process scheduled dispatcher: outcome, reason and whether anything was deleted.
+    [hashtable]$ScheduledResult)
 
 $ErrorActionPreference = 'Stop'
+if ($ScheduledResult -and -not $Scheduled) { throw 'ScheduledResult is for a scheduled check only.' }
+
+# Records the terminal outcome of a scheduled check (NoAction, Cleaned, Deferred, Partial or Failed).
+function Set-ScheduledOutcome([string]$Outcome, [string]$Reason) {
+    if (-not $ScheduledResult) { return }
+    $ScheduledResult['outcome'] = $Outcome
+    $ScheduledResult['reason'] = $Reason
+}
 $profileRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
 $localRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
 $roamingRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
@@ -53,11 +63,13 @@ $priorityPath = Join-Path $priorityRoot 'priorities.json'
 if ($FixtureProfile) {
     # Test-only isolation for reviewed-plan runs: every per-user root, setting, log and record moves
     # inside a disposable dj-fixture-* folder directly in this user's Temp. It never widens scope.
+    # A scheduled check is allowed here only as a dry run (-Scheduled -WhatIf), so tests can observe its
+    # reported outcome without deleting anything.
     $FixtureProfile = [IO.Path]::GetFullPath($FixtureProfile).TrimEnd('\')
-    if (-not $protocol -or $Scheduled -or $Force -or $TestRoot -or
+    if ((-not $protocol -and -not ($Scheduled -and $WhatIf)) -or ($Scheduled -and -not $WhatIf) -or $Force -or $TestRoot -or
         -not [string]::Equals([IO.Path]::GetDirectoryName($FixtureProfile), $tempRoot, [StringComparison]::OrdinalIgnoreCase) -or
         [IO.Path]::GetFileName($FixtureProfile) -cnotmatch '^dj-fixture-[a-z0-9-]+$' -or -not [IO.Directory]::Exists($FixtureProfile)) {
-        throw 'FixtureProfile requires a reviewed-plan run and an existing direct dj-fixture-* child of this user Temp.'
+        throw 'FixtureProfile requires a reviewed-plan run or a scheduled dry run, and an existing direct dj-fixture-* child of this user Temp.'
     }
     $profileRoot = Join-Path $FixtureProfile 'profile'
     $localRoot = Join-Path $profileRoot 'AppData\Local'
@@ -159,6 +171,17 @@ function Write-DataDriveOutcome([string]$Outcome, [Nullable[long]]$Before, [Null
     }
     $source = if ($Manual) { 'Manual' } else { 'Scheduled' }
     Log 'DATA' "$label completed run | $source | $Outcome | $Before | $After | $Details"
+    if ($source -eq 'Scheduled') {
+        $deleted = $ScheduledResult -and $ScheduledResult['deleted'] -eq $true
+        switch -CaseSensitive ($Outcome) {
+            'OK' { Set-ScheduledOutcome 'NoAction' "$label is at or above its trigger." }
+            'No items removed' { Set-ScheduledOutcome 'NoAction' $(if ($Details) { $Details } else { 'Nothing was eligible.' }) }
+            'Deferred' { Set-ScheduledOutcome 'Deferred' $Details }
+            'Cleanup complete' { Set-ScheduledOutcome 'Cleaned' "$label cleanup completed." }
+            'Partial' { Set-ScheduledOutcome 'Partial' $Details }
+            default { Set-ScheduledOutcome $(if ($deleted) { 'Partial' } else { 'Failed' }) $Details }
+        }
+    }
     if ($source -eq 'Scheduled' -and (Get-Command Write-CleanupRunRecord -ErrorAction SilentlyContinue)) {
         # Scheduled history is kept per drive, separate from manual runs.
         try {
@@ -237,6 +260,7 @@ function Test-InventoryBudget([string]$Path) {
 
 function Write-Removed([string]$Path, [long]$Bytes) {
     $script:removedCount++
+    if ($ScheduledResult) { $ScheduledResult['deleted'] = $true }
     Log 'REMOVED' "$Path | $(Size $Bytes)"
 }
 
@@ -1611,18 +1635,21 @@ try {
     if ($TestRoot) { $ignoreTarget = $true }
     if (-not $Force -and -not $Manual -and $freeAtGate -ge $threshold) {
         Log 'OK' "$volumeLabel is at or above $(GiB $threshold). Free after: $(Size (Free))."
+        Set-ScheduledOutcome 'NoAction' "$volumeLabel is at or above $(GiB $threshold)."
         return
     }
     if (-not $priorityIds.Count -and -not $protocol) {
         Log 'SKIP' 'No cleanup steps are enabled in the saved priorities.'
         if ($WhatIf) { Write-PreviewSummary }
         Log 'INFO' "$volumeLabel free after run: $(Size (Free))"
+        Set-ScheduledOutcome 'NoAction' 'No cleanup steps are enabled in the saved priorities.'
         return
     }
     Initialize-DiskJanitorNative
     $deferralLabel = if ($Manual) { 'Manual cleanup' } else { 'Preventive cleanup' }
     $deferral = Get-CleanupDeferral -CheckWork
     if ($deferral) {
+        Set-ScheduledOutcome 'Deferred' "$deferralLabel is waiting: $deferral."
         Log 'DEFER' "$deferralLabel | $deferral. Free after check: $(Size (Free))."
         if ($protocol) {
             $null = Complete-CleanupResult $protocolResult 'Deferred' "Manual cleanup is waiting: $deferral." $protocolRecord
@@ -1657,6 +1684,7 @@ try {
         $cacheState = if ($TestRoot) { @{} } else { Read-CooldownState }
         if ($Force) { Log 'INFO' 'Force ignores cache cooldowns.' }
         $reached = $false
+        $budgetHit = $false
         $stepRank = -1
         foreach ($step in $steps) {
             $stepRank++
@@ -1671,7 +1699,7 @@ try {
             if ($WhatIf) { $previewSteps[$stepName] = @{ Count = 0; Bytes = 0L } }
             # A preview never stops at the target: it lists everything eligible for review.
             if (-not $WhatIf -and $reached -and -not $ignoreTarget) { Skip $stepName "$(GiB $target) target reached"; continue }
-            if ($runClock.Elapsed -ge $runBudget) { Skip $stepName 'whole-run budget exhausted'; break }
+            if ($runClock.Elapsed -ge $runBudget) { Skip $stepName 'whole-run budget exhausted'; $budgetHit = $true; break }
             $deferral = Get-CleanupDeferral -CheckWork
             if ($deferral) {
                 Log 'DEFER' "$deferralLabel paused before $($step.Name) | $deferral."
@@ -1711,6 +1739,13 @@ try {
         }
         $after = Free
         Log 'INFO' "$volumeLabel free after run: $(Size $after)"
+        if ($deferral) {
+            Set-ScheduledOutcome $(if ($removedCount -gt 0) { 'Partial' } else { 'Deferred' }) "$deferralLabel paused: $deferral."
+        } elseif ($budgetHit) {
+            Set-ScheduledOutcome $(if ($removedCount -gt 0) { 'Partial' } else { 'Failed' }) 'The run reached its time limit before every step was checked.'
+        } else {
+            Set-ScheduledOutcome $(if ($removedCount -gt 0) { 'Cleaned' } else { 'NoAction' }) "$removedCount item(s) removed; $volumeLabel has $(Size $after) free."
+        }
         if (-not $TestRoot -and $after -lt $threshold) { Log 'WARN' "$volumeLabel is still below $(GiB $threshold). Investigate the growth manually." }
         if (-not $TestRoot -and -not $WhatIf -and -not $deferral) {
             if ($removedCount -gt 0 -and $after -gt $before) {

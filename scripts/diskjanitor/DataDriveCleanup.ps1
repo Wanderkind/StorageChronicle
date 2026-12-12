@@ -407,6 +407,7 @@ function Invoke-DataDriveCleanup([switch]$Preview, [switch]$IgnoreTrigger, [swit
                         $null = Confirm-DataDriveItem $file.Item.FullName
                         $fileCutoff = if ($file.PSObject.Properties['Cutoff'] -and $file.Cutoff) { [datetime]$file.Cutoff } else { $day }
                         $null = Read-DataDriveFile $file.Item $fileCutoff $file.Identity -Delete:(-not $Preview)
+                        if (-not $Preview -and $ScheduledResult) { $ScheduledResult['deleted'] = $true }
                         if ($CollectPlan) { Add-DataPlanEntry $file.Item $group $groupIndex $fileCutoff }
                         $count++
                         $bytes += $file.Item.Length

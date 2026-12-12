@@ -122,6 +122,26 @@ internal sealed class JanitorEnvironment
         }
     }
 
+    /// <summary>Removes one value. A missing value is not an error.</summary>
+    public void DeleteValue(string name)
+    {
+        if (_registryFile is null)
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RegistryKey, writable: true);
+            key?.DeleteValue(name, throwOnMissingValue: false);
+            return;
+        }
+        lock (_gate)
+        {
+            var values = ReadSandboxValues();
+            if (!values.Remove(name))
+                return;
+            string temporary = _registryFile + ".tmp";
+            File.WriteAllText(temporary, values.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(temporary, _registryFile, overwrite: true);
+        }
+    }
+
     private JsonObject ReadSandboxValues() =>
         File.Exists(_registryFile) ? JsonNode.Parse(File.ReadAllText(_registryFile!)) as JsonObject ?? [] : [];
 

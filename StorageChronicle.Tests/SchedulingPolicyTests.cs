@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using StorageChronicle.Core;
 
 namespace StorageChronicle.Tests;
@@ -95,5 +96,95 @@ public sealed class SchedulingPolicyTests
         DateTime last = first.AddMinutes(30);
         Assert.False(schedule.IsDue(second, second.AddMinutes(10), last));
         Assert.True(schedule.IsDue(second, second.AddMinutes(30), last));
+    }
+
+    private static readonly DateTime SignIn = new(2026, 12, 12, 5, 53, 0, DateTimeKind.Utc);
+
+    [Fact]
+    public void TimingUsesTheLaterOfAnchorAndAttemptAndAnEarlierRetry()
+    {
+        var schedule = new DiskJanitorSchedule(true, 60);
+        var state = new DiskJanitorCheckState(SignIn.AddMinutes(10), SignIn.AddMinutes(60), null, "Failed: locked", SignIn.AddMinutes(65));
+        Assert.Equal(SignIn.AddMinutes(60), state.TimingAnchorUtc);
+        Assert.Equal(SignIn.AddMinutes(65), state.NextCheckUtc(schedule, SignIn));
+        Assert.False(state.IsDue(schedule, SignIn, SignIn.AddMinutes(64)));
+        Assert.True(state.IsDue(schedule, SignIn, SignIn.AddMinutes(65)));
+        Assert.False(state.IsDue(schedule with { Enabled = false }, SignIn, SignIn.AddMinutes(65))); // never a retry while off
+        Assert.Null(state.NextCheckUtc(schedule with { Enabled = false }, SignIn));
+
+        // A retry later than the regular time coalesces with the regular check.
+        var late = state with { NextRetryUtc = SignIn.AddMinutes(200) };
+        Assert.Equal(SignIn.AddMinutes(120), late.NextCheckUtc(schedule, SignIn));
+    }
+
+    [Fact]
+    public void AnOldCheckpointTimesTheNextCheckButIsNeverShownAsSuccess()
+    {
+        var legacy = DiskJanitorCheckState.Empty with { AnchorUtc = SignIn.AddMinutes(30) };
+        Assert.Equal("", DashboardSummary.DescribeLastCheck(legacy));
+        Assert.Null(legacy.LastSuccessUtc);
+        Assert.Equal(SignIn.AddMinutes(60), legacy.NextCheckUtc(new DiskJanitorSchedule(true, 30), SignIn));
+
+        var failed = legacy with { LastAttemptUtc = SignIn.AddMinutes(60), LastOutcome = "Failed: the engine file is locked", NextRetryUtc = SignIn.AddMinutes(65) };
+        string text = DashboardSummary.DescribeLastCheck(failed);
+        Assert.Contains("did not complete", text);
+        Assert.Contains("Retry about", text);
+        Assert.DoesNotContain("completed.", text);
+        var status = DashboardSummary.DescribeAutomaticCheck("System", new DiskJanitorSchedule(true, 60), SignIn, failed, true, SignIn.AddMinutes(61));
+        Assert.Equal(SignIn.AddMinutes(65), status.NextUtc);
+        Assert.Contains("did not complete", status.Message);
+        var deferred = legacy with { LastAttemptUtc = SignIn.AddMinutes(60), LastOutcome = "Deferred: Not connected." };
+        Assert.Contains("deferred: Not connected.", DashboardSummary.DescribeLastCheck(deferred));
+    }
+
+    [Fact]
+    public void DotNetAndPowerShellAgreeOnWhenADriveIsDue()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        // (enabled, interval, anchor, attempt, retry, now) in minutes after sign-in; null = absent.
+        (bool Enabled, int Minutes, int? Anchor, int? Attempt, int? Retry, int Now)[] vectors =
+        [
+            (true, 30, null, null, null, 29), (true, 30, null, null, null, 30), (true, 30, 30, null, null, 59), (true, 30, 30, null, null, 60),
+            (true, 60, 10, 60, null, 100), (true, 60, 10, 60, null, 120), (true, 60, null, 60, 65, 64), (true, 60, null, 60, 65, 65),
+            (false, 60, null, 60, 65, 70), (true, 3, null, 3, 8, 6), (true, 1440, 0, null, null, 1439), (true, 1440, 0, null, null, 1440),
+            (true, 30, 400, null, null, 405), (true, 30, null, null, null, 400), (true, 60, 120, 60, null, 150), (true, 60, 120, 60, 70, 150),
+        ];
+        string Value(int? minutes) => minutes is { } m ? SignIn.AddMinutes(m).ToFileTimeUtc().ToString(System.Globalization.CultureInfo.InvariantCulture) + "L" : "$null";
+        var script = new System.Text.StringBuilder();
+        script.AppendLine(". '" + RepositoryFiles.Path("scripts", "diskjanitor", "DiskJanitorSchedule.ps1").Replace("'", "''") + "'");
+        script.AppendLine("$signIn = [datetime]::FromFileTimeUtc(" + SignIn.ToFileTimeUtc() + "L)");
+        foreach (var (enabled, minutes, anchor, attempt, retry, now) in vectors)
+        {
+            script.AppendLine("$store = @{ SystemSchedule = '" + (enabled ? 1 : 0) + ":" + minutes + "'; SystemLastAutomaticCheck = " + Value(anchor) +
+                "; SystemLastAttempt = " + Value(attempt) + "; SystemNextRetry = " + Value(retry) + " }");
+            script.AppendLine("$key = [pscustomobject]@{ Store = $store }; $key | Add-Member ScriptMethod GetValue { param($n, $d) if ($null -ne $this.Store[$n]) { $this.Store[$n] } else { $d } }");
+            script.AppendLine("$why = Get-DiskJanitorDispatchReason $signIn $signIn.AddMinutes(" + now + ") (Read-DiskJanitorSchedule $key 'System') $key 'System'");
+            script.AppendLine("Write-Output ('DUE ' + [bool]$why)");
+        }
+        string path = Path.Combine(Path.GetTempPath(), "sc-due-" + Guid.NewGuid().ToString("N") + ".ps1");
+        File.WriteAllText(path, script.ToString(), new System.Text.UTF8Encoding(true));
+        try
+        {
+            var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (string argument in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path })
+                start.ArgumentList.Add(argument);
+            using var process = Process.Start(start)!;
+            string output = process.StandardOutput.ReadToEnd();
+            string errors = process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            var powershell = output.Split('\n').Where(line => line.StartsWith("DUE ", StringComparison.Ordinal)).Select(line => line.Trim() == "DUE True").ToArray();
+            Assert.True(powershell.Length == vectors.Length, output + errors);
+            for (int i = 0; i < vectors.Length; i++)
+            {
+                var (enabled, minutes, anchor, attempt, retry, now) = vectors[i];
+                DateTime? At(int? m) => m is { } value ? SignIn.AddMinutes(value) : null;
+                var state = new DiskJanitorCheckState(At(anchor), At(attempt), null, null, At(retry));
+                bool dotnet = state.IsDue(new DiskJanitorSchedule(enabled, minutes), SignIn, SignIn.AddMinutes(now));
+                Assert.True(dotnet == powershell[i], $"vector {i}: .NET {dotnet}, PowerShell {powershell[i]}");
+            }
+        }
+        finally { File.Delete(path); }
     }
 }

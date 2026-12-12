@@ -110,9 +110,12 @@ public partial class DiskJanitorScheduleControl : UserControl
                 ScheduleStatus.Text = "The saved schedule changed. The latest settings are shown.";
                 return;
             }
-            // Only this drive's values change; the other drive's schedule and timer are untouched.
+            // Only this drive's values change; the other drive's schedule and timer are untouched. The anchor
+            // written here times the next check; it is not a successful check. A saved change never inherits a retry.
             if (draft.Enabled)
                 Janitor.SetValue(CheckpointName, DateTime.UtcNow.ToFileTimeUtc(), RegistryValueKind.QWord);
+            foreach (string name in DiskJanitorCheckState.RetryValueNames(Drive))
+                Janitor.DeleteValue(name);
             Janitor.SetValue(ValueName, draft.Serialize(), RegistryValueKind.String);
             _saved = draft;
             UpdateSave();
@@ -145,11 +148,9 @@ public partial class DiskJanitorScheduleControl : UserControl
             return "Next automatic check: unavailable. " + ex.Message;
         }
 
-        DateTime? last = Janitor.GetValue(CheckpointName) is long value &&
-            value > 0 && value <= DateTime.MaxValue.ToFileTimeUtc()
-            ? DateTime.FromFileTimeUtc(value)
-            : null;
-        if (schedule.NextCheckUtc(signIn, last) is not { } next)
+        var state = DiskJanitorCheckState.Read(Drive, Janitor.GetValue);
+        string lastCheck = DashboardSummary.DescribeLastCheck(state);
+        if (state.NextCheckUtc(schedule, signIn) is not { } next)
             return "Next automatic check: off. Turn on automatic checks to schedule one.";
 
         // The task polls once a minute, so show the minute the check should start in.
@@ -157,13 +158,13 @@ public partial class DiskJanitorScheduleControl : UserControl
         DateTime start = new((next.Ticks + minute - 1) / minute * minute, DateTimeKind.Utc);
         TimeSpan wait = start - nowUtc;
         if (wait <= TimeSpan.FromMinutes(1))
-            return wait >= TimeSpan.FromMinutes(-2)
+            return (wait >= TimeSpan.FromMinutes(-2)
                 ? "Next automatic check: due now."
-                : $"Next automatic check: due since {start.ToLocalTime():g}, waiting for the scheduled task.";
+                : $"Next automatic check: due since {start.ToLocalTime():g}, waiting for the scheduled task.") + lastCheck;
         string remaining = wait.TotalHours >= 1
             ? $"{(int)wait.TotalHours} h {wait.Minutes} min"
             : $"{(int)Math.Ceiling(wait.TotalMinutes)} min";
-        return $"Next automatic check: about {start.ToLocalTime():g} (in {remaining}).";
+        return $"Next automatic check: about {start.ToLocalTime():g} (in {remaining})." + lastCheck;
     }
 
     private static string Describe(DiskJanitorSchedule schedule) => schedule.Enabled

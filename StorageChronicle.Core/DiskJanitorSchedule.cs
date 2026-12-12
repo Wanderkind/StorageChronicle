@@ -79,6 +79,51 @@ public sealed record DiskJanitorSchedule(bool Enabled, int Minutes)
     }
 }
 
+/// <summary>
+/// What the scheduled dispatcher (DiskJanitorSchedule.ps1) recorded for one drive. The timing anchor
+/// (LastAutomaticCheck, also written by Save schedule) is kept apart from the last attempt, the last
+/// successful check, the outcome and a pending retry. Older installations have only the anchor; it is
+/// used for timing and never shown as a successful check.
+/// </summary>
+public sealed record DiskJanitorCheckState(
+    DateTime? AnchorUtc, DateTime? LastAttemptUtc, DateTime? LastSuccessUtc, string? LastOutcome, DateTime? NextRetryUtc)
+{
+    public static DiskJanitorCheckState Empty { get; } = new(null, null, null, null, null);
+
+    /// <summary>Value names the dispatcher writes for a drive.</summary>
+    public static IReadOnlyList<string> ValueNames(string drive) =>
+        [drive + "LastAutomaticCheck", drive + "LastAttempt", drive + "LastAttemptId", drive + "LastSuccessfulCheck",
+         drive + "LastOutcome", drive + "NextRetry", drive + "RetryCount"];
+
+    /// <summary>Retry values the app clears when it saves a schedule, so a saved change never inherits a retry.</summary>
+    public static IReadOnlyList<string> RetryValueNames(string drive) => [drive + "NextRetry", drive + "RetryCount"];
+
+    public static DiskJanitorCheckState Read(string drive, Func<string, object?> read) => new(
+        FileTime(read(drive + "LastAutomaticCheck")), FileTime(read(drive + "LastAttempt")),
+        FileTime(read(drive + "LastSuccessfulCheck")), read(drive + "LastOutcome") as string, FileTime(read(drive + "NextRetry")));
+
+    private static DateTime? FileTime(object? value) =>
+        value is long time && time > 0 && time <= DateTime.MaxValue.ToFileTimeUtc() ? DateTime.FromFileTimeUtc(time) : null;
+
+    /// <summary>The later of the anchor and the last attempt, as Get-DiskJanitorTimingAnchor computes it.</summary>
+    public DateTime? TimingAnchorUtc => LastAttemptUtc is { } attempt && (AnchorUtc is not { } anchor || attempt > anchor) ? attempt : AnchorUtc;
+
+    /// <summary>The earlier of the regular next check and a pending retry; null when automatic checks are off.</summary>
+    public DateTime? NextCheckUtc(DiskJanitorSchedule schedule, DateTime signInUtc)
+    {
+        if (schedule.NextCheckUtc(signInUtc, TimingAnchorUtc) is not { } regular)
+            return null;
+        return NextRetryUtc is { } retry && retry < regular ? retry : regular;
+    }
+
+    /// <summary>Mirrors Get-DiskJanitorDispatchReason: regular due, or a pending retry has come.</summary>
+    public bool IsDue(DiskJanitorSchedule schedule, DateTime signInUtc, DateTime nowUtc) =>
+        schedule.Enabled && (schedule.IsDue(signInUtc, nowUtc, TimingAnchorUtc) || NextRetryUtc is { } retry && nowUtc >= retry);
+
+    /// <summary>The recorded outcome name, such as NoAction, Cleaned, Deferred, Partial, Failed or Unknown.</summary>
+    public string? OutcomeName => LastOutcome is { Length: > 0 } text ? text.Split(':', 2)[0].Trim() : null;
+}
+
 public enum ScheduledBand { AboveTrigger, Preventive, Urgent }
 
 /// <summary>
