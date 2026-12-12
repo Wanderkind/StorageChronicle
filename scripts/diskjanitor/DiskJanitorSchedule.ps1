@@ -64,6 +64,23 @@ function Get-DiskJanitorDispatchReason([datetime]$SignIn, [datetime]$Now, $Sched
     return $null
 }
 
+<#
+Install and upgrade: records a missing System or Data schedule as off ('0:30'). Explicit values,
+enabled or not and valid or not, are never changed; enrolled drives already default to off; and a
+registered or enabled task grants nothing by itself. Returns the names that were written.
+#>
+function Initialize-DiskJanitorScheduleDefaults($Key) {
+    $written = [Collections.Generic.List[string]]::new()
+    foreach ($drive in 'System', 'Data') {
+        $name = "${drive}Schedule"
+        if ($null -eq $Key.GetValue($name, $null)) {
+            $Key.SetValue($name, '0:30', [Microsoft.Win32.RegistryValueKind]::String)
+            $written.Add($name)
+        }
+    }
+    return ,$written
+}
+
 # Cheap pre-check without the sign-in time: could any drive be due now?
 function Test-DiskJanitorAnyPollWork($Key, [datetime]$Now, $Drives) {
     foreach ($drive in $Drives) {
@@ -279,10 +296,23 @@ namespace DiskJanitor
 }
 
 function Read-DiskJanitorSchedule($Key, [string]$Drive) {
-    # System and Data keep their historical default (on, 30 minutes). Enrolled drives default to off.
-    $default = if ($Drive -in 'System', 'Data') { '1:30' } else { '0:30' }
-    try { ConvertFrom-DiskJanitorSchedule ($Key.GetValue("${Drive}Schedule", $default)) }
-    catch { Write-Warning "$Drive automatic checks paused. $($_.Exception.Message)"; @{ Enabled=$false; Minutes=30 } }
+    # Only an explicitly saved, valid schedule grants permission. Every drive, System and Data included,
+    # is off when its value is missing (State Off), and paused when it is malformed or unreadable.
+    try { $value = $Key.GetValue("${Drive}Schedule", $null) }
+    catch {
+        Write-Warning "$Drive automatic checks paused. The saved schedule could not be read."
+        return @{ Enabled = $false; Minutes = 30; State = 'Paused' }
+    }
+    if ($null -eq $value) { return @{ Enabled = $false; Minutes = 30; State = 'Off' } }
+    try {
+        if ($value -isnot [string]) { throw 'The saved schedule has the wrong type.' }
+        $schedule = ConvertFrom-DiskJanitorSchedule $value
+        $schedule.State = if ($schedule.Enabled) { 'On' } else { 'Off' }
+        return $schedule
+    } catch {
+        Write-Warning "$Drive automatic checks paused. $($_.Exception.Message)"
+        return @{ Enabled = $false; Minutes = 30; State = 'Paused' }
+    }
 }
 
 function Read-DiskJanitorScheduleLast($Key, [string]$Drive) {

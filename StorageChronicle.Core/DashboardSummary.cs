@@ -23,7 +23,7 @@ public sealed record PreviewEvidence(PreviewEvidenceState State, string Drive, D
 public sealed record CleanupPreviewSummary(int SchemaVersion, string Drive, string VolumeId, DateTimeOffset CreatedUtc, int EntryCount,
     long EstimatedBytes, long LengthBytes, bool Complete);
 
-public enum AutomaticCheckState { Off, Scheduled, Overdue, Unavailable, Disconnected }
+public enum AutomaticCheckState { Off, Scheduled, Overdue, Unavailable, Disconnected, Paused }
 
 public sealed record AutomaticCheckStatus(string Drive, AutomaticCheckState State, int? IntervalMinutes, DateTime? NextUtc, string Message);
 
@@ -101,6 +101,16 @@ public static class DashboardSummary
     /// The automatic check status from the same timing the dispatcher uses: the later of the anchor and the
     /// last attempt, or an earlier pending retry. A failed or unknown last check is named, never shown as success.
     /// </summary>
+    /// <summary>From a stored value: Off when never saved, Paused with a reason when invalid or unreadable.</summary>
+    public static AutomaticCheckStatus DescribeAutomaticCheck(string drive, StoredSchedule stored, DateTime? signInUtc,
+        DiskJanitorCheckState state, bool connected, DateTime nowUtc)
+    {
+        if (connected && stored.IsPaused)
+            return new(drive, AutomaticCheckState.Paused, null, null,
+                $"Automatic checks are paused: {stored.Problem} Save a schedule on this drive's tab to replace it.");
+        return DescribeAutomaticCheck(drive, stored.Schedule, signInUtc, state, connected, nowUtc);
+    }
+
     public static AutomaticCheckStatus DescribeAutomaticCheck(string drive, DiskJanitorSchedule? schedule, DateTime? signInUtc,
         DiskJanitorCheckState state, bool connected, DateTime nowUtc)
     {

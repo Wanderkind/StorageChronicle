@@ -27,15 +27,37 @@ public static class FakeRegistryReader {
     public static Func<string, object> For(Dictionary<string, object> values) {
         return name => values.ContainsKey(name) ? values[name] : null;
     }
+    // Simulates a value that exists but cannot be read.
+    public static Func<string, object> Throwing(Dictionary<string, object> values, string unreadable) {
+        return name => {
+            if (name == unreadable) throw new System.Security.SecurityException("access denied (fake)");
+            return values.ContainsKey(name) ? values[name] : null;
+        };
+    }
 }
 '@
-function Test-Launch([hashtable]$Values) {
+function Test-Launch([hashtable]$Values, [string]$Unreadable) {
     $stored = [Collections.Generic.Dictionary[string, object]]::new()
-    foreach ($key in $Values.Keys) { $stored[$key] = [string]$Values[$key] }
-    [bool]$anyEnabled.Invoke($null, @([string[]]@($stored.Keys), [FakeRegistryReader]::For($stored)))
+    foreach ($key in $Values.Keys) { $stored[$key] = if ($Values[$key] -is [int]) { $Values[$key] } else { [string]$Values[$key] } }
+    $reader = if ($Unreadable) { [FakeRegistryReader]::Throwing($stored, $Unreadable) } else { [FakeRegistryReader]::For($stored) }
+    [bool]$anyEnabled.Invoke($null, @([string[]]@($stored.Keys), $reader))
 }
 Check 'launcher skips PowerShell when every drive is off' (-not (Test-Launch @{ SystemSchedule = '0:30'; DataSchedule = '0:480'; Volume0123456789abcdefSchedule = '0:30' }))
-Check 'launcher keeps the historical default for missing System and Data values' (Test-Launch @{})
+# v0.2.1 task 4: MissingScheduleNeverStartsWorker. The historical expectation ("missing System and Data
+# values mean on") is replaced: a missing, malformed, out-of-range or unreadable value never grants permission.
+$vectors = [ordered]@{
+    'absent values' = @{}
+    'absent System value' = @{ DataSchedule = '0:30' }
+    'malformed type (DWord)' = @{ SystemSchedule = 1; DataSchedule = 1 }
+    'empty string' = @{ SystemSchedule = ''; DataSchedule = '' }
+    'out-of-range interval' = @{ SystemSchedule = '1:0'; DataSchedule = '1:1441' }
+    'stale retry without a schedule' = @{ SystemNextRetry = '1'; SystemRetryCount = '1' }
+}
+foreach ($name in $vectors.Keys) {
+    Check "MissingScheduleNeverStartsWorker: launcher, $name" (-not (Test-Launch $vectors[$name]))
+}
+Check 'MissingScheduleNeverStartsWorker: launcher, unreadable value' (-not (Test-Launch @{ SystemSchedule = '1:30'; DataSchedule = '0:30' } 'SystemSchedule'))
+Check 'MissingScheduleNeverStartsWorker: launcher still starts for one explicitly enabled drive' (Test-Launch @{ DataSchedule = '1:60' })
 Check 'launcher starts for an enabled enrolled drive' (Test-Launch @{ SystemSchedule = '0:30'; DataSchedule = '0:30'; Volume0123456789abcdefSchedule = '1:60' })
 Check 'launcher ignores unrelated values' (-not (Test-Launch @{ SystemSchedule = '0:30'; DataSchedule = '0:30'; OtherSchedule = '1:30'; VolumeXSchedule = '1:30' }))
 Check 'launcher treats invalid schedules as off' (-not (Test-Launch @{ SystemSchedule = '1:0'; DataSchedule = '1:1441' }))
@@ -124,6 +146,45 @@ $null = Invoke-DiskJanitorDispatch $registry { $now } { $signIn } {
 Check 'the dispatcher works with the plain script blocks the task passes' (($calls -join ',') -eq 'fake-engine System') ($calls -join ',')
 $dispatchSource = Get-Content -LiteralPath (Join-Path $engineDirectory 'DiskJanitorSchedule.ps1') -Raw
 Check 'the task still passes { $signIn } as the sign-in source' ($dispatchSource -match 'Invoke-DiskJanitorDispatch \$registry \{ \[datetime\]::UtcNow \} \{ \$signIn \}')
+
+# v0.2.1 task 4: the same vectors against the PowerShell dispatcher. No drive may run.
+foreach ($name in $vectors.Keys) {
+    $values = @{}
+    foreach ($key in $vectors[$name].Keys) { $values[$key] = $vectors[$name][$key] }
+    if ($values.ContainsKey('SystemNextRetry')) { $values['SystemNextRetry'] = $signIn.AddMinutes(1).ToFileTimeUtc(); $values['SystemRetryCount'] = 1 }
+    $registry = New-FakeRegistry $values
+    $order = [Collections.Generic.List[string]]::new()
+    $null = Invoke-DiskJanitorDispatch $registry ({ $signIn.AddMinutes(600) }.GetNewClosure()) ({ $signIn }.GetNewClosure()) ({ param($Drive) $order.Add($Drive) }.GetNewClosure()) 3>$null
+    Check "MissingScheduleNeverStartsWorker: dispatcher, $name" ($order.Count -eq 0) ($order -join ',')
+    if ($name -eq 'stale retry without a schedule') { Check 'MissingScheduleNeverStartsWorker: a stale retry is cleared' (-not $registry.Store.ContainsKey('SystemNextRetry')) }
+}
+$registry = New-FakeRegistry @{ SystemSchedule = '1:30' }
+$registry | Add-Member ScriptMethod GetValue { param($name, $default) if ($name -eq 'SystemSchedule') { throw [Security.SecurityException]::new('denied (fake)') } elseif ($this.Store.ContainsKey($name)) { $this.Store[$name] } else { $default } } -Force
+$order = [Collections.Generic.List[string]]::new()
+$null = Invoke-DiskJanitorDispatch $registry ({ $signIn.AddMinutes(600) }.GetNewClosure()) ({ $signIn }.GetNewClosure()) ({ param($Drive) $order.Add($Drive) }.GetNewClosure()) 3>$null
+Check 'MissingScheduleNeverStartsWorker: dispatcher, unreadable value' ($order.Count -eq 0) ($order -join ',')
+$registry = New-FakeRegistry @{ DataSchedule = '1:60' }
+$order = [Collections.Generic.List[string]]::new()
+$null = Invoke-DiskJanitorDispatch $registry ({ $signIn.AddMinutes(60) }.GetNewClosure()) ({ $signIn }.GetNewClosure()) ({ param($Drive) $order.Add($Drive) }.GetNewClosure())
+Check 'MissingScheduleNeverStartsWorker: only the explicitly enabled drive runs' (($order -join ',') -eq 'Data') ($order -join ',')
+
+# v0.2.1 task 4: install and upgrade record missing schedules as off and never change explicit values.
+# (Simulation with a fake registry; real registration is verified in a disposable VM only.)
+$registry = New-FakeRegistry @{}
+$first = Initialize-DiskJanitorScheduleDefaults $registry
+Check 'fresh install records System and Data as off' ((($first | Sort-Object) -join ',') -eq 'DataSchedule,SystemSchedule' -and $registry.Store['SystemSchedule'] -eq '0:30' -and $registry.Store['DataSchedule'] -eq '0:30')
+$second = Initialize-DiskJanitorScheduleDefaults $registry
+$third = Initialize-DiskJanitorScheduleDefaults $registry
+Check 'upgrading twice changes nothing more' ($second.Count -eq 0 -and $third.Count -eq 0)
+$registry = New-FakeRegistry @{ SystemSchedule = '1:45'; DataSchedule = 'bad'; "${extra}Schedule" = '1:60'; SystemLastAutomaticCheck = 7L }
+$written = Initialize-DiskJanitorScheduleDefaults $registry
+Check 'reinstall keeps explicit, invalid and enrolled schedules and checkpoints' ($written.Count -eq 0 -and $registry.Store['SystemSchedule'] -eq '1:45' -and
+    $registry.Store['DataSchedule'] -eq 'bad' -and $registry.Store["${extra}Schedule"] -eq '1:60' -and $registry.Store['SystemLastAutomaticCheck'] -eq 7L)
+$registry = New-FakeRegistry @{ SystemSchedule = '1:45' }
+$written = Initialize-DiskJanitorScheduleDefaults $registry
+Check 'a value missing after initial setup is recorded as off, others untouched' (($written -join ',') -eq 'DataSchedule' -and $registry.Store['SystemSchedule'] -eq '1:45' -and $registry.Store['DataSchedule'] -eq '0:30')
+$installer = Get-Content -LiteralPath (Join-Path $engineDirectory 'Install-DiskJanitor.ps1') -Raw
+Check 'the installer uses the shared default and never enables a schedule' ($installer -match 'Initialize-DiskJanitorScheduleDefaults' -and $installer -notmatch "'1:30'")
 
 # v0.2.1 task 3: FailedDispatchDoesNotAdvanceSuccess. Two drives are due; the first throws a transient
 # error and the second completes a no-action check. Each runs exactly once, the failure stays visible in

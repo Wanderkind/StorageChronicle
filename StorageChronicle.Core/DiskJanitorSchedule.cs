@@ -3,11 +3,46 @@ using System.Text.RegularExpressions;
 
 namespace StorageChronicle.Core;
 
+/// <summary>How a stored schedule value was found: never saved, valid, or invalid (paused until saved again).</summary>
+public enum StoredScheduleState { Missing, Valid, Invalid, Unreadable }
+
+/// <summary>A stored schedule as read, with why it is off when it is not a valid saved value.</summary>
+public sealed record StoredSchedule(DiskJanitorSchedule Schedule, StoredScheduleState State, string? Problem)
+{
+    /// <summary>True when automatic checks are paused because the value is invalid or unreadable.</summary>
+    public bool IsPaused => State is StoredScheduleState.Invalid or StoredScheduleState.Unreadable;
+}
+
 public sealed record DiskJanitorSchedule(bool Enabled, int Minutes)
 {
     public const int MinimumMinutes = 1;
     public const int MaximumMinutes = 1440;
-    public static DiskJanitorSchedule Default { get; } = new(true, 30);
+
+    /// <summary>
+    /// Used when no valid value is saved: off, with a 30-minute suggested interval. A missing value never
+    /// grants permission, for System and Data as for enrolled drives; only Save schedule turns checks on.
+    /// </summary>
+    public static DiskJanitorSchedule Default { get; } = new(false, 30);
+
+    /// <summary>
+    /// Reads a stored value the same way the launcher and dispatcher do. Missing means off; a wrong type,
+    /// an empty or out-of-range value, or a read failure means paused. Nothing here ever enables checks.
+    /// </summary>
+    public static StoredSchedule ReadStored(Func<object?> read)
+    {
+        object? value;
+        try { value = read(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return new(Default, StoredScheduleState.Unreadable, "The saved schedule could not be read.");
+        }
+        if (value is null)
+            return new(Default, StoredScheduleState.Missing, null);
+        if (value is not string text)
+            return new(Default, StoredScheduleState.Invalid, "The saved schedule has the wrong type.");
+        try { return new(Parse(text), StoredScheduleState.Valid, null); }
+        catch (ArgumentException ex) { return new(Default, StoredScheduleState.Invalid, ex.Message); }
+    }
 
     public static DiskJanitorSchedule Parse(string value)
     {

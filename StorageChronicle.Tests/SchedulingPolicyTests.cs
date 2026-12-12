@@ -187,4 +187,43 @@ public sealed class SchedulingPolicyTests
         }
         finally { File.Delete(path); }
     }
+
+    /// <summary>v0.2.1 task 4: the .NET readers use the same vectors as the launcher and dispatcher.</summary>
+    [Fact]
+    public void MissingScheduleNeverStartsWorker()
+    {
+        Assert.False(DiskJanitorSchedule.Default.Enabled);
+        Assert.Equal(30, DiskJanitorSchedule.Default.Minutes);
+        var vectors = new (string Name, Func<object?> Read, StoredScheduleState State)[]
+        {
+            ("absent value", () => null, StoredScheduleState.Missing),
+            ("malformed type", () => 1, StoredScheduleState.Invalid),
+            ("empty string", () => "", StoredScheduleState.Invalid),
+            ("zero interval", () => "1:0", StoredScheduleState.Invalid),
+            ("too long an interval", () => "1:1441", StoredScheduleState.Invalid),
+            ("unreadable value", () => throw new System.Security.SecurityException("denied"), StoredScheduleState.Unreadable),
+        };
+        foreach (var (name, read, expected) in vectors)
+        {
+            var stored = DiskJanitorSchedule.ReadStored(read);
+            Assert.True(stored.State == expected, name);
+            Assert.False(stored.Schedule.Enabled, name);
+            Assert.False(DiskJanitorCheckState.Empty.IsDue(stored.Schedule, SignIn, SignIn.AddDays(1)), name);
+            var status = DashboardSummary.DescribeAutomaticCheck("System", stored, SignIn, DiskJanitorCheckState.Empty, true, SignIn.AddDays(1));
+            Assert.True(status.State == (expected == StoredScheduleState.Missing ? AutomaticCheckState.Off : AutomaticCheckState.Paused), name);
+            Assert.Null(status.NextUtc);
+        }
+        var paused = DashboardSummary.DescribeAutomaticCheck("System", DiskJanitorSchedule.ReadStored(() => "1:0"), SignIn, DiskJanitorCheckState.Empty, true, SignIn);
+        Assert.Contains("paused", paused.Message);
+
+        // A stale retry without a valid enabled schedule never makes a drive due.
+        var staleRetry = DiskJanitorCheckState.Empty with { NextRetryUtc = SignIn.AddMinutes(1) };
+        Assert.False(staleRetry.IsDue(DiskJanitorSchedule.ReadStored(() => null).Schedule, SignIn, SignIn.AddMinutes(10)));
+
+        // Explicit schedules keep their saved state and interval.
+        var on = DiskJanitorSchedule.ReadStored(() => "1:45");
+        Assert.Equal((StoredScheduleState.Valid, true, 45), (on.State, on.Schedule.Enabled, on.Schedule.Minutes));
+        var off = DiskJanitorSchedule.ReadStored(() => "0:480");
+        Assert.Equal((StoredScheduleState.Valid, false, 480), (off.State, off.Schedule.Enabled, off.Schedule.Minutes));
+    }
 }

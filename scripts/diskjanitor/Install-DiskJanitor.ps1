@@ -222,14 +222,12 @@ try {
 
     if (-not (Test-Path -LiteralPath $registryPath)) { New-Item -Path $registryPath -Force | Out-Null }
     Set-ItemProperty -LiteralPath $registryPath -Name InstallDirectory -Value $workingDirectory
-    if ($registered -and -not $currentTask -and $registered.State -eq 'Disabled') {
-        foreach ($drive in 'System','Data') {
-            $name = "${drive}Schedule"
-            if ($null -eq [Microsoft.Win32.Registry]::GetValue($registryName, $name, $null)) {
-                New-ItemProperty -LiteralPath $registryPath -Name $name -PropertyType String -Value '0:30' | Out-Null
-            }
-        }
-    }
+    # A missing schedule never grants permission, and neither does a registered or enabled task. Fresh
+    # installs and upgrades record missing System and Data schedules as off ('0:30'); explicit values,
+    # including invalid ones (shown as paused until saved again), are never overwritten.
+    . (Join-Path $sourceDirectory $scheduleName) # defines functions only; its entry point needs -Dispatch or -Status
+    $scheduleKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\StorageChronicle\DiskJanitor', $true)
+    try { $null = Initialize-DiskJanitorScheduleDefaults $scheduleKey } finally { $scheduleKey.Dispose() }
     if ($currentTask) { $registered }
     else {
         foreach ($drive in 'System','Data') {

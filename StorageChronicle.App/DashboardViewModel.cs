@@ -84,25 +84,15 @@ internal static class DashboardData
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { lastRun = "History unavailable: " + ex.Message; }
 
-        DiskJanitorSchedule? schedule = null;
+        var stored = DiskJanitorSchedule.ReadStored(() => janitor.GetValue(profile.ScheduleValue));
         var checkState = DiskJanitorCheckState.Empty;
-        try
-        {
-            var value = janitor.GetValue(profile.ScheduleValue);
-            schedule = value switch
-            {
-                string text => DiskJanitorSchedule.Parse(text),
-                null => profile.Role == DriveRole.Extra ? DiskJanitorSchedule.Default with { Enabled = false } : DiskJanitorSchedule.Default,
-                _ => null
-            };
-            checkState = DiskJanitorCheckState.Read(profile.Key, janitor.GetValue);
-        }
-        catch (ArgumentException) { schedule = null; }
+        try { checkState = DiskJanitorCheckState.Read(profile.Key, janitor.GetValue); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
         DateTime? signIn = null;
         try { signIn = WindowsSession.SignInUtc; } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
         bool installed = janitor.GetValue("ScheduleVersion") is 1;
         var status = installed
-            ? DashboardSummary.DescribeAutomaticCheck(profile.Key, schedule, signIn, checkState, connected, nowUtc)
+            ? DashboardSummary.DescribeAutomaticCheck(profile.Key, stored, signIn, checkState, connected, nowUtc)
             : new AutomaticCheckStatus(profile.Key, AutomaticCheckState.Unavailable, null, null, "DiskJanitor is not installed.");
         string automatic = status.State switch
         {
