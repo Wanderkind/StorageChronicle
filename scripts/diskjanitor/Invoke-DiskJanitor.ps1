@@ -412,7 +412,12 @@ function Preview([IO.FileSystemInfo]$Item, [string]$Root, [datetime]$Cutoff = [d
     else { $previewItems.Add([pscustomobject]@{ Path = $Item.FullName; Bytes = $length }) }
 }
 
-function Get-PreventivePowerDeferral { [DiskJanitor.Native]::PreventivePowerDeferral() }
+# Raw readings come from Windows; the decision is the tested Get-PowerDeferralReason in DiskJanitorSchedule.ps1.
+function Get-PreventivePowerDeferral {
+    $powerKnown = $false; $acLine = 0; $idleKnown = $false; [uint32]$idle = 0
+    [DiskJanitor.Native]::PowerReadings([ref]$powerKnown, [ref]$acLine, [ref]$idleKnown, [ref]$idle)
+    Get-PowerDeferralReason $powerKnown $acLine $idleKnown $idle
+}
 
 function Get-CleanupDeferral([switch]$CheckWork) {
     if ($urgent -or ($Force -and ($WhatIf -or $TestRoot))) { return }
@@ -1077,11 +1082,7 @@ function Read-CooldownState {
 
 function Get-CooldownDeferral([string]$Name, [hashtable]$State, [long]$Available) {
     if ($Force -or -not $State.ContainsKey($Name)) { return }
-    $hours = if ($Available -lt $urgentThreshold) { 1 } else { 24 }
-    $next = [DateTimeOffset]::Parse($State[$Name], [Globalization.CultureInfo]::InvariantCulture).AddHours($hours)
-    if ($next -gt [DateTimeOffset]::UtcNow) {
-        return "$hours-hour cooldown until $($next.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz'))"
-    }
+    Get-CooldownReason ([string]$State[$Name]) ([DateTimeOffset]::UtcNow) $Available $urgentThreshold
 }
 
 function Send-CleanupToast([string]$Message) {
@@ -1288,16 +1289,14 @@ namespace DiskJanitor {
             }
         }
 
-        public static string PreventivePowerDeferral() {
+        // Readings only; the deferral decision is made by Get-PowerDeferralReason.
+        public static void PowerReadings(out bool powerKnown, out int acLine, out bool idleKnown, out uint idleMilliseconds) {
             PowerStatus power;
-            if (!GetSystemPowerStatus(out power) || power.Line == 255) return "AC power status unavailable";
-            if (power.Line != 1) return "running on battery";
+            powerKnown = GetSystemPowerStatus(out power);
+            acLine = powerKnown ? power.Line : 255;
             var input = new LastInput { Size = (uint)Marshal.SizeOf(typeof(LastInput)) };
-            if (!GetLastInputInfo(ref input)) return "keyboard and mouse idle time unavailable";
-            uint idleMilliseconds = unchecked((uint)Environment.TickCount - input.Tick);
-            if (idleMilliseconds > Int32.MaxValue || idleMilliseconds < 10 * 60 * 1000)
-                return "interactive session has less than 10 minutes of verified idle time";
-            return null;
+            idleKnown = GetLastInputInfo(ref input);
+            idleMilliseconds = idleKnown ? unchecked((uint)Environment.TickCount - input.Tick) : 0;
         }
     }
 }
@@ -1543,6 +1542,11 @@ try {
     if ([IO.File]::Exists($logPath) -and ([IO.File]::GetAttributes($logPath) -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Log file is a reparse point at $logPath"
     }
+    $policyItem = Get-Item -LiteralPath (Join-Path $installRoot 'DiskJanitorSchedule.ps1') -Force
+    if ($policyItem.PSIsContainer -or ($policyItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'DiskJanitorSchedule.ps1 must be a regular script file beside the engine.'
+    }
+    . $policyItem.FullName # functions only: its entry point needs -Dispatch or -Status
     $runScheduledDataDrive = $Scheduled -and -not $TestRoot -and $ScheduledDrive -ne 'System' -and
         ($ScheduledDrive -ne 'Both' -or [IO.File]::Exists((Join-Path $priorityRoot 'data-drive-cleanup.json')))
     if ($Scheduled -and $ScheduledDrive -notin 'System', 'Both') { return }
@@ -1635,11 +1639,12 @@ try {
         }
     }
     $freeAtGate = Free
-    $urgent = $freeAtGate -lt $urgentThreshold
+    $band = Get-DiskJanitorBand $freeAtGate $urgentThreshold $threshold
+    $urgent = $band -ceq 'Urgent'
     # Only forced dry runs and fixture tests ignore the target. Interactive runs use an explicit stop mode.
     $ignoreTarget = $Force -and $freeAtGate -ge $target
     if ($TestRoot) { $ignoreTarget = $true }
-    if (-not $Force -and -not $Manual -and $freeAtGate -ge $threshold) {
+    if (-not $Force -and -not $Manual -and $band -ceq 'AboveTrigger') {
         Log 'OK' "$volumeLabel is at or above $(GiB $threshold). Free after: $(Size (Free))."
         Set-ScheduledOutcome 'NoAction' "$volumeLabel is at or above $(GiB $threshold)."
         return

@@ -8,6 +8,37 @@ function ConvertFrom-DiskJanitorSchedule([string]$Value) {
     @{ Enabled = $Matches[1] -eq '1'; Minutes = [int]$Matches[2] }
 }
 
+# --- Side-effect-free policy decisions, shared with Invoke-DiskJanitor.ps1 ------------------------
+
+# Scheduled band. At or above the preventive trigger nothing runs; from the urgent trigger (inclusive) up
+# to the preventive trigger cleanup waits for AC power and idle time; below the urgent trigger it runs at
+# once. Equal triggers leave no preventive band. Mirrors ScheduledPolicy.Band in StorageChronicle.Core.
+function Get-DiskJanitorBand([long]$Free, [long]$Urgent, [long]$Preventive) {
+    if ($Free -ge $Preventive) { return 'AboveTrigger' }
+    if ($Free -ge $Urgent) { return 'Preventive' }
+    return 'Urgent'
+}
+
+# Preventive cleanup needs AC power and at least 10 minutes of verified idle time. Unknown power or idle
+# state defers; an idle counter that wrapped is not trusted.
+function Get-PowerDeferralReason([bool]$PowerKnown, [int]$AcLine, [bool]$IdleKnown, [uint32]$IdleMilliseconds) {
+    if (-not $PowerKnown -or $AcLine -eq 255) { return 'AC power status unavailable' }
+    if ($AcLine -ne 1) { return 'running on battery' }
+    if (-not $IdleKnown) { return 'keyboard and mouse idle time unavailable' }
+    if ($IdleMilliseconds -gt [int]::MaxValue -or $IdleMilliseconds -lt 600000) {
+        return 'interactive session has less than 10 minutes of verified idle time'
+    }
+}
+
+# Cache steps wait 24 hours after they last removed something, or 1 hour below the urgent threshold.
+# The boundary itself is no longer cooling down.
+function Get-CooldownReason([string]$LastRun, [DateTimeOffset]$Now, [long]$Available, [long]$UrgentThreshold) {
+    if (-not $LastRun) { return }
+    $hours = if ($Available -lt $UrgentThreshold) { 1 } else { 24 }
+    $next = [DateTimeOffset]::Parse($LastRun, [Globalization.CultureInfo]::InvariantCulture).AddHours($hours)
+    if ($next -gt $Now) { return "$hours-hour cooldown until $($next.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz'))" }
+}
+
 function Test-DiskJanitorInterval([datetime]$Now, $Schedule, $Last) {
     $Schedule.Enabled -and ($null -eq $Last -or ($Now - $Last).TotalSeconds -ge ($Schedule.Minutes * 60 - 5))
 }

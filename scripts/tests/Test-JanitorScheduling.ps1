@@ -168,6 +168,40 @@ $order = [Collections.Generic.List[string]]::new()
 $null = Invoke-DiskJanitorDispatch $registry ({ $signIn.AddMinutes(60) }.GetNewClosure()) ({ $signIn }.GetNewClosure()) ({ param($Drive) $order.Add($Drive) }.GetNewClosure())
 Check 'MissingScheduleNeverStartsWorker: only the explicitly enabled drive runs' (($order -join ',') -eq 'Data') ($order -join ',')
 
+# v0.2.1 section 7: power, activity and cooldown decisions, extracted as side-effect-free functions and
+# called by the engine. Readings come from Windows in the engine; here every boundary is fed directly.
+$power = @(
+    @{ Name = 'power status unavailable'; Args = @($false, 1, $true, [uint32]3600000); Expect = 'AC power status unavailable' },
+    @{ Name = 'unknown AC line (255)'; Args = @($true, 255, $true, [uint32]3600000); Expect = 'AC power status unavailable' },
+    @{ Name = 'battery'; Args = @($true, 0, $true, [uint32]3600000); Expect = 'running on battery' },
+    @{ Name = 'idle time unavailable'; Args = @($true, 1, $false, [uint32]0); Expect = 'keyboard and mouse idle time unavailable' },
+    @{ Name = 'active user (0 s idle)'; Args = @($true, 1, $true, [uint32]0); Expect = 'less than 10 minutes' },
+    @{ Name = 'idle 9:59'; Args = @($true, 1, $true, [uint32]599999); Expect = 'less than 10 minutes' },
+    @{ Name = 'idle exactly 10:00 on AC'; Args = @($true, 1, $true, [uint32]600000); Expect = '' },
+    @{ Name = 'idle counter wrapped'; Args = @($true, 1, $true, [uint32]::MaxValue); Expect = 'less than 10 minutes' })
+foreach ($case in $power) {
+    $readings = $case.Args
+    $reason = [string](Get-PowerDeferralReason @readings)
+    $expected = [string]$case.Expect
+    $ok = if ($expected.Length -gt 0) { $reason.Contains($expected) } else { $reason.Length -eq 0 }
+    Check "power: $($case.Name)" $ok $reason
+}
+$now = [DateTimeOffset]::new(2026, 12, 12, 12, 0, 0, [TimeSpan]::Zero)
+$stamp = { param($Offset) $now.Add($Offset).ToString('o', [Globalization.CultureInfo]::InvariantCulture) }
+Check 'cooldown: never run' (-not (Get-CooldownReason '' $now 20GB 8GB))
+Check 'cooldown: 23:59 after a run is still cooling down' ((Get-CooldownReason (& $stamp ([TimeSpan]::FromMinutes(-1439))) $now 20GB 8GB) -match '24-hour')
+Check 'cooldown: exactly 24 h later is allowed' (-not (Get-CooldownReason (& $stamp ([TimeSpan]::FromHours(-24))) $now 20GB 8GB))
+Check 'cooldown: below urgent the cooldown is 1 h' ((Get-CooldownReason (& $stamp ([TimeSpan]::FromMinutes(-59))) $now 7GB 8GB) -match '1-hour' -and
+    -not (Get-CooldownReason (& $stamp ([TimeSpan]::FromMinutes(-60))) $now 7GB 8GB))
+Check 'band: at the preventive trigger nothing runs' ((Get-DiskJanitorBand 14GB 8GB 14GB) -eq 'AboveTrigger')
+Check 'band: just below preventive waits for power and idle' ((Get-DiskJanitorBand (14GB - 1) 8GB 14GB) -eq 'Preventive')
+Check 'band: exactly at urgent is still preventive' ((Get-DiskJanitorBand 8GB 8GB 14GB) -eq 'Preventive')
+Check 'band: below urgent runs at once' ((Get-DiskJanitorBand (8GB - 1) 8GB 14GB) -eq 'Urgent')
+Check 'band: equal triggers leave no preventive band' ((Get-DiskJanitorBand (8GB - 1) 8GB 8GB) -eq 'Urgent' -and (Get-DiskJanitorBand 8GB 8GB 8GB) -eq 'AboveTrigger')
+$engineSource = Get-Content -LiteralPath (Join-Path $engineDirectory 'Invoke-DiskJanitor.ps1') -Raw
+Check 'the engine uses the tested decisions' ($engineSource -match 'Get-DiskJanitorBand \$freeAtGate' -and $engineSource -match 'Get-PowerDeferralReason \$powerKnown' -and
+    $engineSource -match 'Get-CooldownReason' -and $engineSource -notmatch 'PreventivePowerDeferral\(\)')
+
 # v0.2.1 task 4: install and upgrade record missing schedules as off and never change explicit values.
 # (Simulation with a fake registry; real registration is verified in a disposable VM only.)
 $registry = New-FakeRegistry @{}

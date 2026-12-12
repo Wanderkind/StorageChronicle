@@ -226,4 +226,38 @@ public sealed class SchedulingPolicyTests
         var off = DiskJanitorSchedule.ReadStored(() => "0:480");
         Assert.Equal((StoredScheduleState.Valid, false, 480), (off.State, off.Schedule.Enabled, off.Schedule.Minutes));
     }
+
+    [Fact]
+    public void DotNetAndPowerShellAgreeOnTheScheduledBand()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        const long GiB = 1L << 30;
+        (long Free, long Urgent, long Preventive)[] vectors =
+        [
+            (14 * GiB, 8 * GiB, 14 * GiB), (14 * GiB - 1, 8 * GiB, 14 * GiB), (8 * GiB, 8 * GiB, 14 * GiB), (8 * GiB - 1, 8 * GiB, 14 * GiB),
+            (0, 8 * GiB, 14 * GiB), (8 * GiB, 8 * GiB, 8 * GiB), (8 * GiB - 1, 8 * GiB, 8 * GiB), (long.MaxValue, 1, 2),
+        ];
+        var script = new System.Text.StringBuilder();
+        script.AppendLine(". '" + RepositoryFiles.Path("scripts", "diskjanitor", "DiskJanitorSchedule.ps1").Replace("'", "''") + "'");
+        foreach (var (free, urgent, preventive) in vectors)
+            script.AppendLine($"Write-Output ('BAND ' + (Get-DiskJanitorBand {free}L {urgent}L {preventive}L))");
+        string path = Path.Combine(Path.GetTempPath(), "sc-band-" + Guid.NewGuid().ToString("N") + ".ps1");
+        File.WriteAllText(path, script.ToString(), new System.Text.UTF8Encoding(true));
+        try
+        {
+            var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (string argument in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path })
+                start.ArgumentList.Add(argument);
+            using var process = Process.Start(start)!;
+            string output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            var bands = output.Split('\n').Where(line => line.StartsWith("BAND ", StringComparison.Ordinal)).Select(line => line[5..].Trim()).ToArray();
+            Assert.True(bands.Length == vectors.Length, output);
+            for (int i = 0; i < vectors.Length; i++)
+                Assert.Equal(ScheduledPolicy.Band(vectors[i].Free, vectors[i].Urgent, vectors[i].Preventive).ToString(), bands[i]);
+        }
+        finally { File.Delete(path); }
+    }
 }
