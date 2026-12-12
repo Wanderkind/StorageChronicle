@@ -18,6 +18,7 @@ public partial class SnapshotManagerControl : UserControl
     private bool _externalBusy;
     private int _loadVersion;
     private SnapshotRemovalPlan? _retentionPreview;
+    private int? _savedBackupKeep;
 
     public SnapshotManagerControl() => InitializeComponent();
 
@@ -60,6 +61,8 @@ public partial class SnapshotManagerControl : UserControl
         ClearOldReportsButton.IsEnabled = CompactButton.IsEnabled = PreviewRetentionButton.IsEnabled = ready;
         SaveRetentionButton.IsEnabled = ready && ReadRetentionDraft(out _) is { } draft &&
             (!draft.Enabled || _retentionPreview is not null);
+        SaveBackupKeepButton.IsEnabled = ready && ReadBackupKeepDraft(out _, out _);
+        ReviewBackupsButton.IsEnabled = ready && _savedBackupKeep is not null;
     }
 
     internal async Task RefreshAsync()
@@ -70,8 +73,10 @@ public partial class SnapshotManagerControl : UserControl
         int version = ++_loadVersion;
         try
         {
-            var (snapshots, reports, storage, policy) = await Task.Run(() =>
-                (store.ListForManager(), store.ListComparisonsForManager(), store.MeasureStorage(), store.ReadRetentionPolicy()));
+            string backupFolder = BackupFolder(store);
+            var (snapshots, reports, storage, policy, backups, keep) = await Task.Run(() =>
+                (store.ListForManager(), store.ListComparisonsForManager(), store.MeasureStorage(), store.ReadRetentionPolicy(),
+                 store.ListManagedBackups(backupFolder), store.ReadBackupKeepCount()));
             if (version != _loadVersion)
                 return; // a newer refresh is in flight
             SnapshotsGrid.ItemsSource = snapshots.Select(row => new SnapshotRow(row.Id,
@@ -87,6 +92,7 @@ public partial class SnapshotManagerControl : UserControl
             RetentionDays.Text = policy.MaxAgeDays.ToString(CultureInfo.InvariantCulture);
             RetentionKeep.Text = policy.MinimumPerRoot.ToString(CultureInfo.InvariantCulture);
             _retentionPreview = null;
+            ShowBackups(backupFolder, backups, keep);
         }
         catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException or InvalidDataException)
         {
@@ -102,6 +108,89 @@ public partial class SnapshotManagerControl : UserControl
             (storage.JournalBytes > 0 ? $" · journal {Mib(storage.JournalBytes)}" : "") +
             $" · {Mib(storage.ReusableBytes)} of free pages inside the file. Removing history frees pages for reuse " +
             "without shrinking the file; Compact database rewrites it after a verified backup. Never delete the live database or its -wal/-journal files.";
+    }
+
+    private static string BackupFolder(SqliteSnapshotRepository store) => Path.Combine(Path.GetDirectoryName(store.DatabasePath)!, "backups");
+
+    private void ShowBackups(string folder, IReadOnlyList<ManagedBackup> backups, int? keep)
+    {
+        _savedBackupKeep = keep;
+        BackupKeep.Text = keep?.ToString(CultureInfo.CurrentCulture) ?? "";
+        var verified = backups.Where(item => item.Status == BackupStatus.Verified).ToList();
+        string summary = verified.Count == 0
+            ? $"No verified backups made by StorageChronicle are recorded for this database in {folder}."
+            : $"{verified.Count:N0} verified backup(s) made by StorageChronicle, {Mib(verified.Sum(item => item.SizeBytes))}, in {folder}. " +
+              $"Newest: {verified[0].VerifiedUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}.";
+        int unavailable = backups.Count - verified.Count;
+        if (unavailable > 0)
+            summary += $" {unavailable:N0} recorded backup(s) are missing, changed or unsafe and will never be removed.";
+        BackupsText.Text = summary + " Other files in that folder, including copies and older backups, are never touched. " +
+            (keep is null ? "Removal is off: nothing is proposed until you save a keep count." : "Review old backups lists exactly what would be removed and asks first.");
+    }
+
+    private bool ReadBackupKeepDraft(out int? keep, out string? error)
+    {
+        keep = null;
+        error = null;
+        string text = BackupKeep.Text.Trim();
+        if (text.Length == 0)
+            return true;
+        if (int.TryParse(text, NumberStyles.None, CultureInfo.CurrentCulture, out int value) && value is >= 1 and <= SqliteSnapshotRepository.MaximumBackupKeepCount)
+        {
+            keep = value;
+            return true;
+        }
+        error = $"Keep from 1 to {SqliteSnapshotRepository.MaximumBackupKeepCount} verified backups, or leave it empty to turn removal off.";
+        return false;
+    }
+
+    private void BackupKeep_Changed(object sender, TextChangedEventArgs e)
+    {
+        if (BackupsText is null) return;
+        if (!ReadBackupKeepDraft(out _, out string? error))
+            BackupsText.Text = error;
+        UpdateButtons();
+    }
+
+    private async void SaveBackupKeep_Click(object sender, RoutedEventArgs e)
+    {
+        if (_repository is not { } store || !ReadBackupKeepDraft(out int? keep, out _)) return;
+        await RunAsync(() => { store.SaveBackupKeepCount(keep); return null; },
+            keep is null ? "Backup removal is off. No backup will be proposed for removal."
+                : $"Saved. Reviewing old backups will propose all but the newest {keep:N0} verified backup(s). Nothing was deleted.",
+            changesHistory: false);
+    }
+
+    private async void ReviewBackups_Click(object sender, RoutedEventArgs e)
+    {
+        if (_repository is not { } store || _savedBackupKeep is not { } keep) return;
+        string folder = BackupFolder(store);
+        BackupPrunePlan plan;
+        try { plan = await Task.Run(() => store.PlanBackupPrune(folder, keep)); }
+        catch (Exception ex) when (ex is ArgumentException or IOException or Microsoft.Data.Sqlite.SqliteException or PlatformNotSupportedException)
+        {
+            BackupsText.Text = "Could not review backups: " + ex.Message;
+            return;
+        }
+        if (plan.Candidates.Count == 0 || plan.NewestRetained is null)
+        {
+            BackupsText.Text = $"Nothing to remove: there are no more than {keep:N0} verified backup(s) made by StorageChronicle.";
+            return;
+        }
+        var lines = plan.Candidates.Take(20).Select(item =>
+            $"• {Path.GetFileName(item.Path)} — {Mib(item.SizeBytes)}, verified {item.VerifiedUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}");
+        string more = plan.Candidates.Count > 20 ? $"\n• …and {plan.Candidates.Count - 20:N0} more" : "";
+        string message = $"Delete {plan.Candidates.Count:N0} old backup(s) from\n{folder}?\n\n{string.Join("\n", lines)}{more}\n\n" +
+            $"Total: {Mib(plan.TotalBytes)}. The newest {plan.RetainedCount:N0} verified backup(s) are kept; the newest recovery point is " +
+            $"{Path.GetFileName(plan.NewestRetained.Path)} ({plan.NewestRetained.VerifiedUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}).\n\n" +
+            "Each file is checked again immediately before deletion; any changed, moved or linked file stops the removal. Deleted backups cannot be recovered.";
+        if (ChoiceDialog.Show(Window.GetWindow(this), "Delete old backups?", message,
+                ("Cancel", false, true), ($"Delete {plan.Candidates.Count:N0} backup(s)", true, false)) != true)
+        {
+            BackupsText.Text = "Cancelled. No backup was deleted.";
+            return;
+        }
+        await RunAsync(() => store.ApplyBackupPrune(plan, CancellationToken.None), null, changesHistory: false);
     }
 
     private static string Mib(long bytes) => (bytes / 1048576d).ToString("N1", CultureInfo.CurrentCulture) + " MiB";
@@ -186,7 +275,8 @@ public partial class SnapshotManagerControl : UserControl
         if (_repository is not { } store) return;
         string backups = Path.Combine(Path.GetDirectoryName(store.DatabasePath)!, "backups");
         string message = "Compact the snapshot database now?\n\nStorageChronicle first writes a verified backup to\n" + backups +
-            "\nthen rewrites the database to release free pages. It needs free space for the backup and a full copy, " +
+            "\nthen rewrites the database to release free pages. The backup is kept as a full copy, so total disk use can grow even " +
+            "when the database shrinks; no existing backup is removed. It needs free space for the backup and a full rewrite, " +
             "and it refuses to start without it. Close other StorageChronicle windows first. Scans and comparisons wait until it finishes.";
         if (ChoiceDialog.Show(Window.GetWindow(this), "Compact database?", message, ("Cancel", false, true), ("Back up and compact", true, false)) != true)
             return;
@@ -277,7 +367,8 @@ public partial class SnapshotManagerControl : UserControl
                 ManagerStatusText.Text += $" Backup: {backup}";
         }
         catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or KeyNotFoundException or ArgumentException
-            or IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException or OperationCanceledException)
+            or IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException or OperationCanceledException
+            or PlatformNotSupportedException)
         {
             ManagerStatusText.Text = "Nothing was changed: " + ex.Message;
         }

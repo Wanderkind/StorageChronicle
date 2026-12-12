@@ -104,6 +104,49 @@ try {
     Check 'dependent report was removed' ($reports.Count -eq 0) "reports=$($reports.Count)"
     Check 'scanned files were not touched' (@(Get-ChildItem -LiteralPath $fixture).Count -eq 6)
 
+    # v0.2.1 task 1: backups are owned only through the catalog, and removal is a separate reviewed action.
+    $backups = Join-Path $sandbox 'backups'
+    $null = [IO.Directory]::CreateDirectory($backups)
+    $manual = Join-Path $backups 'snapshots-backup-20200101-000000-0123456789abcdef0123456789abcdef.db'
+    [IO.File]::WriteAllText($manual, 'a manual copy that only looks like a generated backup')
+    $manualHash = (Get-FileHash -LiteralPath $manual -Algorithm SHA256).Hash
+    $review = Find $window 'ReviewBackupsButton'
+    Check 'backup removal is off by default' (-not $review.Current.IsEnabled)
+    foreach ($run in 1..2) {
+        Invoke-Element (Find $window 'CompactButton')
+        Click-Dialog 'Back up and compact'
+        Check "compaction $run keeps older backups" (Wait-Text $managerStatus 'No older backup was removed') $managerStatus.Current.Name
+        Start-Sleep -Milliseconds 700
+    }
+    $files = @(Get-ChildItem -LiteralPath $backups -File)
+    Check 'compaction deleted no backup' ($files.Count -eq 3) "files=$($files.Count)"
+    Check 'manual look-alike unchanged after compaction' ((Get-FileHash -LiteralPath $manual -Algorithm SHA256).Hash -eq $manualHash)
+
+    $keep = Find $window 'BackupKeep'
+    $keep.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('1')
+    Invoke-Element (Find $window 'SaveBackupKeepButton')
+    Check 'keep count saved without deleting' (Wait-Text $managerStatus 'Nothing was deleted') $managerStatus.Current.Name
+    Start-Sleep -Milliseconds 700
+    Check 'saving a keep count deleted nothing' (@(Get-ChildItem -LiteralPath $backups -File).Count -eq 3)
+    Invoke-Element (Find $window 'ReviewBackupsButton')
+    Start-Sleep -Milliseconds 800
+    $focused = $A::FocusedElement
+    Check 'review dialog focuses Cancel' ($focused.Current.Name -eq 'Cancel') $focused.Current.Name
+    $main = $A::FromHandle($process.MainWindowHandle)
+    $dialog = $main.FindFirst($Tree::Children, [Windows.Automation.PropertyCondition]::new($A::NameProperty, 'Delete old backups?'))
+    $dialogMessage = if ($dialog) { $dialog.FindFirst($Tree::Descendants, [Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, [Windows.Automation.ControlType]::Text)).Current.Name } else { '' }
+    Check 'review lists exact files, total and newest recovery point' ($dialogMessage -match 'Delete 1 old backup' -and $dialogMessage -match 'Total:' -and $dialogMessage -match 'newest recovery point' -and $dialogMessage -notmatch [regex]::Escape((Split-Path -Leaf $manual))) $dialogMessage
+    Click-Dialog 'Cancel'
+    $backupsText = Find $window 'BackupsText'
+    Check 'cancel deletes nothing' ((Wait-Text $backupsText 'Cancelled') -and @(Get-ChildItem -LiteralPath $backups -File).Count -eq 3)
+    Invoke-Element (Find $window 'ReviewBackupsButton')
+    Click-Dialog 'Delete 1 backup(s)'
+    Check 'confirmed review deletes exactly one managed backup' (Wait-Text $managerStatus 'Deleted 1 of 1') $managerStatus.Current.Name
+    Start-Sleep -Milliseconds 700
+    $left = @(Get-ChildItem -LiteralPath $backups -File)
+    Check 'newest backup and manual copy remain' ($left.Count -eq 2 -and (Test-Path -LiteralPath $manual)) "files=$($left.Count)"
+    Check 'manual copy unchanged after review' ((Get-FileHash -LiteralPath $manual -Algorithm SHA256).Hash -eq $manualHash)
+
     $fileTab = FindName $window 'File changes'
     $fileTab.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
     Start-Sleep -Milliseconds 500

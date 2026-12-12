@@ -69,6 +69,21 @@
                     <TextBlock x:Name="StorageText" TextWrapping="Wrap"/>
                 </DockPanel>
             </GroupBox>
+            <GroupBox Header="Database backups" Padding="6" Margin="0,0,0,6">
+                <StackPanel>
+                    <WrapPanel>
+                        <TextBlock Text="When reviewing old backups, keep the newest" VerticalAlignment="Center"/>
+                        <TextBox x:Name="BackupKeep" Width="40" Margin="6,0,4,0" Padding="4,1" TextChanged="BackupKeep_Changed"
+                                 AutomationProperties.Name="Verified backups to keep"/>
+                        <TextBlock Text="verified backups (empty: off)" VerticalAlignment="Center"/>
+                        <Button x:Name="SaveBackupKeepButton" Content="Save" Padding="10,2" Margin="12,0,6,0" Click="SaveBackupKeep_Click"
+                                AutomationProperties.Name="Save backup keep count"/>
+                        <Button x:Name="ReviewBackupsButton" Content="Review old _backups…" Padding="10,2" Click="ReviewBackups_Click"
+                                Style="{DynamicResource DestructiveButton}"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="BackupsText" TextWrapping="Wrap" Margin="0,4,0,0" AutomationProperties.LiveSetting="Polite"/>
+                </StackPanel>
+            </GroupBox>
             <GroupBox Header="Automatic history retention (optional)" Padding="6">
                 <StackPanel>
                     <WrapPanel>

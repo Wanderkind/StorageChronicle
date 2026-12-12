@@ -77,6 +77,7 @@ public sealed partial class SqliteSnapshotRepository
             );
             """;
         command.ExecuteNonQuery();
+        EnsureBackupCatalogSchema(connection);
     }
 
     public void SetProtected(long snapshotId, bool isProtected)
@@ -347,6 +348,7 @@ public sealed partial class SqliteSnapshotRepository
     /// <summary>
     /// Writes a consistent copy with SQLite's online backup API, then verifies the copy's integrity,
     /// foreign keys and snapshot count. The live database file and its sidecars are never copied directly.
+    /// A verified copy is recorded in this database's backup catalog; nothing older is removed.
     /// </summary>
     public string BackupTo(string directory)
     {
@@ -380,13 +382,15 @@ public sealed partial class SqliteSnapshotRepository
             File.Delete(path);
             throw;
         }
+        RegisterBackup(path, DateTimeOffset.UtcNow);
         return path;
     }
 
     /// <summary>
     /// Compacts the database with VACUUM on a dedicated connection after a verified backup. It first
     /// checks the resolved path, that the folder is writable and that free space covers the backup and
-    /// a full rewrite. It never deletes anything to make room and refuses while other connections are busy.
+    /// a full rewrite. It never deletes anything to make room, never removes older backups and refuses
+    /// while other connections are busy. Old backups are pruned only by the separate reviewed action.
     /// </summary>
     public MaintenanceReport Compact(string backupDirectory, Func<string, long?> freeSpace, CancellationToken cancellationToken)
     {
@@ -439,20 +443,11 @@ public sealed partial class SqliteSnapshotRepository
         if (integrity.Count != 1 || integrity[0] != "ok" || ForeignKeyCheck().Count > 0)
             return new("Compact database", true, false, before, after, watch.Elapsed, backup,
                 "Compaction finished but the database failed its checks. Restore the verified backup.");
-        PruneBackups(backupDirectory, keep: 2);
+        long backupBytes = File.Exists(backup) ? new FileInfo(backup).Length : 0;
         return new("Compact database", true, true, before, after, watch.Elapsed, backup,
-            $"Compacted from {before.TotalBytes / 1048576d:N1} MiB to {after.TotalBytes / 1048576d:N1} MiB in {watch.Elapsed.TotalSeconds:N1} s. " +
-            "A verified backup was kept.");
-    }
-
-    private void PruneBackups(string directory, int keep)
-    {
-        string prefix = Path.GetFileNameWithoutExtension(DatabasePath) + "-backup-";
-        foreach (var old in new DirectoryInfo(directory).EnumerateFiles(prefix + "*.db")
-                     .OrderByDescending(file => file.CreationTimeUtc).Skip(keep))
-        {
-            try { old.Delete(); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-        }
+            $"Compacted the database from {before.TotalBytes / 1048576d:N1} MiB to {after.TotalBytes / 1048576d:N1} MiB in {watch.Elapsed.TotalSeconds:N1} s. " +
+            $"The verified backup ({backupBytes / 1048576d:N1} MiB) was kept, so the database and this backup together use " +
+            $"{(after.TotalBytes + backupBytes) / 1048576d:N1} MiB. No older backup was removed.");
     }
 
     private SqliteTransaction BeginImmediate(SqliteConnection connection) => connection.BeginTransaction(deferred: false);

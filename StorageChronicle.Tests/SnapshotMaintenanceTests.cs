@@ -324,6 +324,271 @@ public sealed class SnapshotMaintenanceTests : IDisposable
         Assert.Equal(sizes.PageCount, store.MeasureStorage().PageCount);
     }
 
+    /// <summary>
+    /// v0.2.1 task 1: a matching name never establishes ownership. Old files that look exactly like
+    /// generated backups, share the prefix or belong to another database survive repeated compaction.
+    /// </summary>
+    [Fact]
+    public void CompactionPreservesUntrackedBackups()
+    {
+        var (store, _, _, _) = Fixture();
+        string backups = Path.Combine(_root, "backups");
+        Directory.CreateDirectory(backups);
+        string[] names =
+        [
+            "maintenance-backup-20200101-000000-0123456789abcdef0123456789abcdef.db", // the precise generated format
+            "maintenance-backup-20200102-000000-fedcba9876543210fedcba9876543210.db",
+            "maintenance-backup-manual copy.db",                                      // same prefix
+            "other-backup-20200101-000000-00112233445566778899aabbccddeeff.db",       // another database
+        ];
+        var hashes = new Dictionary<string, string>();
+        for (int i = 0; i < names.Length; i++)
+        {
+            string path = Path.Combine(backups, names[i]);
+            File.WriteAllBytes(path, System.Text.Encoding.UTF8.GetBytes($"user data {i}"));
+            File.SetCreationTimeUtc(path, new DateTime(2020, 1, 1 + i, 0, 0, 0, DateTimeKind.Utc));
+            hashes[path] = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)));
+        }
+
+        for (int run = 0; run < 3; run++)
+            Assert.True(store.Compact(backups, _ => long.MaxValue, CancellationToken.None).Completed);
+
+        foreach (var (path, hash) in hashes)
+        {
+            Assert.True(File.Exists(path), $"{Path.GetFileName(path)} was deleted");
+            Assert.Equal(hash, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path))));
+        }
+        AssertHealthy(store);
+    }
+
+    private static string Hash(string path) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)));
+
+    [Fact]
+    public void BackupPruningIsOffByDefaultAndRejectsZeroOrInvalidCounts()
+    {
+        var (store, _, _, _) = Fixture();
+        string backups = Path.Combine(_root, "backups");
+        Assert.Null(store.ReadBackupKeepCount());
+        Assert.Throws<ArgumentOutOfRangeException>(() => store.SaveBackupKeepCount(0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => store.SaveBackupKeepCount(-1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => store.SaveBackupKeepCount(SqliteSnapshotRepository.MaximumBackupKeepCount + 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => store.PlanBackupPrune(backups, 0));
+        Assert.Null(store.ReadBackupKeepCount());
+
+        // A corrupt saved value reads as off rather than as a guess.
+        using (var connection = new SqliteConnection($"Data Source={Database};Pooling=False"))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "INSERT INTO maintenance_settings (key, value) VALUES ('backups.keep', 'zero');";
+            command.ExecuteNonQuery();
+        }
+        Assert.Null(store.ReadBackupKeepCount());
+        store.SaveBackupKeepCount(3);
+        Assert.Equal(3, store.ReadBackupKeepCount());
+        store.SaveBackupKeepCount(null);
+        Assert.Null(store.ReadBackupKeepCount());
+    }
+
+    [Fact]
+    public void ExplicitPruneDeletesOnlyReviewedCatalogedBackupsAndKeepsTheNewest()
+    {
+        var (store, _, _, _) = Fixture();
+        string backups = Path.Combine(_root, "backups");
+        var made = Enumerable.Range(0, 4).Select(_ => store.BackupTo(backups)).ToList();
+        string manual = Path.Combine(backups, "maintenance-backup-20200101-000000-0123456789abcdef0123456789abcdef.db");
+        File.Copy(made[0], manual);
+        string manualHash = Hash(manual);
+
+        Assert.Equal(4, store.ListManagedBackups(backups).Count);
+        var plan = store.PlanBackupPrune(backups, keep: 2);
+        Assert.Equal(made.Take(2).Select(path => path.ToUpperInvariant()), plan.Candidates.Select(item => item.Path.ToUpperInvariant())); // oldest first
+        Assert.Equal(made[3], plan.NewestRetained!.Path, ignoreCase: true);
+        Assert.Equal(plan.Candidates.Sum(item => item.SizeBytes), plan.TotalBytes);
+
+        // Reviewing alone deletes nothing; cancelling before applying deletes nothing.
+        Assert.All(made, path => Assert.True(File.Exists(path)));
+        using (var cancelled = new CancellationTokenSource())
+        {
+            cancelled.Cancel();
+            Assert.Throws<OperationCanceledException>(() => store.ApplyBackupPrune(plan, cancelled.Token));
+            Assert.All(made, path => Assert.True(File.Exists(path)));
+        }
+
+        var applied = store.ApplyBackupPrune(store.PlanBackupPrune(backups, keep: 2), CancellationToken.None);
+        Assert.True(applied.Completed, applied.Message);
+        Assert.False(File.Exists(made[0]));
+        Assert.False(File.Exists(made[1]));
+        Assert.True(File.Exists(made[2]));
+        Assert.True(File.Exists(made[3]));
+        Assert.Equal(manualHash, Hash(manual)); // a copy is never adopted, even byte-identical to a managed backup
+        Assert.Equal(2, store.ListManagedBackups(backups).Count);
+
+        // keep=1 still keeps the newest verified recovery point.
+        store.ApplyBackupPrune(store.PlanBackupPrune(backups, keep: 1), CancellationToken.None);
+        Assert.True(File.Exists(made[3]));
+        Assert.Empty(store.PlanBackupPrune(backups, keep: 1).Candidates);
+    }
+
+    [Fact]
+    public void PruneRefusesMovedReplacedLinkedOrChangedBackups()
+    {
+        var (store, _, _, _) = Fixture();
+        string backups = Path.Combine(_root, "backups");
+        var made = Enumerable.Range(0, 6).Select(_ => store.BackupTo(backups)).ToList();
+
+        // A second hard link makes the file unsafe to delete by name.
+        string link = Path.Combine(_root, "linked.db");
+        Assert.True(CreateHardLinkW(link, made[3], IntPtr.Zero));
+        // Moved away: missing, never followed.
+        string moved = Path.Combine(_root, "moved.db");
+        File.Move(made[0], moved);
+        // Replaced by another file with the same name.
+        File.Delete(made[1]);
+        File.WriteAllBytes(made[1], [1, 2, 3]);
+        string replacedHash = Hash(made[1]);
+        // Same identity and size, different contents.
+        var bytes = File.ReadAllBytes(made[2]);
+        using (var stream = new FileStream(made[2], FileMode.Open, FileAccess.Write))
+        {
+            stream.Position = bytes.Length - 1;
+            stream.WriteByte((byte)(bytes[^1] ^ 0xFF));
+        }
+        string rewrittenHash = Hash(made[2]);
+
+        var listed = store.ListManagedBackups(backups).ToDictionary(item => item.Path, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(BackupStatus.Missing, listed[made[0]].Status);
+        Assert.Equal(BackupStatus.Changed, listed[made[1]].Status);
+        Assert.Equal(BackupStatus.Unsafe, listed[made[3]].Status);
+
+        var plan = store.PlanBackupPrune(backups, keep: 1);
+        Assert.DoesNotContain(plan.Candidates, item => item.Path.Equals(made[0], StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(plan.Candidates, item => item.Path.Equals(made[1], StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(plan.Candidates, item => item.Path.Equals(made[2], StringComparison.OrdinalIgnoreCase)); // size and identity match
+        var report = store.ApplyBackupPrune(plan, CancellationToken.None);
+
+        // The fingerprint check through the delete handle stops the action at the rewritten file.
+        Assert.False(report.Completed);
+        Assert.Contains("contents changed", report.Message);
+        Assert.Equal(rewrittenHash, Hash(made[2]));
+        Assert.Equal(replacedHash, Hash(made[1]));
+        Assert.True(File.Exists(moved));
+        Assert.True(File.Exists(made[3]));
+        Assert.True(File.Exists(link));
+        Assert.True(File.Exists(made[4]));
+        Assert.True(File.Exists(made[5]));
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateHardLinkW(string fileName, string existingFileName, IntPtr security);
+
+    [Fact]
+    public void PruneNeverDeletesWhenTheNewestRecoveryPointNoLongerVerifies()
+    {
+        var (store, _, _, _) = Fixture();
+        string backups = Path.Combine(_root, "backups");
+        var made = Enumerable.Range(0, 3).Select(_ => store.BackupTo(backups)).ToList();
+        var plan = store.PlanBackupPrune(backups, keep: 1);
+        Assert.Equal(2, plan.Candidates.Count);
+
+        using (var stream = new FileStream(made[2], FileMode.Open, FileAccess.Write))
+        {
+            stream.Position = 100;
+            stream.WriteByte(0xEE);
+        }
+        Assert.Throws<InvalidOperationException>(() => store.ApplyBackupPrune(plan, CancellationToken.None));
+        Assert.All(made, path => Assert.True(File.Exists(path)));
+    }
+
+    [Fact]
+    public void DatabasesSharingABackupFolderNeverManageEachOthersBackups()
+    {
+        var (store, _, _, _) = Fixture();
+        string backups = Path.Combine(_root, "backups");
+        var other = new SqliteSnapshotRepository(Path.Combine(_root, "other.db"));
+        other.Save(Snap(Path.Combine(_root, "gamma"), 1, ("g", 1, "G")));
+        var mine = Enumerable.Range(0, 3).Select(_ => store.BackupTo(backups)).ToList();
+        var theirs = Enumerable.Range(0, 3).Select(_ => other.BackupTo(backups)).ToList();
+        Assert.NotEqual(store.DatabaseId, other.DatabaseId);
+
+        store.ApplyBackupPrune(store.PlanBackupPrune(backups, keep: 1), CancellationToken.None);
+        Assert.All(theirs, path => Assert.True(File.Exists(path)));
+        Assert.Equal(3, other.ListManagedBackups(backups).Count);
+        Assert.Single(store.ListManagedBackups(backups));
+    }
+
+    [Fact]
+    public void ACopiedDatabaseOrMissingCatalogManagesNothing()
+    {
+        var (store, _, _, _) = Fixture();
+        string backups = Path.Combine(_root, "backups");
+        var made = Enumerable.Range(0, 3).Select(_ => store.BackupTo(backups)).ToList();
+
+        // A copy carries the same identity and catalog but sits at another path: it owns nothing.
+        SqliteConnection.ClearAllPools();
+        string copyPath = Path.Combine(_root, "copy.db");
+        File.Copy(Database, copyPath);
+        var copy = new SqliteSnapshotRepository(copyPath);
+        Assert.Equal(store.DatabaseId, copy.DatabaseId);
+        Assert.Empty(copy.ListManagedBackups(backups));
+        Assert.Empty(copy.PlanBackupPrune(backups, keep: 1).Candidates);
+
+        // A plan reviewed before the catalog disappeared is refused.
+        var plan = store.PlanBackupPrune(backups, keep: 1);
+        Assert.Equal(2, plan.Candidates.Count);
+        using (var connection = new SqliteConnection($"Data Source={Database};Pooling=False"))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "DELETE FROM backup_catalog;";
+            command.ExecuteNonQuery();
+        }
+        Assert.Throws<InvalidOperationException>(() => store.ApplyBackupPrune(plan, CancellationToken.None));
+        Assert.Empty(store.ListManagedBackups(backups));
+        Assert.All(made, path => Assert.True(File.Exists(path)));
+    }
+
+    [Fact]
+    public void ACrashBeforeRegistrationOrAFailedBackupLeavesEverythingUnmanaged()
+    {
+        var (store, _, _, _) = Fixture();
+        string backups = Path.Combine(_root, "backups");
+        string earlier = store.BackupTo(backups);
+        store.BeforeBackupRegistration = _ => throw new IOException("simulated crash before the catalog write");
+        Assert.Throws<IOException>(() => store.BackupTo(backups));
+        store.BeforeBackupRegistration = null;
+        var files = Directory.GetFiles(backups);
+        Assert.Equal(2, files.Length); // the verified file of the "crashed" backup stays on disk
+        Assert.Single(store.ListManagedBackups(backups)); // but unmanaged
+
+        // A failed compaction never prunes anything.
+        var refused = store.Compact(backups, _ => 1024, CancellationToken.None);
+        Assert.False(refused.Completed);
+        Assert.Equal(files.Order(), Directory.GetFiles(backups).Order());
+        Assert.True(File.Exists(earlier));
+    }
+
+    [Fact]
+    public void CompactionKeepsEveryBackupAndAnyRetainedBackupRestores()
+    {
+        var (store, _, _, _) = Fixture();
+        string backups = Path.Combine(_root, "backups");
+        var reports = Enumerable.Range(0, 3).Select(_ => store.Compact(backups, _ => long.MaxValue, CancellationToken.None)).ToList();
+        Assert.All(reports, report => Assert.True(report.Completed, report.Message));
+        Assert.All(reports, report => Assert.Contains("No older backup was removed", report.Message));
+        Assert.Equal(3, Directory.GetFiles(backups).Length);
+        Assert.Equal(3, store.ListManagedBackups(backups).Count);
+
+        var expected = store.List().Select(snapshot => (snapshot.Id, snapshot.RootPath, snapshot.FileCount)).ToArray();
+        string fresh = Path.Combine(_root, "restored", "restored.db");
+        Directory.CreateDirectory(Path.GetDirectoryName(fresh)!);
+        File.Copy(reports[0].BackupPath!, fresh);
+        SqliteConnection.ClearAllPools();
+        var restored = new SqliteSnapshotRepository(fresh);
+        Assert.Equal(expected, restored.List().Select(snapshot => (snapshot.Id, snapshot.RootPath, snapshot.FileCount)).ToArray());
+        AssertHealthy(restored);
+    }
+
     private long CountRows(string table, string column, long id, string? database = null)
     {
         using var connection = new SqliteConnection($"Data Source={database ?? Database};Pooling=False");
