@@ -89,7 +89,7 @@ public sealed record CleanupPlan(
     CleanupSkip[] Skipped)
 {
     public const int CurrentSchema = 1;
-    public const string EngineVersion = "2.0.0";
+    public const string EngineVersion = "2.1.0";
 }
 
 public sealed record CleanupRequest(

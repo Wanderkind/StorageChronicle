@@ -3,9 +3,9 @@
 # This file never decides eligibility. Callers recompute eligibility with their own rules and
 # pass only the fresh, engine-computed entries here. A plan or request alone never authorizes a path.
 # DiskJanitor capability: cleanup-plan-v1
-# DiskJanitor engine version: 2.0.0
+# DiskJanitor engine version: 2.1.0
 
-$cleanupEngineVersion = '2.0.0'
+$cleanupEngineVersion = '2.1.0'
 $cleanupSchemaVersion = 1
 $cleanupEventPrefix = '@@DJ1 '
 $cleanupMaxEntries = 50000

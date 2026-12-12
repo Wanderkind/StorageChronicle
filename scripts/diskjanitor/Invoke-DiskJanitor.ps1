@@ -7,7 +7,7 @@
 # DiskJanitor capability: drive-controls-v3
 # DiskJanitor capability: cleanup-plan-v1
 # DiskJanitor capability: enrolled-drives-v1
-# DiskJanitor engine version: 2.0.0
+# DiskJanitor engine version: 2.1.0
 [CmdletBinding()]
 param([switch]$WhatIf, [switch]$Force, [switch]$Scheduled, [string]$TestRoot, [switch]$Manual,
     [string]$ExpectedThresholds, [string]$ExpectedPriorities, [string]$PreviewFolder,
