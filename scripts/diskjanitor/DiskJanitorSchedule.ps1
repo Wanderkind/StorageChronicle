@@ -141,6 +141,20 @@ function Read-DiskJanitorScheduleLast($Key, [string]$Drive) {
     if ($last -is [long] -and $last -gt 0 -and $last -le 2650467743999999999L) { [datetime]::FromFileTimeUtc($last) }
 }
 
+# The task discards console output, so dispatch problems are written to logs\dispatcher.log
+# (kept under 256 KiB). The engine's own history ignores this file.
+function Write-DispatchLog([string]$Message) {
+    try {
+        $logs = Join-Path $PSScriptRoot 'logs'
+        $item = Get-Item -LiteralPath $logs -Force -ErrorAction SilentlyContinue
+        if ($item -and (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) { return }
+        $null = [IO.Directory]::CreateDirectory($logs)
+        $path = Join-Path $logs 'dispatcher.log'
+        if ([IO.File]::Exists($path) -and (Get-Item -LiteralPath $path).Length -gt 256KB) { [IO.File]::Delete($path) }
+        Add-Content -LiteralPath $path -Value ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'), $Message) -Encoding UTF8
+    } catch { }
+}
+
 if ($Dispatch -or $Status) {
     $ErrorActionPreference = 'Stop'
     $registry = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\StorageChronicle\DiskJanitor', [bool]$Dispatch)
@@ -169,15 +183,19 @@ if ($Dispatch -or $Status) {
         $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         $mutex = [Threading.Mutex]::new($false, ('Global\DiskJanitor-' + $sid))
         try { $entered = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $entered = $true }
-        if (-not $entered) { return }
+        if (-not $entered) { Write-DispatchLog 'Skipped this poll: another DiskJanitor session is running.'; return }
         $engine = Get-Item -LiteralPath (Join-Path $PSScriptRoot 'Invoke-DiskJanitor.ps1') -Force
         if ($engine.PSIsContainer -or ($engine.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw 'DiskJanitor requires a regular engine file.'
         }
-        $null = Invoke-DiskJanitorDispatch $registry { [datetime]::UtcNow } { $signIn } {
+        $ran = Invoke-DiskJanitorDispatch $registry { [datetime]::UtcNow } { $signIn } {
             param($Drive)
             & $engine.FullName -Scheduled -ScheduledDrive $Drive
         }
+        if ($ran.Count) { Write-DispatchLog "Checked: $($ran -join ', ')." }
+    } catch {
+        if ($Dispatch) { Write-DispatchLog "Dispatch failed: $($_.Exception.Message) $($_.InvocationInfo.PositionMessage)" }
+        throw
     } finally {
         if ($entered) { $mutex.ReleaseMutex() }
         if ($mutex) { $mutex.Dispose() }
