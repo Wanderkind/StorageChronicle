@@ -24,6 +24,41 @@ public sealed class CleanupLifecycleTests
         Assert.Equal(CleanupStatus.Cancelled, result.Result!.Status);
     }
 
+    [Fact]
+    public void AStopOnAChangedReviewedFileIsReadAsReviewRequired()
+    {
+        var stopped = CleanupEventStream.Parse("""@@DJ1 {"v":1,"run":"r1","type":"result","result":{"schemaVersion":1,"runId":"r1","drive":"System","source":"Manual","status":"Partial","selectedCount":3,"selectedBytes":30,"removedCount":1,"removedBytes":10,"skippedCount":0,"startedUtc":"2026-12-12T01:00:00Z","reviewRequired":true,"unattemptedCount":1,"offendingEntry":{"id":"e1","path":"C:\\fixture\\B.tmp","ruleId":"old-temp","code":"identity-changed","message":"file replaced since review"}}}""").Result!;
+        Assert.Equal(CleanupStatus.Partial, stopped.Status);
+        Assert.True(stopped.ReviewRequired);
+        Assert.Equal(1, stopped.UnattemptedCount);
+        Assert.Equal(("e1", "identity-changed"), (stopped.OffendingEntry!.Id, stopped.OffendingEntry.Code));
+        Assert.Equal(CleanupStatus.Partial, CleanupOutcome.Evaluate("r1", "System", 0, stopped, [], Start, Start).Status);
+
+        // Older records without the new fields still read, as not requiring review.
+        var older = CleanupEventStream.Parse("""@@DJ1 {"v":1,"run":"r1","type":"result","result":{"schemaVersion":1,"runId":"r1","drive":"System","source":"Manual","status":"Partial","selectedCount":3,"selectedBytes":30,"removedCount":1,"removedBytes":10,"skippedCount":1,"startedUtc":"2026-12-12T01:00:00Z"}}""").Result!;
+        Assert.False(older.ReviewRequired);
+        Assert.Null(older.OffendingEntry);
+        Assert.Null(older.UnattemptedCount);
+    }
+
+    [Fact]
+    public void AFailedFinalMeasurementLeavesTheChangeUnknownAndKeepsRealDeltas()
+    {
+        var unknown = CleanupEventStream.Parse("""@@DJ1 {"v":1,"run":"r1","type":"result","result":{"schemaVersion":1,"runId":"r1","drive":"System","source":"Manual","mode":"AllSelected","status":"SelectionCompleted","selectedCount":2,"selectedBytes":200,"removedCount":2,"removedBytes":200,"skippedCount":0,"freeBeforeBytes":5000,"freeAfterBytes":null,"lastObservedFreeBytes":5100,"measurementWarning":"Final free space unavailable (fixture). The measured change is unknown.","startedUtc":"2026-12-12T01:00:00Z"}}""").Result!;
+        Assert.Null(unknown.FreeAfterBytes);
+        Assert.Null(unknown.MeasuredFreeChangeBytes); // never the stale 5100 - 5000
+        Assert.Equal(5100, unknown.LastObservedFreeBytes);
+        Assert.Equal((2, 200L), (unknown.RemovedCount, unknown.RemovedBytes));
+        Assert.Contains("unavailable", unknown.MeasurementWarning);
+
+        // Real measurements keep zero and negative deltas visible.
+        var zero = Result(CleanupStatus.SelectionCompleted) with { FreeBeforeBytes = 0, FreeAfterBytes = 0 };
+        Assert.Equal(0, zero.MeasuredFreeChangeBytes);
+        var negative = Result(CleanupStatus.SelectionCompleted) with { FreeBeforeBytes = 1000, FreeAfterBytes = 900 };
+        Assert.Equal(-100, negative.MeasuredFreeChangeBytes);
+        Assert.Null(negative.MeasurementWarning); // older records have no warning
+    }
+
     [Theory]
     [InlineData("@@DJ1 {")]
     [InlineData("@@DJ1 {\"v\":2,\"run\":\"r1\",\"type\":\"progress\"}")]

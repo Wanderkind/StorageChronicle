@@ -40,6 +40,12 @@ public sealed record RetentionPolicy(bool Enabled, int MaxAgeDays, int MinimumPe
     }
 }
 
+/// <summary>The saved retention policy together with its revision, read in one place.</summary>
+public sealed record RetentionAuthorization(RetentionPolicy Policy, long Revision);
+
+/// <summary>The outcome of saving retention settings, including when automatic retention last committed.</summary>
+public sealed record RetentionSaveResult(long Revision, DateTimeOffset? LastAutomaticRemovalUtc);
+
 /// <summary>Physical database usage. Deleting rows frees pages for reuse without shrinking the file.</summary>
 public sealed record DatabaseStorage(long DatabaseBytes, long WalBytes, long JournalBytes, long PageSize, long PageCount, long FreePages)
 {
@@ -63,6 +69,13 @@ public sealed partial class SqliteSnapshotRepository
     /// <summary>Seconds to wait for another connection's lock before reporting the database as busy.</summary>
     public int BusyTimeoutSeconds { get; set; } = 30;
 
+    /// <summary>Test hook: runs after automatic retention planned and before it starts removing.</summary>
+    internal Action? AfterRetentionPlanned { get; set; }
+
+    /// <summary>Test hooks for storage faults: configure the backup destination or the VACUUM connection.</summary>
+    internal Action<SqliteConnection>? ConfigureBackupDestination { get; set; }
+    internal Action<SqliteConnection>? ConfigureVacuumConnection { get; set; }
+
     private static void EnsureMaintenanceSchema(SqliteConnection connection)
     {
         using var command = connection.CreateCommand();
@@ -77,6 +90,7 @@ public sealed partial class SqliteSnapshotRepository
             );
             """;
         command.ExecuteNonQuery();
+        EnsureBackupCatalogSchema(connection);
     }
 
     public void SetProtected(long snapshotId, bool isProtected)
@@ -187,13 +201,7 @@ public sealed partial class SqliteSnapshotRepository
             var current = BuildRemovalPlan(connection, transaction, plan.SnapshotIds.ToArray());
             if (current.Revision != plan.Revision)
                 throw new InvalidOperationException("The selected snapshots or their reports changed. Review the removal again.");
-            DeleteComparisons(connection, transaction, current.DependentComparisonIds, cancellationToken);
-            string ids = IdList(current.SnapshotIds);
-            DeleteBatches(connection, transaction, "snapshot_issues", $"snapshot_id IN ({ids})", cancellationToken);
-            DeleteBatches(connection, transaction, "snapshot_files", $"snapshot_id IN ({ids})", cancellationToken);
-            Execute(connection, transaction, $"DELETE FROM snapshot_protection WHERE snapshot_id IN ({ids});");
-            Execute(connection, transaction, $"DELETE FROM snapshots WHERE id IN ({ids});");
-            RequireNoForeignKeyViolations(connection, transaction);
+            RemoveSnapshots(connection, transaction, current, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             transaction.Commit();
         }
@@ -203,10 +211,32 @@ public sealed partial class SqliteSnapshotRepository
             "from stored history. Scanned files were not touched. Freed database pages are reused; compact to shrink the file.");
     }
 
-    public RetentionPolicy ReadRetentionPolicy()
+    /// <summary>Deletes a rechecked plan inside the caller's write transaction; the caller commits.</summary>
+    private static void RemoveSnapshots(SqliteConnection connection, SqliteTransaction transaction, SnapshotRemovalPlan current,
+        CancellationToken cancellationToken)
+    {
+        DeleteComparisons(connection, transaction, current.DependentComparisonIds, cancellationToken);
+        string ids = IdList(current.SnapshotIds);
+        DeleteBatches(connection, transaction, "snapshot_issues", $"snapshot_id IN ({ids})", cancellationToken);
+        DeleteBatches(connection, transaction, "snapshot_files", $"snapshot_id IN ({ids})", cancellationToken);
+        Execute(connection, transaction, $"DELETE FROM snapshot_protection WHERE snapshot_id IN ({ids});");
+        Execute(connection, transaction, $"DELETE FROM snapshots WHERE id IN ({ids});");
+        RequireNoForeignKeyViolations(connection, transaction);
+    }
+
+    public RetentionPolicy ReadRetentionPolicy() => ReadRetentionAuthorization().Policy;
+
+    /// <summary>The saved policy and its revision. Missing, corrupt or invalid settings read as disabled.</summary>
+    public RetentionAuthorization ReadRetentionAuthorization()
     {
         using var connection = Open();
+        return ReadRetentionAuthorization(connection, null);
+    }
+
+    private static RetentionAuthorization ReadRetentionAuthorization(SqliteConnection connection, SqliteTransaction? transaction)
+    {
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = "SELECT key, value FROM maintenance_settings WHERE key LIKE 'retention.%';";
         using var reader = command.ExecuteReader();
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -215,30 +245,49 @@ public sealed partial class SqliteSnapshotRepository
         var fallback = RetentionPolicy.ConservativeDefault;
         int Read(string key, int value) => values.TryGetValue(key, out var text) &&
             int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int parsed) ? parsed : value;
+        long revision = 0;
+        bool corruptRevision = values.TryGetValue(RetentionRevisionKey, out var revisionText) &&
+            !long.TryParse(revisionText, NumberStyles.None, CultureInfo.InvariantCulture, out revision);
         var policy = new RetentionPolicy(values.TryGetValue("retention.enabled", out var enabled) && enabled == "1",
             Read("retention.maxAgeDays", fallback.MaxAgeDays), Read("retention.minimumPerRoot", fallback.MinimumPerRoot));
         try { policy.Validate(); }
-        catch (ArgumentException) { return fallback; } // An unreadable policy never enables deletion.
-        return policy;
+        catch (ArgumentException) { return new(fallback, revision); } // An unreadable policy never enables deletion.
+        return corruptRevision ? new(policy with { Enabled = false }, -1) : new(policy, revision);
     }
 
-    public void SaveRetentionPolicy(RetentionPolicy policy)
+    private const string RetentionRevisionKey = "retention.revision";
+    private const string RetentionAppliedKey = "retention.lastAppliedUtc";
+
+    /// <summary>
+    /// Saves the policy and increments its revision in one write transaction, so every save, even with the
+    /// same values, invalidates an automatic plan made earlier. A save that commits before automatic
+    /// retention starts its removal wins; one that waits for a removal already committing reports when that
+    /// removal committed, which this save does not undo.
+    /// </summary>
+    public RetentionSaveResult SaveRetentionPolicy(RetentionPolicy policy)
     {
         policy.Validate();
         using var connection = Open();
-        using var transaction = connection.BeginTransaction();
+        using var transaction = BeginImmediate(connection);
+        long revision = Math.Max(0, ReadRetentionAuthorization(connection, transaction).Revision) + 1;
         foreach (var (key, value) in new[] { ("retention.enabled", policy.Enabled ? "1" : "0"),
                      ("retention.maxAgeDays", policy.MaxAgeDays.ToString(CultureInfo.InvariantCulture)),
-                     ("retention.minimumPerRoot", policy.MinimumPerRoot.ToString(CultureInfo.InvariantCulture)) })
-        {
-            using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = "INSERT INTO maintenance_settings (key, value) VALUES ($k, $v) ON CONFLICT(key) DO UPDATE SET value=excluded.value;";
-            command.Parameters.AddWithValue("$k", key);
-            command.Parameters.AddWithValue("$v", value);
-            command.ExecuteNonQuery();
-        }
+                     ("retention.minimumPerRoot", policy.MinimumPerRoot.ToString(CultureInfo.InvariantCulture)),
+                     (RetentionRevisionKey, revision.ToString(CultureInfo.InvariantCulture)) })
+            WriteSetting(connection, transaction, key, value);
+        string? applied = ReadSetting(connection, transaction, RetentionAppliedKey);
         transaction.Commit();
+        return new(revision, applied is null ? null : Parse(applied));
+    }
+
+    private static void WriteSetting(SqliteConnection connection, SqliteTransaction transaction, string key, string value)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "INSERT INTO maintenance_settings (key, value) VALUES ($k, $v) ON CONFLICT(key) DO UPDATE SET value=excluded.value;";
+        command.Parameters.AddWithValue("$k", key);
+        command.Parameters.AddWithValue("$v", value);
+        command.ExecuteNonQuery();
     }
 
     /// <summary>Previews what a retention policy would remove now, whether or not it is enabled.</summary>
@@ -248,6 +297,13 @@ public sealed partial class SqliteSnapshotRepository
         var cutoff = nowUtc.ToUniversalTime().AddDays(-policy.MaxAgeDays);
         using var connection = Open();
         using var transaction = connection.BeginTransaction();
+        return PlanRetention(connection, transaction, policy, cutoff);
+    }
+
+    /// <summary>Retention candidates at a fixed cutoff: per-root minimums and protection always kept.</summary>
+    private static SnapshotRemovalPlan PlanRetention(SqliteConnection connection, SqliteTransaction transaction, RetentionPolicy policy,
+        DateTimeOffset cutoff)
+    {
         var rows = ReadManagerRows(connection, transaction, null);
         var candidates = rows
             .GroupBy(row => row.RootPath, PathComparer.Instance)
@@ -261,18 +317,55 @@ public sealed partial class SqliteSnapshotRepository
     }
 
     /// <summary>
-    /// Applies the saved retention policy after a successful snapshot save, outside the save's
-    /// transaction. Returns null when retention is disabled or there is nothing to remove.
+    /// Applies the saved retention policy after a successful snapshot save, outside the save's transaction.
+    /// The plan is bound to the policy, its revision, the cutoff and the exact candidates. Under one
+    /// immediate write transaction the policy and revision are read again, eligibility is recomputed at the
+    /// same cutoff with per-root minimums, protection and dependencies, and only the unchanged reviewed set
+    /// is removed. A disabled, missing, corrupt or changed policy, or any change in history, skips this
+    /// cycle and says why; a pending plan is never expanded. Returns null when retention is disabled.
     /// </summary>
     public MaintenanceReport? ApplyRetentionAfterSave(DateTimeOffset nowUtc, CancellationToken cancellationToken = default)
     {
-        var policy = ReadRetentionPolicy();
-        if (!policy.Enabled)
+        var watch = Stopwatch.StartNew();
+        var authorization = ReadRetentionAuthorization();
+        if (!authorization.Policy.Enabled)
             return null;
-        var plan = PlanRetention(policy, nowUtc);
+        var cutoff = nowUtc.ToUniversalTime().AddDays(-authorization.Policy.MaxAgeDays);
+        SnapshotRemovalPlan plan;
+        using (var connection = Open())
+        using (var transaction = connection.BeginTransaction())
+            plan = PlanRetention(connection, transaction, authorization.Policy, cutoff);
+        AfterRetentionPlanned?.Invoke();
         if (plan.SnapshotIds.Count == 0)
             return new("Retention", false, true, MeasureStorage(), MeasureStorage(), TimeSpan.Zero, null, "Retention found nothing to remove.");
-        return ApplySnapshotRemoval(plan, cancellationToken) with { Action = "Retention" };
+
+        var before = MeasureStorage();
+        MaintenanceReport Skip(string reason) =>
+            new("Retention", false, true, before, before, watch.Elapsed, null, "Automatic retention removed nothing this time: " + reason);
+        try
+        {
+            using var connection = Open();
+            using var transaction = BeginImmediate(connection);
+            var current = ReadRetentionAuthorization(connection, transaction);
+            if (!current.Policy.Enabled)
+                return Skip("it was turned off before removal started.");
+            if (current.Revision != authorization.Revision || current.Policy != authorization.Policy)
+                return Skip("the retention settings changed after it planned. It runs again after the next scan.");
+            var recheck = PlanRetention(connection, transaction, current.Policy, cutoff);
+            if (!recheck.SnapshotIds.SequenceEqual(plan.SnapshotIds) || recheck.Revision != plan.Revision)
+                return Skip("snapshot history, protection or reports changed after it planned. It runs again after the next scan.");
+            RemoveSnapshots(connection, transaction, recheck, cancellationToken);
+            WriteSetting(connection, transaction, RetentionAppliedKey, Stamp(DateTimeOffset.UtcNow));
+            cancellationToken.ThrowIfCancellationRequested();
+            transaction.Commit();
+        }
+        catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
+        {
+            return Skip("the database was busy. Nothing was changed; it runs again after the next scan.");
+        }
+        return new("Retention", true, true, before, MeasureStorage(), watch.Elapsed, null,
+            $"Automatic retention removed {plan.SnapshotIds.Count:N0} snapshot(s) and {plan.DependentComparisonIds.Count:N0} dependent comparison report(s) " +
+            "from stored history. Scanned files were not touched.");
     }
 
     public ComparisonCachePlan PlanComparisonCachePrune(DateTimeOffset? createdBeforeUtc, IEnumerable<long>? comparisonIds)
@@ -347,18 +440,28 @@ public sealed partial class SqliteSnapshotRepository
     /// <summary>
     /// Writes a consistent copy with SQLite's online backup API, then verifies the copy's integrity,
     /// foreign keys and snapshot count. The live database file and its sidecars are never copied directly.
+    /// A verified copy is recorded in this database's backup catalog; nothing older is removed.
     /// </summary>
     public string BackupTo(string directory)
     {
         Directory.CreateDirectory(directory);
         string path = Path.Combine(directory, $"{Path.GetFileNameWithoutExtension(DatabasePath)}-backup-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.db");
         long snapshots;
-        using (var source = Open())
-        using (var destination = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false }.ToString()))
+        try
         {
+            using var source = Open();
+            using var destination = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false }.ToString());
             destination.Open();
+            ConfigureBackupDestination?.Invoke(destination);
             snapshots = Scalar(source, "SELECT count(*) FROM snapshots;");
             source.BackupDatabase(destination);
+        }
+        catch
+        {
+            // A write that fails part-way (for example a full disk) never leaves a partial file behind.
+            SqliteConnection.ClearAllPools();
+            try { File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            throw;
         }
         try
         {
@@ -380,13 +483,15 @@ public sealed partial class SqliteSnapshotRepository
             File.Delete(path);
             throw;
         }
+        RegisterBackup(path, DateTimeOffset.UtcNow);
         return path;
     }
 
     /// <summary>
     /// Compacts the database with VACUUM on a dedicated connection after a verified backup. It first
     /// checks the resolved path, that the folder is writable and that free space covers the backup and
-    /// a full rewrite. It never deletes anything to make room and refuses while other connections are busy.
+    /// a full rewrite. It never deletes anything to make room, never removes older backups and refuses
+    /// while other connections are busy. Old backups are pruned only by the separate reviewed action.
     /// </summary>
     public MaintenanceReport Compact(string backupDirectory, Func<string, long?> freeSpace, CancellationToken cancellationToken)
     {
@@ -427,6 +532,7 @@ public sealed partial class SqliteSnapshotRepository
         try
         {
             using var connection = Open();
+            ConfigureVacuumConnection?.Invoke(connection);
             Execute(connection, null, "VACUUM;");
         }
         catch (SqliteException ex)
@@ -439,20 +545,11 @@ public sealed partial class SqliteSnapshotRepository
         if (integrity.Count != 1 || integrity[0] != "ok" || ForeignKeyCheck().Count > 0)
             return new("Compact database", true, false, before, after, watch.Elapsed, backup,
                 "Compaction finished but the database failed its checks. Restore the verified backup.");
-        PruneBackups(backupDirectory, keep: 2);
+        long backupBytes = File.Exists(backup) ? new FileInfo(backup).Length : 0;
         return new("Compact database", true, true, before, after, watch.Elapsed, backup,
-            $"Compacted from {before.TotalBytes / 1048576d:N1} MiB to {after.TotalBytes / 1048576d:N1} MiB in {watch.Elapsed.TotalSeconds:N1} s. " +
-            "A verified backup was kept.");
-    }
-
-    private void PruneBackups(string directory, int keep)
-    {
-        string prefix = Path.GetFileNameWithoutExtension(DatabasePath) + "-backup-";
-        foreach (var old in new DirectoryInfo(directory).EnumerateFiles(prefix + "*.db")
-                     .OrderByDescending(file => file.CreationTimeUtc).Skip(keep))
-        {
-            try { old.Delete(); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-        }
+            $"Compacted the database from {before.TotalBytes / 1048576d:N1} MiB to {after.TotalBytes / 1048576d:N1} MiB in {watch.Elapsed.TotalSeconds:N1} s. " +
+            $"The verified backup ({backupBytes / 1048576d:N1} MiB) was kept, so the database and this backup together use " +
+            $"{(after.TotalBytes + backupBytes) / 1048576d:N1} MiB. No older backup was removed.");
     }
 
     private SqliteTransaction BeginImmediate(SqliteConnection connection) => connection.BeginTransaction(deferred: false);

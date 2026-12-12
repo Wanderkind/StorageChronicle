@@ -8,6 +8,37 @@ function ConvertFrom-DiskJanitorSchedule([string]$Value) {
     @{ Enabled = $Matches[1] -eq '1'; Minutes = [int]$Matches[2] }
 }
 
+# --- Side-effect-free policy decisions, shared with Invoke-DiskJanitor.ps1 ------------------------
+
+# Scheduled band. At or above the preventive trigger nothing runs; from the urgent trigger (inclusive) up
+# to the preventive trigger cleanup waits for AC power and idle time; below the urgent trigger it runs at
+# once. Equal triggers leave no preventive band. Mirrors ScheduledPolicy.Band in StorageChronicle.Core.
+function Get-DiskJanitorBand([long]$Free, [long]$Urgent, [long]$Preventive) {
+    if ($Free -ge $Preventive) { return 'AboveTrigger' }
+    if ($Free -ge $Urgent) { return 'Preventive' }
+    return 'Urgent'
+}
+
+# Preventive cleanup needs AC power and at least 10 minutes of verified idle time. Unknown power or idle
+# state defers; an idle counter that wrapped is not trusted.
+function Get-PowerDeferralReason([bool]$PowerKnown, [int]$AcLine, [bool]$IdleKnown, [uint32]$IdleMilliseconds) {
+    if (-not $PowerKnown -or $AcLine -eq 255) { return 'AC power status unavailable' }
+    if ($AcLine -ne 1) { return 'running on battery' }
+    if (-not $IdleKnown) { return 'keyboard and mouse idle time unavailable' }
+    if ($IdleMilliseconds -gt [int]::MaxValue -or $IdleMilliseconds -lt 600000) {
+        return 'interactive session has less than 10 minutes of verified idle time'
+    }
+}
+
+# Cache steps wait 24 hours after they last removed something, or 1 hour below the urgent threshold.
+# The boundary itself is no longer cooling down.
+function Get-CooldownReason([string]$LastRun, [DateTimeOffset]$Now, [long]$Available, [long]$UrgentThreshold) {
+    if (-not $LastRun) { return }
+    $hours = if ($Available -lt $UrgentThreshold) { 1 } else { 24 }
+    $next = [DateTimeOffset]::Parse($LastRun, [Globalization.CultureInfo]::InvariantCulture).AddHours($hours)
+    if ($next -gt $Now) { return "$hours-hour cooldown until $($next.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz'))" }
+}
+
 function Test-DiskJanitorInterval([datetime]$Now, $Schedule, $Last) {
     $Schedule.Enabled -and ($null -eq $Last -or ($Now - $Last).TotalSeconds -ge ($Schedule.Minutes * 60 - 5))
 }
@@ -32,37 +63,203 @@ function Get-DiskJanitorDriveKeys($Key) {
     return ,$keys
 }
 
+# Per-drive dispatch state, kept apart from the schedule anchor that Save schedule writes:
+#   <Drive>LastAutomaticCheck   QWord  timing anchor: settings save, or an attempt that observed normal cadence
+#   <Drive>LastAttempt          QWord  when the last dispatch attempt started (written before it runs)
+#   <Drive>LastAttemptId        String unique ID of that attempt
+#   <Drive>LastSuccessfulCheck  QWord  when the last check completed successfully (never inferred)
+#   <Drive>LastOutcome          String outcome: reason (bounded)
+#   <Drive>NextRetry            QWord  bounded retry after a transient failure, absent otherwise
+#   <Drive>RetryCount           DWord  retries used in the current failure streak
+$DiskJanitorRetryMinutes = @(5, 15)
+
+function Read-DiskJanitorFileTime($Key, [string]$Name) {
+    $value = $Key.GetValue($Name, $null)
+    if ($value -is [long] -and $value -gt 0 -and $value -le 2650467743999999999L) { [datetime]::FromFileTimeUtc($value) }
+}
+
+# The attempt that last started also anchors timing, so a crash mid-check never repeats on every poll.
+function Get-DiskJanitorTimingAnchor($Key, [string]$Drive) {
+    $anchor = Read-DiskJanitorScheduleLast $Key $Drive
+    $attempt = Read-DiskJanitorFileTime $Key "${Drive}LastAttempt"
+    if ($attempt -and (-not $anchor -or $attempt -gt $anchor)) { return $attempt }
+    return $anchor
+}
+
+# Regular or retry due. A retry exists only for an enabled drive.
+function Get-DiskJanitorDispatchReason([datetime]$SignIn, [datetime]$Now, $Schedule, $Key, [string]$Drive) {
+    if (-not $Schedule.Enabled) { return $null }
+    if (Test-DiskJanitorDue $SignIn $Now $Schedule (Get-DiskJanitorTimingAnchor $Key $Drive)) { return 'Regular' }
+    $retry = Read-DiskJanitorFileTime $Key "${Drive}NextRetry"
+    if ($retry -and $Now -ge $retry) { return 'Retry' }
+    return $null
+}
+
 <#
-One poll of the scheduled task. Each due drive gets its checkpoint before its check runs, so a slow
-or failing check never repeats in the same poll, and drives never write each other's values.
-$Registry needs GetValue(name, default), SetValue(name, value, kind) and GetValueNames().
+Install and upgrade: records a missing System or Data schedule as off ('0:30'). Explicit values,
+enabled or not and valid or not, are never changed; enrolled drives already default to off; and a
+registered or enabled task grants nothing by itself. Returns the names that were written.
+#>
+function Initialize-DiskJanitorScheduleDefaults($Key) {
+    $written = [Collections.Generic.List[string]]::new()
+    foreach ($drive in 'System', 'Data') {
+        $name = "${drive}Schedule"
+        if ($null -eq $Key.GetValue($name, $null)) {
+            $Key.SetValue($name, '0:30', [Microsoft.Win32.RegistryValueKind]::String)
+            $written.Add($name)
+        }
+    }
+    return ,$written
+}
+
+# Cheap pre-check without the sign-in time: could any drive be due now?
+function Test-DiskJanitorAnyPollWork($Key, [datetime]$Now, $Drives) {
+    foreach ($drive in $Drives) {
+        $schedule = Read-DiskJanitorSchedule $Key $drive
+        if (-not $schedule.Enabled) { continue }
+        if (Test-DiskJanitorInterval $Now $schedule (Get-DiskJanitorTimingAnchor $Key $drive)) { return $true }
+        $retry = Read-DiskJanitorFileTime $Key "${drive}NextRetry"
+        if ($retry -and $Now -ge $retry) { return $true }
+    }
+    return $false
+}
+
+function Clear-DiskJanitorRetry($Key, [string]$Drive) {
+    foreach ($name in "${Drive}NextRetry", "${Drive}RetryCount") {
+        if ($null -ne $Key.GetValue($name, $null)) { $Key.DeleteValue($name, $false) }
+    }
+}
+
+# A retry belongs to an enabled schedule only. Turning a drive off discards it, so turning it on again
+# never inherits an old retry.
+function Clear-DisabledDiskJanitorRetries($Key, $Drives) {
+    foreach ($drive in $Drives) {
+        if (-not (Read-DiskJanitorSchedule $Key $drive).Enabled) { Clear-DiskJanitorRetry $Key $drive }
+    }
+}
+
+# Only a clearly transient problem before any deletion may be retried: a locked or briefly unavailable
+# file, a timeout or a Windows API failure. Settings, permission and unknown errors are never replayed.
+function Test-DiskJanitorTransient($Exception) {
+    $base = if ($Exception) { $Exception.GetBaseException() } else { $null }
+    if (-not $base) { return $false }
+    if ($base -is [IO.FileNotFoundException] -or $base -is [IO.DirectoryNotFoundException] -or $base -is [UnauthorizedAccessException]) { return $false }
+    return ($base -is [IO.IOException] -or $base -is [TimeoutException] -or $base -is [ComponentModel.Win32Exception])
+}
+
+<#
+Turns what one drive's check returned (or threw) into a typed outcome. Success is never inferred from
+the absence of an exception: the engine must report a terminal outcome. Kind is Success, Deferred
+(policy deferral, normal cadence), Retry (transient, before any deletion) or Failure.
+#>
+function Get-DiskJanitorCheckOutcome($Result, $Exception, [int]$ExitCode) {
+    $deleted = $Result -is [Collections.IDictionary] -and $Result['deleted'] -eq $true
+    if ($Exception) {
+        $retry = (-not $deleted) -and (Test-DiskJanitorTransient $Exception)
+        return @{ Outcome = 'Failed'; Kind = $(if ($retry) { 'Retry' } else { 'Failure' }); Deleted = $deleted
+            Reason = $Exception.GetBaseException().Message }
+    }
+    if ($ExitCode) { return @{ Outcome = 'Failed'; Kind = 'Failure'; Deleted = $deleted; Reason = "The check exited with code $ExitCode." } }
+    $outcome = if ($Result -is [Collections.IDictionary]) { [string]$Result['outcome'] } else { '' }
+    $reason = if ($Result -is [Collections.IDictionary]) { [string]$Result['reason'] } else { '' }
+    switch -CaseSensitive ($outcome) {
+        'NoAction' { return @{ Outcome = 'NoAction'; Kind = 'Success'; Deleted = $deleted; Reason = $reason } }
+        'Cleaned' { return @{ Outcome = 'Cleaned'; Kind = 'Success'; Deleted = $deleted; Reason = $reason } }
+        'Deferred' { return @{ Outcome = 'Deferred'; Kind = 'Deferred'; Deleted = $deleted; Reason = $reason } }
+        'Partial' { return @{ Outcome = 'Partial'; Kind = 'Failure'; Deleted = $deleted; Reason = $reason } }
+        'Failed' { return @{ Outcome = 'Failed'; Kind = 'Failure'; Deleted = $deleted; Reason = $reason } }
+        default { return @{ Outcome = 'Unknown'; Kind = 'Failure'; Deleted = $deleted; Reason = 'The check ended without reporting an outcome. It is not counted as successful.' } }
+    }
+}
+
+# Keeps reasons short and free of the profile path.
+function Protect-DispatchText([string]$Text) {
+    if (-not $Text) { return '' }
+    $profile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+    if ($profile) { $Text = $Text.Replace($profile, '%USERPROFILE%') }
+    $Text = ($Text -replace '\s+', ' ').Trim()
+    if ($Text.Length -gt 300) { $Text = $Text.Substring(0, 300) + '...' }
+    return $Text
+}
+
+<#
+One poll of the scheduled task. For each due drive the attempt is recorded before its check runs, so a
+slow, failing or crashed check never repeats in the same poll or on every poll after a restart. The
+check's result decides what is stored: a successful check, a policy deferral, a bounded retry for a
+transient failure before any deletion, or a failure. Drives never write each other's values. Returns a
+typed result per attempted drive.
+$Registry needs GetValue(name, default), SetValue(name, value, kind), DeleteValue(name, throw) and GetValueNames().
 #>
 # Parameter names are deliberately unusual: PowerShell names are case-insensitive, and a caller's
 # script block such as { $signIn } must still find the caller's variable, not a parameter here.
-function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$UtcClock, [scriptblock]$SignInSource, [scriptblock]$RunDrive, [switch]$Quick) {
+function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$UtcClock, [scriptblock]$SignInSource, [scriptblock]$RunDrive, [switch]$Quick,
+        [scriptblock]$WriteLog = { param($Line) Write-DispatchLog $Line }) {
     $drives = Get-DiskJanitorDriveKeys $Registry
-    $schedules = @{}
-    foreach ($drive in $drives) { $schedules[$drive] = Read-DiskJanitorSchedule $Registry $drive }
-    if ($Quick) {
-        $pollTime = & $UtcClock
-        $any = $false
-        foreach ($drive in $drives) {
-            if (Test-DiskJanitorInterval $pollTime $schedules[$drive] (Read-DiskJanitorScheduleLast $Registry $drive)) { $any = $true; break }
-        }
-        if (-not $any) { return @() }
-    }
+    Clear-DisabledDiskJanitorRetries $Registry $drives
+    if ($Quick -and -not (Test-DiskJanitorAnyPollWork $Registry (& $UtcClock) $drives)) { return @() }
     $signInTime = [datetime](& $SignInSource)
-    $ran = [Collections.Generic.List[string]]::new()
+    $results = [Collections.Generic.List[object]]::new()
     foreach ($drive in $drives) {
+        # Permission is reread immediately before each drive; a disabled drive keeps no retry.
         $schedule = Read-DiskJanitorSchedule $Registry $drive
-        $checkTime = & $UtcClock
-        if (-not (Test-DiskJanitorDue $signInTime $checkTime $schedule (Read-DiskJanitorScheduleLast $Registry $drive))) { continue }
-        $Registry.SetValue("${drive}LastAutomaticCheck", $checkTime.ToFileTimeUtc(), [Microsoft.Win32.RegistryValueKind]::QWord)
-        $ran.Add($drive)
-        try { & $RunDrive $drive }
-        catch { Write-Error -ErrorAction Continue "$drive automatic check failed. $($_.Exception.Message)" }
+        if (-not $schedule.Enabled) { Clear-DiskJanitorRetry $Registry $drive; continue }
+        $attemptTime = & $UtcClock
+        $why = Get-DiskJanitorDispatchReason $signInTime $attemptTime $schedule $Registry $drive
+        if (-not $why) { continue }
+        $attemptId = [guid]::NewGuid().ToString('N')
+        $Registry.SetValue("${drive}LastAttempt", $attemptTime.ToFileTimeUtc(), [Microsoft.Win32.RegistryValueKind]::QWord)
+        $Registry.SetValue("${drive}LastAttemptId", $attemptId, [Microsoft.Win32.RegistryValueKind]::String)
+        # The check fills this table as it goes, so whether anything was deleted survives an exception.
+        $table = @{ outcome = $null; reason = $null; deleted = $false }
+        $value = $null
+        $failure = $null
+        $global:LASTEXITCODE = 0
+        try { $value = & $RunDrive $drive $table } catch { $failure = $_.Exception }
+        $exitCode = [int]$global:LASTEXITCODE
+        $returned = @($value | Where-Object { $_ -is [Collections.IDictionary] }) | Select-Object -Last 1
+        if (-not $returned -or $table['deleted']) {
+            if ($returned) { $table['outcome'] = $returned['outcome']; $table['reason'] = $returned['reason'] }
+            $returned = $table
+        }
+        $check = Get-DiskJanitorCheckOutcome $returned $failure $exitCode
+        $completed = & $UtcClock
+        $reason = Protect-DispatchText $check.Reason
+        $retryAt = $null
+        # The schedule may have changed during the attempt: never schedule a retry for a disabled drive.
+        $stillEnabled = (Read-DiskJanitorSchedule $Registry $drive).Enabled
+        switch ($check.Kind) {
+            'Success' {
+                $Registry.SetValue("${drive}LastSuccessfulCheck", $completed.ToFileTimeUtc(), [Microsoft.Win32.RegistryValueKind]::QWord)
+                $Registry.SetValue("${drive}LastAutomaticCheck", $attemptTime.ToFileTimeUtc(), [Microsoft.Win32.RegistryValueKind]::QWord)
+                Clear-DiskJanitorRetry $Registry $drive
+            }
+            'Retry' {
+                $used = $Registry.GetValue("${drive}RetryCount", 0)
+                $used = if ($used -is [int] -and $used -ge 0) { $used } else { 0 }
+                if ($stillEnabled -and $used -lt $DiskJanitorRetryMinutes.Count) {
+                    $retryAt = $attemptTime.AddMinutes($DiskJanitorRetryMinutes[$used])
+                    $Registry.SetValue("${drive}NextRetry", $retryAt.ToFileTimeUtc(), [Microsoft.Win32.RegistryValueKind]::QWord)
+                    $Registry.SetValue("${drive}RetryCount", $used + 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+                } else {
+                    # Retries exhausted (or the drive was turned off): resume the normal cadence.
+                    $Registry.SetValue("${drive}LastAutomaticCheck", $attemptTime.ToFileTimeUtc(), [Microsoft.Win32.RegistryValueKind]::QWord)
+                    Clear-DiskJanitorRetry $Registry $drive
+                }
+            }
+            default {
+                # A deferral observes normal policy timing; a failure is never replayed early.
+                $Registry.SetValue("${drive}LastAutomaticCheck", $attemptTime.ToFileTimeUtc(), [Microsoft.Win32.RegistryValueKind]::QWord)
+                Clear-DiskJanitorRetry $Registry $drive
+            }
+        }
+        $outcomeText = if ($reason) { "$($check.Outcome): $reason" } else { $check.Outcome }
+        $Registry.SetValue("${drive}LastOutcome", $outcomeText, [Microsoft.Win32.RegistryValueKind]::String)
+        $retryText = if ($retryAt) { " Retry at $($retryAt.ToLocalTime().ToString('yyyy-MM-dd HH:mm'))." } elseif ($check.Kind -eq 'Retry') { ' Retries exhausted; next regular check as scheduled.' } else { '' }
+        & $WriteLog "${drive}: $why attempt $attemptId $outcomeText$retryText"
+        $results.Add([pscustomobject]@{ Drive = $drive; AttemptId = $attemptId; AttemptUtc = $attemptTime; CompletedUtc = $completed
+            Outcome = $check.Outcome; Kind = $check.Kind; Reason = $reason; RetryEligible = ($check.Kind -eq 'Retry'); NextRetryUtc = $retryAt })
     }
-    return ,$ran
+    return ,$results
 }
 
 function Get-DiskJanitorDueDrives([datetime]$SignIn, [datetime]$Now, $System, $Data, $LastSystem, $LastData) {
@@ -130,10 +327,23 @@ namespace DiskJanitor
 }
 
 function Read-DiskJanitorSchedule($Key, [string]$Drive) {
-    # System and Data keep their historical default (on, 30 minutes). Enrolled drives default to off.
-    $default = if ($Drive -in 'System', 'Data') { '1:30' } else { '0:30' }
-    try { ConvertFrom-DiskJanitorSchedule ($Key.GetValue("${Drive}Schedule", $default)) }
-    catch { Write-Warning "$Drive automatic checks paused. $($_.Exception.Message)"; @{ Enabled=$false; Minutes=30 } }
+    # Only an explicitly saved, valid schedule grants permission. Every drive, System and Data included,
+    # is off when its value is missing (State Off), and paused when it is malformed or unreadable.
+    try { $value = $Key.GetValue("${Drive}Schedule", $null) }
+    catch {
+        Write-Warning "$Drive automatic checks paused. The saved schedule could not be read."
+        return @{ Enabled = $false; Minutes = 30; State = 'Paused' }
+    }
+    if ($null -eq $value) { return @{ Enabled = $false; Minutes = 30; State = 'Off' } }
+    try {
+        if ($value -isnot [string]) { throw 'The saved schedule has the wrong type.' }
+        $schedule = ConvertFrom-DiskJanitorSchedule $value
+        $schedule.State = if ($schedule.Enabled) { 'On' } else { 'Off' }
+        return $schedule
+    } catch {
+        Write-Warning "$Drive automatic checks paused. $($_.Exception.Message)"
+        return @{ Enabled = $false; Minutes = 30; State = 'Paused' }
+    }
 }
 
 function Read-DiskJanitorScheduleLast($Key, [string]$Drive) {
@@ -145,7 +355,7 @@ function Read-DiskJanitorScheduleLast($Key, [string]$Drive) {
 # (kept under 256 KiB). The engine's own history ignores this file.
 function Write-DispatchLog([string]$Message) {
     try {
-        $logs = Join-Path $PSScriptRoot 'logs'
+        $logs = if ($script:DispatchLogDirectory) { $script:DispatchLogDirectory } else { Join-Path $PSScriptRoot 'logs' }
         $item = Get-Item -LiteralPath $logs -Force -ErrorAction SilentlyContinue
         if ($item -and (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) { return }
         $null = [IO.Directory]::CreateDirectory($logs)
@@ -167,11 +377,8 @@ if ($Dispatch -or $Status) {
         $now = [datetime]::UtcNow
         $lastSystem = Read-DiskJanitorScheduleLast $registry 'System'
         $lastData = Read-DiskJanitorScheduleLast $registry 'Data'
-        $anyInterval = $false
-        foreach ($drive in (Get-DiskJanitorDriveKeys $registry)) {
-            if (Test-DiskJanitorInterval $now (Read-DiskJanitorSchedule $registry $drive) (Read-DiskJanitorScheduleLast $registry $drive)) { $anyInterval = $true }
-        }
-        if (-not $Status -and -not $anyInterval) { return }
+        if ($Dispatch) { Clear-DisabledDiskJanitorRetries $registry (Get-DiskJanitorDriveKeys $registry) }
+        if (-not $Status -and -not (Test-DiskJanitorAnyPollWork $registry $now (Get-DiskJanitorDriveKeys $registry))) { return }
         $signIn = Get-DiskJanitorSignIn
         if ($Status) {
             [pscustomobject]@{ SignInUtc=$signIn; System=$system; Data=$data;
@@ -188,11 +395,12 @@ if ($Dispatch -or $Status) {
         if ($engine.PSIsContainer -or ($engine.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw 'DiskJanitor requires a regular engine file.'
         }
-        $ran = Invoke-DiskJanitorDispatch $registry { [datetime]::UtcNow } { $signIn } {
-            param($Drive)
-            & $engine.FullName -Scheduled -ScheduledDrive $Drive
+        # Each drive's check fills its own result table; ordinary engine output is discarded and never
+        # read as a result. Outcomes are written to the registry and logs\dispatcher.log per drive.
+        $null = Invoke-DiskJanitorDispatch $registry { [datetime]::UtcNow } { $signIn } {
+            param($Drive, $Result)
+            $null = & $engine.FullName -Scheduled -ScheduledDrive $Drive -ScheduledResult $Result
         }
-        if ($ran.Count) { Write-DispatchLog "Checked: $($ran -join ', ')." }
     } catch {
         if ($Dispatch) { Write-DispatchLog "Dispatch failed: $($_.Exception.Message) $($_.InvocationInfo.PositionMessage)" }
         throw

@@ -9,12 +9,21 @@ internal static class DiskJanitorLauncher
 {
     private static int Main()
     {
-        using (var settings = Registry.CurrentUser.OpenSubKey(@"Software\StorageChronicle\DiskJanitor"))
+        try
         {
-            if (settings == null)
-                return 1;
-            if (!AnyScheduleEnabled(settings.GetValueNames(), name => settings.GetValue(name, null)))
-                return 0; // every drive is off: never start PowerShell
+            using (var settings = Registry.CurrentUser.OpenSubKey(@"Software\StorageChronicle\DiskJanitor"))
+            {
+                if (settings == null)
+                    return 1;
+                if (!AnyScheduleEnabled(settings.GetValueNames(), name => settings.GetValue(name, null)))
+                    return 0; // every drive is off: never start PowerShell
+            }
+        }
+        catch (Exception ex)
+        {
+            if (ex is System.Security.SecurityException || ex is UnauthorizedAccessException || ex is IOException)
+                return 1; // unreadable settings never grant permission
+            throw;
         }
 
         string directory = AppDomain.CurrentDomain.BaseDirectory;
@@ -41,17 +50,27 @@ internal static class DiskJanitorLauncher
         }
     }
 
-    // System and Data default to on (their historical default); enrolled drives default to off.
+    // Only an explicitly saved, valid, enabled schedule grants permission. A missing, malformed,
+    // out-of-range or unreadable value means off for every drive, System and Data included.
     internal static bool AnyScheduleEnabled(string[] names, Func<string, object> read)
     {
-        if (IsEnabled(read("SystemSchedule") ?? "1:30") || IsEnabled(read("DataSchedule") ?? "1:30"))
-            return true;
         foreach (string name in names)
         {
-            if (Regex.IsMatch(name, @"\AVolume[0-9a-f]{16}Schedule\z") && IsEnabled(read(name) ?? "0:30"))
+            if (Regex.IsMatch(name, @"\A(System|Data|Volume[0-9a-f]{16})Schedule\z") && IsEnabled(SafeRead(read, name)))
                 return true;
         }
         return false;
+    }
+
+    private static object SafeRead(Func<string, object> read, string name)
+    {
+        try { return read(name); }
+        catch (Exception ex)
+        {
+            if (ex is System.Security.SecurityException || ex is UnauthorizedAccessException || ex is IOException)
+                return null;
+            throw;
+        }
     }
 
     private static bool IsEnabled(object stored)

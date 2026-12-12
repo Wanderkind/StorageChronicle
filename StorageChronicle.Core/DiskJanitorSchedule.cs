@@ -3,11 +3,46 @@ using System.Text.RegularExpressions;
 
 namespace StorageChronicle.Core;
 
+/// <summary>How a stored schedule value was found: never saved, valid, or invalid (paused until saved again).</summary>
+public enum StoredScheduleState { Missing, Valid, Invalid, Unreadable }
+
+/// <summary>A stored schedule as read, with why it is off when it is not a valid saved value.</summary>
+public sealed record StoredSchedule(DiskJanitorSchedule Schedule, StoredScheduleState State, string? Problem)
+{
+    /// <summary>True when automatic checks are paused because the value is invalid or unreadable.</summary>
+    public bool IsPaused => State is StoredScheduleState.Invalid or StoredScheduleState.Unreadable;
+}
+
 public sealed record DiskJanitorSchedule(bool Enabled, int Minutes)
 {
     public const int MinimumMinutes = 1;
     public const int MaximumMinutes = 1440;
-    public static DiskJanitorSchedule Default { get; } = new(true, 30);
+
+    /// <summary>
+    /// Used when no valid value is saved: off, with a 30-minute suggested interval. A missing value never
+    /// grants permission, for System and Data as for enrolled drives; only Save schedule turns checks on.
+    /// </summary>
+    public static DiskJanitorSchedule Default { get; } = new(false, 30);
+
+    /// <summary>
+    /// Reads a stored value the same way the launcher and dispatcher do. Missing means off; a wrong type,
+    /// an empty or out-of-range value, or a read failure means paused. Nothing here ever enables checks.
+    /// </summary>
+    public static StoredSchedule ReadStored(Func<object?> read)
+    {
+        object? value;
+        try { value = read(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return new(Default, StoredScheduleState.Unreadable, "The saved schedule could not be read.");
+        }
+        if (value is null)
+            return new(Default, StoredScheduleState.Missing, null);
+        if (value is not string text)
+            return new(Default, StoredScheduleState.Invalid, "The saved schedule has the wrong type.");
+        try { return new(Parse(text), StoredScheduleState.Valid, null); }
+        catch (ArgumentException ex) { return new(Default, StoredScheduleState.Invalid, ex.Message); }
+    }
 
     public static DiskJanitorSchedule Parse(string value)
     {
@@ -77,6 +112,51 @@ public sealed record DiskJanitorSchedule(bool Enabled, int Minutes)
             throw new ArgumentException("Enter a check interval from 1 to 1,440 whole minutes.");
         return FormattableString.Invariant($"{(Enabled ? 1 : 0)}:{Minutes}");
     }
+}
+
+/// <summary>
+/// What the scheduled dispatcher (DiskJanitorSchedule.ps1) recorded for one drive. The timing anchor
+/// (LastAutomaticCheck, also written by Save schedule) is kept apart from the last attempt, the last
+/// successful check, the outcome and a pending retry. Older installations have only the anchor; it is
+/// used for timing and never shown as a successful check.
+/// </summary>
+public sealed record DiskJanitorCheckState(
+    DateTime? AnchorUtc, DateTime? LastAttemptUtc, DateTime? LastSuccessUtc, string? LastOutcome, DateTime? NextRetryUtc)
+{
+    public static DiskJanitorCheckState Empty { get; } = new(null, null, null, null, null);
+
+    /// <summary>Value names the dispatcher writes for a drive.</summary>
+    public static IReadOnlyList<string> ValueNames(string drive) =>
+        [drive + "LastAutomaticCheck", drive + "LastAttempt", drive + "LastAttemptId", drive + "LastSuccessfulCheck",
+         drive + "LastOutcome", drive + "NextRetry", drive + "RetryCount"];
+
+    /// <summary>Retry values the app clears when it saves a schedule, so a saved change never inherits a retry.</summary>
+    public static IReadOnlyList<string> RetryValueNames(string drive) => [drive + "NextRetry", drive + "RetryCount"];
+
+    public static DiskJanitorCheckState Read(string drive, Func<string, object?> read) => new(
+        FileTime(read(drive + "LastAutomaticCheck")), FileTime(read(drive + "LastAttempt")),
+        FileTime(read(drive + "LastSuccessfulCheck")), read(drive + "LastOutcome") as string, FileTime(read(drive + "NextRetry")));
+
+    private static DateTime? FileTime(object? value) =>
+        value is long time && time > 0 && time <= DateTime.MaxValue.ToFileTimeUtc() ? DateTime.FromFileTimeUtc(time) : null;
+
+    /// <summary>The later of the anchor and the last attempt, as Get-DiskJanitorTimingAnchor computes it.</summary>
+    public DateTime? TimingAnchorUtc => LastAttemptUtc is { } attempt && (AnchorUtc is not { } anchor || attempt > anchor) ? attempt : AnchorUtc;
+
+    /// <summary>The earlier of the regular next check and a pending retry; null when automatic checks are off.</summary>
+    public DateTime? NextCheckUtc(DiskJanitorSchedule schedule, DateTime signInUtc)
+    {
+        if (schedule.NextCheckUtc(signInUtc, TimingAnchorUtc) is not { } regular)
+            return null;
+        return NextRetryUtc is { } retry && retry < regular ? retry : regular;
+    }
+
+    /// <summary>Mirrors Get-DiskJanitorDispatchReason: regular due, or a pending retry has come.</summary>
+    public bool IsDue(DiskJanitorSchedule schedule, DateTime signInUtc, DateTime nowUtc) =>
+        schedule.Enabled && (schedule.IsDue(signInUtc, nowUtc, TimingAnchorUtc) || NextRetryUtc is { } retry && nowUtc >= retry);
+
+    /// <summary>The recorded outcome name, such as NoAction, Cleaned, Deferred, Partial, Failed or Unknown.</summary>
+    public string? OutcomeName => LastOutcome is { Length: > 0 } text ? text.Split(':', 2)[0].Trim() : null;
 }
 
 public enum ScheduledBand { AboveTrigger, Preventive, Urgent }

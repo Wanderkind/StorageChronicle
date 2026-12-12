@@ -23,7 +23,7 @@ public sealed record PreviewEvidence(PreviewEvidenceState State, string Drive, D
 public sealed record CleanupPreviewSummary(int SchemaVersion, string Drive, string VolumeId, DateTimeOffset CreatedUtc, int EntryCount,
     long EstimatedBytes, long LengthBytes, bool Complete);
 
-public enum AutomaticCheckState { Off, Scheduled, Overdue, Unavailable, Disconnected }
+public enum AutomaticCheckState { Off, Scheduled, Overdue, Unavailable, Disconnected, Paused }
 
 public sealed record AutomaticCheckStatus(string Drive, AutomaticCheckState State, int? IntervalMinutes, DateTime? NextUtc, string Message);
 
@@ -94,7 +94,50 @@ public static class DashboardSummary
     }
 
     public static AutomaticCheckStatus DescribeSchedule(string drive, DiskJanitorSchedule? schedule, DateTime? signInUtc, DateTime? lastUtc,
-        bool connected, DateTime nowUtc)
+        bool connected, DateTime nowUtc) =>
+        DescribeAutomaticCheck(drive, schedule, signInUtc, DiskJanitorCheckState.Empty with { AnchorUtc = lastUtc }, connected, nowUtc);
+
+    /// <summary>
+    /// The automatic check status from the same timing the dispatcher uses: the later of the anchor and the
+    /// last attempt, or an earlier pending retry. A failed or unknown last check is named, never shown as success.
+    /// </summary>
+    /// <summary>From a stored value: Off when never saved, Paused with a reason when invalid or unreadable.</summary>
+    public static AutomaticCheckStatus DescribeAutomaticCheck(string drive, StoredSchedule stored, DateTime? signInUtc,
+        DiskJanitorCheckState state, bool connected, DateTime nowUtc)
+    {
+        if (connected && stored.IsPaused)
+            return new(drive, AutomaticCheckState.Paused, null, null,
+                $"Automatic checks are paused: {stored.Problem} Save a schedule on this drive's tab to replace it.");
+        return DescribeAutomaticCheck(drive, stored.Schedule, signInUtc, state, connected, nowUtc);
+    }
+
+    public static AutomaticCheckStatus DescribeAutomaticCheck(string drive, DiskJanitorSchedule? schedule, DateTime? signInUtc,
+        DiskJanitorCheckState state, bool connected, DateTime nowUtc)
+    {
+        var status = DescribeTiming(drive, schedule, signInUtc, state, connected, nowUtc);
+        return status.State is AutomaticCheckState.Scheduled or AutomaticCheckState.Overdue
+            ? status with { Message = status.Message + DescribeLastCheck(state) }
+            : status;
+    }
+
+    /// <summary>" Last check …" text from the recorded outcome; empty when nothing was recorded.</summary>
+    public static string DescribeLastCheck(DiskJanitorCheckState state)
+    {
+        string text = "";
+        if (state.OutcomeName is { } outcome && state.LastAttemptUtc is { } attempt)
+            text = outcome switch
+            {
+                "NoAction" or "Cleaned" => $" Last check {attempt.ToLocalTime():g} completed.",
+                "Deferred" => $" Last check {attempt.ToLocalTime():g} was deferred: {state.LastOutcome!.Split(':', 2).ElementAtOrDefault(1)?.Trim()}",
+                _ => $" Last check {attempt.ToLocalTime():g} did not complete ({state.LastOutcome})."
+            };
+        if (state.NextRetryUtc is { } retry)
+            text += $" Retry about {retry.ToLocalTime():t}.";
+        return text;
+    }
+
+    private static AutomaticCheckStatus DescribeTiming(string drive, DiskJanitorSchedule? schedule, DateTime? signInUtc,
+        DiskJanitorCheckState state, bool connected, DateTime nowUtc)
     {
         if (!connected)
             return new(drive, AutomaticCheckState.Disconnected, schedule?.Minutes, null, "Drive not connected; automatic checks are paused.");
@@ -104,7 +147,7 @@ public static class DashboardSummary
             return new(drive, AutomaticCheckState.Off, schedule.Minutes, null, "Automatic checks are off.");
         if (signInUtc is not { } signIn)
             return new(drive, AutomaticCheckState.Unavailable, schedule.Minutes, null, "The sign-in time is unavailable, so the next check cannot be predicted.");
-        var next = schedule.NextCheckUtc(signIn, lastUtc)!.Value;
+        var next = state.NextCheckUtc(schedule, signIn)!.Value;
         return next < nowUtc.AddMinutes(-2)
             ? new(drive, AutomaticCheckState.Overdue, schedule.Minutes, next, "Overdue: waiting for the scheduled task.")
             : new(drive, AutomaticCheckState.Scheduled, schedule.Minutes, next, $"Every {schedule.Minutes} min.");

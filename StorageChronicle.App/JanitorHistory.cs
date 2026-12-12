@@ -5,7 +5,7 @@ namespace StorageChronicle.App;
 
 /// <summary>The latest run on one drive, from structured run records or, for older runs, the engine logs.</summary>
 internal sealed record JanitorRunSummary(DateTimeOffset When, string Source, string Status, long? FreeBefore, long? FreeAfter,
-    int? Removed, long? RemovedBytes, string Reason, bool NeedsAttention);
+    int? Removed, long? RemovedBytes, string Reason, bool NeedsAttention, string? MeasurementWarning = null);
 
 internal static class JanitorHistory
 {
@@ -19,7 +19,8 @@ internal static class JanitorHistory
         if (record is not null && (legacy is null || recordTime >= legacy.Finished))
             return new(recordTime!.Value, record.Source, DiskJanitorTab.StatusName(record.Status), record.FreeBeforeBytes, record.FreeAfterBytes,
                 record.RemovedCount, record.RemovedBytes, record.StopReason ?? "",
-                record.Status is CleanupStatus.Interrupted or CleanupStatus.Partial or CleanupStatus.Failed);
+                record.Status is CleanupStatus.Interrupted or CleanupStatus.Partial or CleanupStatus.Failed || record.ReviewRequired,
+                record.MeasurementWarning);
         if (legacy is null)
             return null;
         return new(legacy.Finished, legacy.Source, legacy.Outcome, legacy.BeforeBytes, legacy.AfterBytes, null, null, legacy.Details,

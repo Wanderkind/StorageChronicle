@@ -78,32 +78,22 @@ internal static class DashboardData
             {
                 attention = last.NeedsAttention;
                 string change = last.FreeBefore is { } before && last.FreeAfter is { } after
-                    ? $", observed free-space change {(after - before >= 0 ? "+" : "")}{Format(after - before)}" : "";
+                    ? $", observed free-space change {(after - before >= 0 ? "+" : "")}{Format(after - before)}"
+                    : last.MeasurementWarning is not null ? ", files removed; final free space unavailable" : "";
                 lastRun = $"{(attention ? "Needs attention: " : "")}{last.Source} {last.When.ToLocalTime():g} · {last.Status}{change}";
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { lastRun = "History unavailable: " + ex.Message; }
 
-        DiskJanitorSchedule? schedule = null;
-        DateTime? last2 = null;
-        try
-        {
-            var value = janitor.GetValue(profile.ScheduleValue);
-            schedule = value switch
-            {
-                string text => DiskJanitorSchedule.Parse(text),
-                null => profile.Role == DriveRole.Extra ? DiskJanitorSchedule.Default with { Enabled = false } : DiskJanitorSchedule.Default,
-                _ => null
-            };
-            if (janitor.GetValue(profile.CheckpointValue) is long fileTime && fileTime > 0 && fileTime <= DateTime.MaxValue.ToFileTimeUtc())
-                last2 = DateTime.FromFileTimeUtc(fileTime);
-        }
-        catch (ArgumentException) { schedule = null; }
+        var stored = DiskJanitorSchedule.ReadStored(() => janitor.GetValue(profile.ScheduleValue));
+        var checkState = DiskJanitorCheckState.Empty;
+        try { checkState = DiskJanitorCheckState.Read(profile.Key, janitor.GetValue); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
         DateTime? signIn = null;
         try { signIn = WindowsSession.SignInUtc; } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
         bool installed = janitor.GetValue("ScheduleVersion") is 1;
         var status = installed
-            ? DashboardSummary.DescribeSchedule(profile.Key, schedule, signIn, last2, connected, nowUtc)
+            ? DashboardSummary.DescribeAutomaticCheck(profile.Key, stored, signIn, checkState, connected, nowUtc)
             : new AutomaticCheckStatus(profile.Key, AutomaticCheckState.Unavailable, null, null, "DiskJanitor is not installed.");
         string automatic = status.State switch
         {

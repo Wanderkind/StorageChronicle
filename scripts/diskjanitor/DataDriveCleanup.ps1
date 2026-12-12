@@ -28,6 +28,20 @@ function Confirm-DataDriveItem([string]$Path) {
     Get-Item -LiteralPath $Path -Force
 }
 
+# Per-item check before a reviewed D: deletion. Any failure is a structured stop: the shared
+# executor never skips past a data-drive path that can no longer be confirmed.
+function Get-DataDriveEntryProblem($Entry) {
+    try { $null = Confirm-DataDriveItem $Entry['path']; return $null }
+    catch {
+        $message = $_.Exception.GetBaseException().Message
+        $code = if ($_.Exception -is [Management.Automation.ItemNotFoundException] -or
+            $_.Exception.GetBaseException() -is [IO.FileNotFoundException] -or $_.Exception.GetBaseException() -is [IO.DirectoryNotFoundException]) { 'missing' }
+            elseif ($message -match 'redirected|Protected') { 'location-changed' }
+            else { 'validation-failed' }
+        return @{ Code = $code; Action = 'Stop'; Message = $message }
+    }
+}
+
 function Open-DataDrive([ref]$Identity) {
     $drive = [IO.DriveInfo]::new($dataDriveRoot)
     if ($dataDriveRoot -eq $systemRoot -or $drive.DriveType -notin 'Fixed', 'Removable' -or -not $drive.IsReady -or
@@ -393,6 +407,7 @@ function Invoke-DataDriveCleanup([switch]$Preview, [switch]$IgnoreTrigger, [swit
                         $null = Confirm-DataDriveItem $file.Item.FullName
                         $fileCutoff = if ($file.PSObject.Properties['Cutoff'] -and $file.Cutoff) { [datetime]$file.Cutoff } else { $day }
                         $null = Read-DataDriveFile $file.Item $fileCutoff $file.Identity -Delete:(-not $Preview)
+                        if (-not $Preview -and $ScheduledResult) { $ScheduledResult['deleted'] = $true }
                         if ($CollectPlan) { Add-DataPlanEntry $file.Item $group $groupIndex $fileCutoff }
                         $count++
                         $bytes += $file.Item.Length
@@ -418,7 +433,9 @@ function Invoke-DataDriveCleanup([switch]$Preview, [switch]$IgnoreTrigger, [swit
             }
             finally { if ($folderHandle) { $folderHandle.Dispose() } }
         }
-        $after = Get-DataDriveFree $dataDriveRoot
+        $after = $null
+        try { $after = Get-DataDriveFree $dataDriveRoot }
+        catch { Log 'DATA' "$dataDriveLabel final free space unavailable | $($_.Exception.GetBaseException().Message)" }
         if ($Preview) { Log 'DATA' "$dataDriveLabel preview found $count candidates totaling $(Size $bytes)." }
         else {
             $outcome = if ($deadlineHit) { 'Partial' } elseif ($firstFailure) { 'Completed with errors' }
@@ -448,7 +465,7 @@ function Invoke-DataDrivePlanProtocol([string]$StateRoot) {
     $free = Get-DataDriveFree $dataDriveRoot
     $protocolResult['volumeId'] = $volumeId
     $protocolResult['freeBeforeBytes'] = $free
-    $protocolResult['freeAfterBytes'] = $free
+    $protocolResult['lastObservedFreeBytes'] = $free # only the executor's final measurement sets freeAfterBytes
     if ($PlanDirectory) {
         $warnings = @(if ($planIncomplete) { $planIncomplete })
         $plan = New-CleanupPlan $dataDriveKey $volumeId $dataDriveRoot $revision $revision (-not $planIncomplete) $warnings $target $free $planEntries $planSkips
@@ -489,10 +506,7 @@ function Invoke-DataDrivePlanProtocol([string]$StateRoot) {
             $reason = Get-DataDriveDeferral
             if ($reason) { return @{ Stop = $true; Reason = "Manual cleanup paused: $reason." } }
         }
-        $revalidate = {
-            param($Entry, $FreshEntry)
-            try { $null = Confirm-DataDriveItem $Entry['path']; $null } catch { $_.Exception.GetBaseException().Message }
-        }
+        $revalidate = { param($Entry, $FreshEntry) Get-DataDriveEntryProblem $Entry }
         $onRemoved = { param($Entry) Log 'DATA' "$dataDriveLabel removed $($Entry['path']) | $(Size ([long]$Entry['length']))" }
         $result = Invoke-CleanupPlanExecution -Plan $transfer.Plan -Request $transfer.Request -Fresh $fresh `
             -GetFree { Get-DataDriveFree $dataDriveRoot } -Now { [datetime]::UtcNow } -Deadline ([datetime]::UtcNow + $dataDriveBudget) `

@@ -153,6 +153,140 @@ try {
         Assert-True ([IO.File]::Exists($b)) 'replacement kept'
     }
 
+    # v0.2.1 task 2 on the real system path: the engine pauses after its first confirmed removal
+    # (fixture-only pause point), the harness replaces the next reviewed file, and the run must stop.
+    Check 'A reviewed file replaced during execution stops the remaining selection' {
+        $names = 'M1.tmp', 'M2.tmp', 'M3.tmp'
+        $made = @(foreach ($name in $names) { New-Fixture $name })
+        $preview = Invoke-Preview
+        $order = @($preview.Plan['entries'] | Where-Object { $made -contains $_['path'] } | ForEach-Object { $_['path'] })
+        Assert-Equal 3 $order.Count 'the three files are reviewed'
+        $hooks = Join-Path $fixture 'hooks'
+        $null = [IO.Directory]::CreateDirectory($hooks)
+        [IO.File]::WriteAllText((Join-Path $hooks 'pause-after-removals'), '')
+        $directory = New-Transfer
+        [IO.File]::WriteAllBytes((Join-Path $directory 'plan.json'), $preview.Bytes)
+        $selected = @(foreach ($entry in $preview.Plan['entries']) { if ($made -contains $entry['path']) { $entry['id'] } })
+        $request = [ordered]@{ schemaVersion = 1; planId = $preview.Plan['planId']; planDigest = $preview.Digest; selected = $selected
+            mode = 'AllSelected'; requestedBytes = $null; targetBytes = $preview.Plan['targetBytes']; volumeId = $preview.Plan['volumeId'] }
+        [IO.File]::WriteAllText((Join-Path $directory 'request.json'), $serializer.Serialize($request))
+        $start = [Diagnostics.ProcessStartInfo]::new($powershell, ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Manual -Drive System -ExecutePlan "{1}" -PlanDigest {2} -FixtureProfile "{3}"' -f $engine, $directory, $preview.Digest, $fixture))
+        $start.UseShellExecute = $false
+        $start.RedirectStandardOutput = $true
+        $start.CreateNoWindow = $true
+        $process = [Diagnostics.Process]::Start($start)
+        $output = $process.StandardOutput.ReadToEndAsync()
+        try {
+            $deadline = [datetime]::UtcNow.AddSeconds(120)
+            while (-not [IO.File]::Exists((Join-Path $hooks 'removed-1')) -and -not $process.HasExited -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+            # Never read $output.Result here: it blocks until the engine exits.
+            Assert-True ([IO.File]::Exists((Join-Path $hooks 'removed-1')) -and -not $process.HasExited) 'the engine paused after its first removal'
+            Assert-True (-not [IO.File]::Exists((Join-Path $hooks 'removed-2'))) 'the engine is still paused at the first removal'
+            Assert-True ([IO.File]::Exists($order[1]) -and [IO.File]::Exists($order[2])) 'the later files are still present'
+            Assert-True (-not [IO.File]::Exists($order[0])) 'the first reviewed file was removed'
+            [IO.File]::Delete($order[1])
+            $null = New-Fixture ([IO.Path]::GetFileName($order[1]))
+            [IO.File]::WriteAllText((Join-Path $hooks 'continue-1'), '')
+            Assert-True ($process.WaitForExit(120000)) 'the engine finished'
+        } finally {
+            if (-not $process.HasExited) { $process.Kill() }
+            Remove-Item -LiteralPath $hooks -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $events = @(foreach ($line in ($output.Result -split "`r?`n")) { if ($line.StartsWith('@@DJ1 ')) { $serializer.DeserializeObject($line.Substring(6)) } })
+        $result = ($events | Where-Object { $_['type'] -eq 'result' } | Select-Object -Last 1)['result']
+        Assert-Equal 'Partial' $result['status'] "status ($($result['stopReason']))"
+        Assert-True ($result['reviewRequired'] -eq $true) 'review required'
+        Assert-Equal 1 $result['removedCount'] 'one confirmed removal'
+        Assert-Equal 1 $result['unattemptedCount'] 'the third file was not attempted'
+        Assert-Equal $order[1] $result['offendingEntry']['path'] 'the replaced file is named'
+        Assert-Equal 'identity-changed' $result['offendingEntry']['code'] 'structured code'
+        Assert-True ([IO.File]::Exists($order[1]) -and [IO.File]::Exists($order[2])) 'the replacement and the unchanged third file survive'
+        $replay = Invoke-Execute $preview @($order[2])
+        Assert-Equal 'Failed' $replay.Result['status'] 'the stopped plan cannot be reused'
+        foreach ($path in $order[1], $order[2]) { [IO.File]::Delete($path) }
+    }
+
+    # v0.2.1 section 7, worker loss (deterministic substitute for power interruption): the engine is
+    # killed right after its first confirmed removal. History stays readable, the run is Interrupted with
+    # its confirmed progress, never a success, and the used plan is never replayed.
+    Check 'A worker killed mid-run is recorded as interrupted and never replayed' {
+        $made = @(foreach ($name in 'K1.tmp', 'K2.tmp', 'K3.tmp') { New-Fixture $name })
+        $preview = Invoke-Preview
+        $order = @($preview.Plan['entries'] | Where-Object { $made -contains $_['path'] } | ForEach-Object { $_['path'] })
+        $hooks = Join-Path $fixture 'hooks'
+        $null = [IO.Directory]::CreateDirectory($hooks)
+        [IO.File]::WriteAllText((Join-Path $hooks 'pause-after-removals'), '')
+        $directory = New-Transfer
+        [IO.File]::WriteAllBytes((Join-Path $directory 'plan.json'), $preview.Bytes)
+        $selected = @(foreach ($entry in $preview.Plan['entries']) { if ($made -contains $entry['path']) { $entry['id'] } })
+        $request = [ordered]@{ schemaVersion = 1; planId = $preview.Plan['planId']; planDigest = $preview.Digest; selected = $selected
+            mode = 'AllSelected'; requestedBytes = $null; targetBytes = $preview.Plan['targetBytes']; volumeId = $preview.Plan['volumeId'] }
+        [IO.File]::WriteAllText((Join-Path $directory 'request.json'), $serializer.Serialize($request))
+        $start = [Diagnostics.ProcessStartInfo]::new($powershell, ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Manual -Drive System -ExecutePlan "{1}" -PlanDigest {2} -FixtureProfile "{3}"' -f $engine, $directory, $preview.Digest, $fixture))
+        $start.UseShellExecute = $false
+        $start.RedirectStandardOutput = $true
+        $start.CreateNoWindow = $true
+        $process = [Diagnostics.Process]::Start($start)
+        $null = $process.StandardOutput.ReadToEndAsync()
+        try {
+            $deadline = [datetime]::UtcNow.AddSeconds(120)
+            while (-not [IO.File]::Exists((Join-Path $hooks 'removed-1')) -and -not $process.HasExited -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+            Assert-True ([IO.File]::Exists((Join-Path $hooks 'removed-1')) -and -not $process.HasExited) 'the engine paused after its first removal'
+            Start-Sleep -Milliseconds 700 # past the 500 ms progress-record interval
+            $process.Kill() # abrupt loss of the worker
+            Assert-True ($process.WaitForExit(30000)) 'the worker is gone'
+        } finally {
+            if (-not $process.HasExited) { $process.Kill() }
+            Remove-Item -LiteralPath $hooks -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Assert-True (-not [IO.File]::Exists($order[0]) -and [IO.File]::Exists($order[1]) -and [IO.File]::Exists($order[2])) 'only the first file was removed'
+        $null = Invoke-Preview # the next engine start classifies unfinished records
+        $records = @(Get-ChildItem -LiteralPath (Join-Path $config 'runs\System') -Filter '*.json' | ForEach-Object { $serializer.DeserializeObject([IO.File]::ReadAllText($_.FullName)) })
+        $killed = @($records | Where-Object { $_['planId'] -eq $preview.Plan['planId'] })
+        Assert-Equal 1 $killed.Count 'one record for the killed run'
+        Assert-Equal 'Interrupted' $killed[0]['status'] "the killed run is interrupted ($($killed[0]['status']))"
+        Assert-True ([int]$killed[0]['removedCount'] -le 1 -and $killed[0]['stopReason'] -match 'never resumed') "confirmed progress kept ($($killed[0]['removedCount']))"
+        $replay = Invoke-Execute $preview @($order[1], $order[2])
+        Assert-Equal 'Failed' $replay.Result['status'] 'the interrupted plan is never replayed'
+        Assert-True ([IO.File]::Exists($order[1]) -and [IO.File]::Exists($order[2])) 'nothing else was deleted'
+        foreach ($path in $order[1], $order[2]) { [IO.File]::Delete($path) }
+    }
+
+    # v0.2.1 task 3: the real engine reports a typed outcome to the in-process dispatcher. Scheduled checks
+    # run here only as a dry run (-WhatIf) in the fixture profile; nothing can be deleted.
+    Check 'A scheduled dry run reports its outcome to the dispatcher' {
+        $probe = Join-Path $fixture 'scheduled-probe.ps1'
+        $text = '$result = @{ outcome = $null; reason = $null; deleted = $false }' + "`r`n" +
+            ('$null = & ''{0}'' -Scheduled -ScheduledDrive System -WhatIf -FixtureProfile ''{1}'' -ScheduledResult $result' -f $engine, $fixture) + "`r`n" +
+            '''@@RESULT '' + ($result | ConvertTo-Json -Compress)'
+        [IO.File]::WriteAllText($probe, $text, [Text.UTF8Encoding]::new($true))
+        $settings = Join-Path $config 'settings.json'
+        $kept = New-Fixture 'scheduled-kept.tmp'
+        try {
+            [IO.File]::WriteAllText($settings, '{"urgentGiB":1,"preventiveGiB":2,"targetGiB":3}')
+            $output = & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $probe 2>&1 | ForEach-Object { [string]$_ }
+            $line = $output | Where-Object { $_.StartsWith('@@RESULT ') } | Select-Object -Last 1
+            Assert-True $line "a result was reported ($($output -join ' '))"
+            $result = $serializer.DeserializeObject($line.Substring(9))
+            Assert-Equal 'NoAction' $result['outcome'] "above the trigger is a completed no-action check ($($result['reason']))"
+            Assert-True (-not $result['deleted']) 'nothing deleted'
+
+            [IO.File]::WriteAllText($settings, '{"urgentGiB":100000,"preventiveGiB":100001,"targetGiB":100002}')
+            $output = & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $probe 2>&1 | ForEach-Object { [string]$_ }
+            $line = $output | Where-Object { $_.StartsWith('@@RESULT ') } | Select-Object -Last 1
+            $result = $serializer.DeserializeObject($line.Substring(9))
+            Assert-True ($result['outcome'] -in 'NoAction', 'Deferred') "a dry run below the trigger reports an outcome ($($result['outcome']): $($result['reason']))"
+            Assert-True (-not $result['deleted']) 'a dry run deletes nothing'
+            Assert-True ([IO.File]::Exists($kept)) 'the fixture file is kept'
+            $ErrorActionPreference = 'Continue' # the refusal arrives on stderr
+            $refused = & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $engine -Scheduled -ScheduledDrive System -FixtureProfile $fixture 2>&1 | Out-String
+            $ErrorActionPreference = 'Stop'
+            Assert-True ($refused -match 'scheduled dry run') "a scheduled run in a fixture must be a dry run ($refused)"
+        } finally {
+            Remove-Item -LiteralPath $settings, $probe, $kept -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     Check 'A request naming an unreviewed file is rejected' {
         $fourth = Invoke-Preview
         $directory = New-Transfer

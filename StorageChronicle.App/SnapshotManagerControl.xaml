@@ -6,7 +6,7 @@
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="2*" MinHeight="120"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*" MinHeight="90"/>
+            <RowDefinition Height="*" MinHeight="70"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
@@ -60,14 +60,27 @@
         </DataGrid>
 
         <StackPanel Grid.Row="4" Margin="0,8,0,0">
-            <GroupBox Header="Database storage" Padding="6" Margin="0,0,0,6">
-                <DockPanel>
-                    <WrapPanel DockPanel.Dock="Right" VerticalAlignment="Top">
-                        <Button Content="Refresh" Padding="10,3" Margin="6,0,0,0" Click="Refresh_Click"/>
-                        <Button x:Name="CompactButton" Content="_Compact database…" Padding="10,3" Margin="6,0,0,0" Click="Compact_Click"/>
+            <GroupBox Header="Database storage and backups" Padding="6" Margin="0,0,0,6">
+                <StackPanel>
+                    <DockPanel>
+                        <WrapPanel DockPanel.Dock="Right" VerticalAlignment="Top">
+                            <Button Content="Refresh" Padding="10,3" Margin="6,0,0,0" Click="Refresh_Click"/>
+                            <Button x:Name="CompactButton" Content="_Compact database…" Padding="10,3" Margin="6,0,0,0" Click="Compact_Click"/>
+                        </WrapPanel>
+                        <TextBlock x:Name="StorageText" TextWrapping="Wrap"/>
+                    </DockPanel>
+                    <WrapPanel Margin="0,6,0,0">
+                        <TextBlock Text="Old backups: keep the newest" VerticalAlignment="Center"/>
+                        <TextBox x:Name="BackupKeep" Width="40" Margin="6,0,4,0" Padding="4,1" TextChanged="BackupKeep_Changed"
+                                 AutomationProperties.Name="Verified backups to keep"/>
+                        <TextBlock Text="verified (empty: off)" VerticalAlignment="Center"/>
+                        <Button x:Name="SaveBackupKeepButton" Content="Save" Padding="10,2" Margin="12,0,6,0" Click="SaveBackupKeep_Click"
+                                AutomationProperties.Name="Save backup keep count"/>
+                        <Button x:Name="ReviewBackupsButton" Content="Review old _backups…" Padding="10,2" Click="ReviewBackups_Click"
+                                Style="{DynamicResource DestructiveButton}"/>
                     </WrapPanel>
-                    <TextBlock x:Name="StorageText" TextWrapping="Wrap"/>
-                </DockPanel>
+                    <TextBlock x:Name="BackupsText" TextWrapping="Wrap" Margin="0,4,0,0" AutomationProperties.LiveSetting="Polite"/>
+                </StackPanel>
             </GroupBox>
             <GroupBox Header="Automatic history retention (optional)" Padding="6">
                 <StackPanel>

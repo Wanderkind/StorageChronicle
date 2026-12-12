@@ -335,6 +335,8 @@ public partial class MainWindow : Window
                     refreshNote += " " + retention.Message;
                     ApplyChoices(await Task.Run(() => LoadChoices(store)));
                 }
+                else if (retention is { Committed: false } && retention.Message.StartsWith("Automatic retention removed nothing", StringComparison.Ordinal))
+                    refreshNote += " " + retention.Message; // a skipped cycle says why
             }
             catch (Exception ex)
             {
