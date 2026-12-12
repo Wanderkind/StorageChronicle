@@ -37,28 +37,29 @@ One poll of the scheduled task. Each due drive gets its checkpoint before its ch
 or failing check never repeats in the same poll, and drives never write each other's values.
 $Registry needs GetValue(name, default), SetValue(name, value, kind) and GetValueNames().
 #>
-function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$Now, [scriptblock]$SignIn, [scriptblock]$Run, [switch]$Quick) {
+# Parameter names are deliberately unusual: PowerShell names are case-insensitive, and a caller's
+# script block such as { $signIn } must still find the caller's variable, not a parameter here.
+function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$UtcClock, [scriptblock]$SignInSource, [scriptblock]$RunDrive, [switch]$Quick) {
     $drives = Get-DiskJanitorDriveKeys $Registry
     $schedules = @{}
     foreach ($drive in $drives) { $schedules[$drive] = Read-DiskJanitorSchedule $Registry $drive }
     if ($Quick) {
-        $pollTime = & $Now
+        $pollTime = & $UtcClock
         $any = $false
         foreach ($drive in $drives) {
             if (Test-DiskJanitorInterval $pollTime $schedules[$drive] (Read-DiskJanitorScheduleLast $Registry $drive)) { $any = $true; break }
         }
         if (-not $any) { return @() }
     }
-    $signInTime = & $SignIn
+    $signInTime = [datetime](& $SignInSource)
     $ran = [Collections.Generic.List[string]]::new()
     foreach ($drive in $drives) {
         $schedule = Read-DiskJanitorSchedule $Registry $drive
-        # Names are case-insensitive in PowerShell, so a local named like the $Now parameter would replace it.
-        $checkTime = & $Now
+        $checkTime = & $UtcClock
         if (-not (Test-DiskJanitorDue $signInTime $checkTime $schedule (Read-DiskJanitorScheduleLast $Registry $drive))) { continue }
         $Registry.SetValue("${drive}LastAutomaticCheck", $checkTime.ToFileTimeUtc(), [Microsoft.Win32.RegistryValueKind]::QWord)
         $ran.Add($drive)
-        try { & $Run $drive }
+        try { & $RunDrive $drive }
         catch { Write-Error -ErrorAction Continue "$drive automatic check failed. $($_.Exception.Message)" }
     }
     return ,$ran
