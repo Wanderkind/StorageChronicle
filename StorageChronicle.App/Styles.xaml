@@ -4,6 +4,9 @@
          apply; status is always stated in words, never by color alone. -->
     <BooleanToVisibilityConverter x:Key="BooleanToVisibility"/>
 
+    <!-- A subtle row stripe; App.xaml.cs replaces it with the window color in high contrast. -->
+    <SolidColorBrush x:Key="AlternateRowBrush" Color="#F5F7F9"/>
+
     <!-- Secondary explanatory text. -->
     <Style x:Key="Caption" TargetType="TextBlock">
         <Setter Property="Foreground" Value="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"/>

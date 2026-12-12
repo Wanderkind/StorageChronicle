@@ -105,7 +105,11 @@ public partial class DiskJanitorTab
         ReviewOnlyToggle.Content = only ? "Show settings" : "Show review only";
     }
 
-    private void ShowProgress(bool visible) => Progress.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+    private void ShowProgress(bool visible)
+    {
+        Progress.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        Announcer.Announce(OperationText); // start and end of each long operation
+    }
 
     private void Mode_Changed(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
@@ -231,13 +235,18 @@ public partial class DiskJanitorTab
     {
         if (CleanupCoordinator.Active is { StopRequested: true })
             return;
+        bool phaseChanged = _lastPhase != update.Phase;
+        _lastPhase = update.Phase;
         OperationText.Text = update.Phase switch
         {
             "inventory" => $"Checking eligible files… {update.Rule} · {update.Eligible:N0} eligible so far. Nothing is deleted by this check.",
             "execute" => $"Removing reviewed files… {update.Removed:N0} removed ({Format(update.RemovedBytes)}), {update.Skipped:N0} skipped.",
             _ => update.Message ?? OperationText.Text
         };
+        if (phaseChanged) Announcer.Announce(OperationText);
     });
+
+    private string? _lastPhase;
 
     private void Cancel_Click(object sender, RoutedEventArgs e) => RequestStop();
 
@@ -297,7 +306,7 @@ public partial class DiskJanitorTab
             string digest = CleanupPlanSerializer.Digest(bytes);
             if (run.Plan?.PlanDigest != digest)
                 throw new InvalidDataException("The preview does not match the engine's report. Preview again.");
-            var plan = CleanupPlanSerializer.Parse(bytes);
+            var plan = await Task.Run(() => CleanupPlanSerializer.Parse(bytes)); // large previews never block the window
             if (plan.Drive != EngineDrive)
                 throw new InvalidDataException("The engine returned a preview for another drive.");
             _review = new(plan, bytes, digest);
@@ -311,7 +320,7 @@ public partial class DiskJanitorTab
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // only the dashboard estimate is affected
             }
-            var selection = carry is not null && carry.Plan.Drive == plan.Drive ? carry.CarryTo(plan) : CleanupSelection.All(plan);
+            var selection = await Task.Run(() => carry is not null && carry.Plan.Drive == plan.Drive ? carry.CarryTo(plan) : CleanupSelection.All(plan));
             PreviewPane.Show(selection, DescribeSkips(plan) + run.Diagnostics);
             _lastSelection = null;
             OperationText.Text = plan.Complete

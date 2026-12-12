@@ -346,6 +346,7 @@ public partial class MainWindow : Window
                 $"{summary.NoticeCount:N0} total notices. " +
                 $"Elapsed: {(summary.FinishedUtc - summary.StartedUtc).TotalSeconds:F1}s." +
                 refreshNote;
+            Announcer.Announce(StatusText);
             SummaryText.Text = string.Join(Environment.NewLine,
                 saved.FirstIssues.Select(i =>
                     $"[{i.Severity}] {i.Code}: {i.Path} — {i.Detail}"));
@@ -450,6 +451,7 @@ public partial class MainWindow : Window
             ReconciliationDetailsText.Text = FormatReconciliation(evidence);
             StatusText.Text = $"Comparison #{baseline.Id} → #{current.Id}: " +
                 $"{report.ChangeCount:N0} changed file groups";
+            Announcer.Announce(StatusText);
             SummaryText.Text =
                 $"Observed free-space loss:         {Signed(evidence.FreeSpaceLossBytes)}\n" +
                 $"Volume used-space delta:          {Signed(evidence.VolumeUsedChangeBytes)}\n" +

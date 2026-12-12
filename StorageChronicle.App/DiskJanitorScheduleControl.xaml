@@ -4,7 +4,7 @@
              Loaded="Schedule_Loaded">
     <GroupBox Header="Automatic checks" Padding="10" Margin="0,0,0,12">
         <DockPanel>
-            <TextBlock x:Name="ScheduleStatus" DockPanel.Dock="Bottom" Margin="0,7,0,0" Foreground="DimGray"
+            <TextBlock x:Name="ScheduleStatus" DockPanel.Dock="Bottom" Margin="0,7,0,0" Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"
                        TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
             <WrapPanel>
                 <CheckBox x:Name="AutomaticChecks" Content="Enable automatic checks" VerticalAlignment="Center"
