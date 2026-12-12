@@ -361,6 +361,154 @@ public sealed class SnapshotMaintenanceTests : IDisposable
         AssertHealthy(store);
     }
 
+    private static long[] Ids(SqliteSnapshotRepository store) => store.List().Select(snapshot => snapshot.Id).Order().ToArray();
+
+    /// <summary>
+    /// v0.2.1 task 5: another connection disables retention after automatic retention planned. The
+    /// disable commits first, so nothing may be removed under the old authorization.
+    /// </summary>
+    [Fact]
+    public void DisableBetweenPlanAndApplyPreservesHistory()
+    {
+        var (store, a, b, comparisons) = Fixture();
+        store.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        long justSaved = store.Save(Snap(Path.Combine(_root, "alpha"), 400, ("x", 15, "X")));
+        var before = Ids(store);
+        var reports = store.ListComparisonsForManager().Select(row => row.Id).Order().ToArray();
+        Assert.NotEmpty(store.PlanRetention(store.ReadRetentionPolicy(), Base.AddYears(2)).SnapshotIds); // retention would remove history
+
+        var other = new SqliteSnapshotRepository(Database); // a second connection, as another window would use
+        store.AfterRetentionPlanned = () => other.SaveRetentionPolicy(other.ReadRetentionPolicy() with { Enabled = false });
+        var report = store.ApplyRetentionAfterSave(Base.AddYears(2));
+
+        Assert.False(report?.Committed ?? false, report?.Message);
+        Assert.Equal(before, Ids(store));
+        Assert.Contains(justSaved, Ids(store));
+        Assert.Equal(reports, store.ListComparisonsForManager().Select(row => row.Id).Order().ToArray());
+        Assert.False(store.ReadRetentionPolicy().Enabled);
+        AssertHealthy(store);
+    }
+
+    private static long[] ReportIds(SqliteSnapshotRepository store) => store.ListComparisonsForManager().Select(row => row.Id).Order().ToArray();
+
+    public static TheoryData<string> CompetingChanges => new()
+    {
+        "max-age", "minimum", "disable-reenable-identical", "protect", "competing-removal", "new-comparison", "new-snapshot",
+    };
+
+    /// <summary>
+    /// v0.2.1 task 5: any change committed by another connection between planning and removal makes
+    /// automatic retention skip the cycle. Survivors, dependent reports and database health are checked.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(CompetingChanges))]
+    public void RetentionSkipsWhenAuthorizationOrHistoryChangesAfterPlanning(string change)
+    {
+        var (store, a, b, comparisons) = Fixture();
+        if (change == "new-comparison") // a1-a2 is cached in the fixture; clear it so the competing writer adds it anew
+            store.ApplyComparisonCachePrune(store.PlanComparisonCachePrune(null, [comparisons[0]]), CancellationToken.None);
+        store.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        var planned = store.PlanRetention(store.ReadRetentionPolicy(), Base.AddYears(2)).SnapshotIds;
+        Assert.Equal([a[1], b[0]], planned); // a1 is protected, a3 and b2 are the newest per root
+        var other = new SqliteSnapshotRepository(Database);
+        var expectedSnapshots = Ids(store).ToList();
+        var expectedReports = ReportIds(store).ToList();
+        store.AfterRetentionPlanned = () =>
+        {
+            switch (change)
+            {
+                case "max-age": other.SaveRetentionPolicy(new RetentionPolicy(true, 1000, 1)); break;
+                case "minimum": other.SaveRetentionPolicy(new RetentionPolicy(true, 1, 2)); break;
+                case "disable-reenable-identical":
+                    other.SaveRetentionPolicy(new RetentionPolicy(false, 1, 1));
+                    other.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+                    break;
+                case "protect": other.SetProtected(b[0], true); break;
+                case "competing-removal":
+                    var removal = other.PlanSnapshotRemoval([b[0]]);
+                    other.ApplySnapshotRemoval(removal, CancellationToken.None);
+                    expectedSnapshots.Remove(b[0]);
+                    expectedReports.RemoveAll(id => removal.DependentComparisonIds.Contains(id));
+                    break;
+                case "new-comparison":
+                    expectedReports.Add(other.CompareAndStore(a[0], a[1]).Id); // depends on the planned candidate a2
+                    break;
+                case "new-snapshot":
+                    expectedSnapshots.Add(other.Save(Snap(Path.Combine(_root, "beta"), 5, ("q", 130, "Q"))));
+                    break;
+            }
+        };
+        var report = store.ApplyRetentionAfterSave(Base.AddYears(2));
+        Assert.NotNull(report);
+        Assert.False(report.Committed, report.Message);
+        Assert.Contains("removed nothing", report.Message);
+        Assert.Equal(expectedSnapshots.Order(), Ids(store));
+        Assert.Equal(expectedReports.Order(), ReportIds(store));
+        Assert.Equal(2, CountRows("snapshot_files", "snapshot_id", a[1])); // the planned candidate kept its rows
+        AssertHealthy(store);
+    }
+
+    [Fact]
+    public void RetentionWaitsOutABusyWriterAndRollsBackOnCancellation()
+    {
+        var (store, a, b, _) = Fixture();
+        store.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        var before = Ids(store);
+        var reports = ReportIds(store);
+
+        // Another connection holds the write lock: nothing is removed and the cycle is skipped.
+        using (var writer = new SqliteConnection($"Data Source={Database};Pooling=False"))
+        {
+            writer.Open();
+            store.BusyTimeoutSeconds = 1;
+            SqliteTransaction? held = null;
+            store.AfterRetentionPlanned = () => held = writer.BeginTransaction(deferred: false);
+            var busy = store.ApplyRetentionAfterSave(Base.AddYears(2));
+            Assert.False(busy!.Committed);
+            Assert.Contains("busy", busy.Message);
+            held!.Rollback();
+        }
+        Assert.Equal(before, Ids(store));
+
+        // Cancellation before commit rolls every maintenance change back.
+        store.BusyTimeoutSeconds = 30;
+        using var cancel = new CancellationTokenSource();
+        store.AfterRetentionPlanned = cancel.Cancel;
+        Assert.Throws<OperationCanceledException>(() => store.ApplyRetentionAfterSave(Base.AddYears(2), cancel.Token));
+        Assert.Equal(before, Ids(store));
+        Assert.Equal(reports, ReportIds(store));
+        AssertHealthy(store);
+
+        // Unchanged authorization and history: exactly the reviewed set is removed and the commit is recorded.
+        store.AfterRetentionPlanned = null;
+        var applied = store.ApplyRetentionAfterSave(Base.AddYears(2));
+        Assert.True(applied!.Committed, applied.Message);
+        Assert.Equal(before.Except([a[1], b[0]]).Order(), Ids(store));
+        Assert.Equal(0, CountRows("snapshot_files", "snapshot_id", a[1]));
+        var saved = store.SaveRetentionPolicy(new RetentionPolicy(false, 1, 1));
+        Assert.NotNull(saved.LastAutomaticRemovalUtc); // a later disable reports the earlier commit, without undoing it
+        AssertHealthy(store);
+    }
+
+    [Fact]
+    public void EverySaveIncrementsTheRetentionRevisionAndCorruptSettingsDisable()
+    {
+        var (store, _, _, _) = Fixture();
+        long first = store.SaveRetentionPolicy(new RetentionPolicy(true, 30, 2)).Revision;
+        long second = store.SaveRetentionPolicy(new RetentionPolicy(true, 30, 2)).Revision;
+        Assert.Equal(first + 1, second);
+        Assert.Equal(second, store.ReadRetentionAuthorization().Revision);
+        using (var connection = new SqliteConnection($"Data Source={Database};Pooling=False"))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE maintenance_settings SET value='x' WHERE key='retention.revision';";
+            command.ExecuteNonQuery();
+        }
+        Assert.False(store.ReadRetentionAuthorization().Policy.Enabled);
+        Assert.Null(store.ApplyRetentionAfterSave(Base.AddYears(2)));
+    }
+
     private static string Hash(string path) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)));
 
     [Fact]

@@ -347,9 +347,13 @@ public partial class SnapshotManagerControl : UserControl
             RetentionText.Text = error ?? "";
             return;
         }
-        await RunAsync(() => { store.SaveRetentionPolicy(draft); return null; },
-            draft.Enabled ? "Automatic retention is on. It runs after each successful scan." : "Automatic retention is off.",
+        RetentionSaveResult? saved = null;
+        await RunAsync(() => { saved = store.SaveRetentionPolicy(draft); return null; },
+            draft.Enabled ? "Automatic retention is on. It runs after each successful scan." : "Automatic retention is off from now on.",
             changesHistory: false);
+        // Report the real commit order: a removal that committed before this save is not undone by it.
+        if (!draft.Enabled && saved?.LastAutomaticRemovalUtc is { } last && DateTimeOffset.UtcNow - last < TimeSpan.FromMinutes(10))
+            ManagerStatusText.Text += $" An automatic removal had already committed at {last.ToLocalTime():T}, before this change; it is not undone.";
     }
 
     private async Task RunAsync(Func<MaintenanceReport?> work, string? success, bool changesHistory)
