@@ -177,7 +177,7 @@ function Write-DataDriveOutcome([string]$Outcome, [Nullable[long]]$Before, [Null
             'OK' { Set-ScheduledOutcome 'NoAction' "$label is at or above its trigger." }
             'No items removed' { Set-ScheduledOutcome 'NoAction' $(if ($Details) { $Details } else { 'Nothing was eligible.' }) }
             'Deferred' { Set-ScheduledOutcome 'Deferred' $Details }
-            'Cleanup complete' { Set-ScheduledOutcome 'Cleaned' "$label cleanup completed." }
+            'Cleanup complete' { Set-ScheduledOutcome 'Cleaned' ("$label cleanup completed." + $(if ($null -eq $After) { ' Final free space unavailable.' } else { '' })) }
             'Partial' { Set-ScheduledOutcome 'Partial' $Details }
             default { Set-ScheduledOutcome $(if ($deleted) { 'Partial' } else { 'Failed' }) $Details }
         }
@@ -188,12 +188,18 @@ function Write-DataDriveOutcome([string]$Outcome, [Nullable[long]]$Before, [Null
             $status = switch -CaseSensitive ($Outcome) {
                 'OK' { 'NoAction' } 'No items removed' { 'NoAction' } 'Deferred' { 'Deferred' } 'Partial' { 'Partial' }
                 'Completed with errors' { 'Partial' }
-                'Cleanup complete' { if ($After -and $dataThresholds -and $After -ge $dataThresholds.Target) { 'TargetReached' } else { 'GoalUnmet' } }
+                'Cleanup complete' {
+                    if ($null -eq $After) { 'SelectionCompleted' } # unknown final free space: neither reached nor missed
+                    elseif ($dataThresholds -and $After -ge $dataThresholds.Target) { 'TargetReached' } else { 'GoalUnmet' }
+                }
                 default { 'Failed' }
             }
             $record = New-CleanupResult $dataDriveKey 'Scheduled' $status $Details
             $record['freeBeforeBytes'] = $Before
             $record['freeAfterBytes'] = $After
+            if ($null -eq $After -and $Outcome -ceq 'Cleanup complete') {
+                $record['measurementWarning'] = 'Final free space unavailable. The measured change is unknown.'
+            }
             $record['finishedUtc'] = Get-CleanupUtcText ([datetime]::UtcNow)
             Write-CleanupRunRecord (Join-Path (Get-CleanupRunDirectory (Confirm-PriorityRoot) $dataDriveKey) "$cleanupRunId.json") $record
         } catch { Log 'WARN' "Could not record the scheduled $label result. $($_.Exception.Message)" }
@@ -1336,7 +1342,7 @@ function Complete-SystemProtocol {
     $freeNow = Free
     $protocolResult['volumeId'] = $volumeId
     $protocolResult['freeBeforeBytes'] = $freeNow
-    $protocolResult['freeAfterBytes'] = $freeNow
+    $protocolResult['lastObservedFreeBytes'] = $freeNow # only the executor's final measurement sets freeAfterBytes
     if ($PlanDirectory) {
         $warnings = @(if ($planIncomplete) { $planIncomplete })
         $plan = New-CleanupPlan 'System' $volumeId $systemRoot $settingsRevision $prioritiesRevision (-not $planIncomplete) $warnings $target $freeNow $planEntries $planSkips
@@ -1737,23 +1743,29 @@ try {
             $protocolFinished = $true
             return
         }
-        $after = Free
-        Log 'INFO' "$volumeLabel free after run: $(Size $after)"
+        # The final reading is separate from earlier ones. If it fails, nothing is claimed about free space,
+        # no toast or growth report is based on it, and the check's outcome stays what the run did.
+        $after = $null
+        try { $after = Free } catch { Log 'WARN' "Final free space unavailable. $($_.Exception.Message)" }
+        $finalNote = if ($null -eq $after) { ' Final free space unavailable.' } else { '' }
+        if ($null -ne $after) { Log 'INFO' "$volumeLabel free after run: $(Size $after)" }
         if ($deferral) {
-            Set-ScheduledOutcome $(if ($removedCount -gt 0) { 'Partial' } else { 'Deferred' }) "$deferralLabel paused: $deferral."
+            Set-ScheduledOutcome $(if ($removedCount -gt 0) { 'Partial' } else { 'Deferred' }) "$deferralLabel paused: $deferral.$finalNote"
         } elseif ($budgetHit) {
-            Set-ScheduledOutcome $(if ($removedCount -gt 0) { 'Partial' } else { 'Failed' }) 'The run reached its time limit before every step was checked.'
+            Set-ScheduledOutcome $(if ($removedCount -gt 0) { 'Partial' } else { 'Failed' }) "The run reached its time limit before every step was checked.$finalNote"
+        } elseif ($null -eq $after) {
+            Set-ScheduledOutcome $(if ($removedCount -gt 0) { 'Cleaned' } else { 'NoAction' }) "$removedCount item(s) removed.$finalNote"
         } else {
             Set-ScheduledOutcome $(if ($removedCount -gt 0) { 'Cleaned' } else { 'NoAction' }) "$removedCount item(s) removed; $volumeLabel has $(Size $after) free."
         }
-        if (-not $TestRoot -and $after -lt $threshold) { Log 'WARN' "$volumeLabel is still below $(GiB $threshold). Investigate the growth manually." }
-        if (-not $TestRoot -and -not $WhatIf -and -not $deferral) {
+        if (-not $TestRoot -and $null -ne $after -and $after -lt $threshold) { Log 'WARN' "$volumeLabel is still below $(GiB $threshold). Investigate the growth manually." }
+        if (-not $TestRoot -and -not $WhatIf -and -not $deferral -and $null -ne $after) {
             if ($removedCount -gt 0 -and $after -gt $before) {
                 Send-CleanupToast ('DiskJanitor freed {0:N2} GiB; {1} now {2:N2} GiB free' -f (($after - $before) / 1GB), $volumeLabel, ($after / 1GB))
             }
             if ($after -lt $threshold) { Send-CleanupToast "$volumeLabel still low $([char]0x2014) investigate" }
         }
-        if (-not $TestRoot -and -not $deferral -and $after -lt $target -and $runClock.Elapsed -lt $runBudget) {
+        if (-not $TestRoot -and -not $deferral -and $null -ne $after -and $after -lt $target -and $runClock.Elapsed -lt $runBudget) {
             Write-GrowthReport
         }
     } finally { Pop-Location }

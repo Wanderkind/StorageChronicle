@@ -433,7 +433,9 @@ function Invoke-DataDriveCleanup([switch]$Preview, [switch]$IgnoreTrigger, [swit
             }
             finally { if ($folderHandle) { $folderHandle.Dispose() } }
         }
-        $after = Get-DataDriveFree $dataDriveRoot
+        $after = $null
+        try { $after = Get-DataDriveFree $dataDriveRoot }
+        catch { Log 'DATA' "$dataDriveLabel final free space unavailable | $($_.Exception.GetBaseException().Message)" }
         if ($Preview) { Log 'DATA' "$dataDriveLabel preview found $count candidates totaling $(Size $bytes)." }
         else {
             $outcome = if ($deadlineHit) { 'Partial' } elseif ($firstFailure) { 'Completed with errors' }
@@ -463,7 +465,7 @@ function Invoke-DataDrivePlanProtocol([string]$StateRoot) {
     $free = Get-DataDriveFree $dataDriveRoot
     $protocolResult['volumeId'] = $volumeId
     $protocolResult['freeBeforeBytes'] = $free
-    $protocolResult['freeAfterBytes'] = $free
+    $protocolResult['lastObservedFreeBytes'] = $free # only the executor's final measurement sets freeAfterBytes
     if ($PlanDirectory) {
         $warnings = @(if ($planIncomplete) { $planIncomplete })
         $plan = New-CleanupPlan $dataDriveKey $volumeId $dataDriveRoot $revision $revision (-not $planIncomplete) $warnings $target $free $planEntries $planSkips

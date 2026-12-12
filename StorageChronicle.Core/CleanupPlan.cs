@@ -146,6 +146,15 @@ public sealed record CleanupResult(
 
     /// <summary>Selected files never attempted because the run stopped first. Null in older records.</summary>
     public int? UnattemptedCount { get; init; }
+
+    /// <summary>
+    /// Set when the final free-space measurement failed. FreeAfterBytes and the measured change are then
+    /// unknown (null); confirmed removals are unaffected. It never authorizes another attempt.
+    /// </summary>
+    public string? MeasurementWarning { get; init; }
+
+    /// <summary>The last reading taken during the run, for diagnostics only; never a final measurement.</summary>
+    public long? LastObservedFreeBytes { get; init; }
 }
 
 /// <summary>The reviewed entry at which a manual run stopped, and why.</summary>

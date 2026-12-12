@@ -97,7 +97,9 @@ function Write-Request($Reviewed, [string[]]$Selected, [string]$Mode = 'AllSelec
 
 # A fake volume: free space grows by the length of each deleted fixture file.
 function New-FakeVolume([long]$Free) {
-    $volume = [pscustomobject]@{ Free = $Free; Fail = $false; Clock = [datetime]::UtcNow; Step = [TimeSpan]::Zero }
+    # FailCall/FailMode make one specific read fail: throw, return $null, return an invalid value or return 0.
+    $volume = [pscustomobject]@{ Free = $Free; Fail = $false; Clock = [datetime]::UtcNow; Step = [TimeSpan]::Zero; Calls = 0
+        FailCall = 0; FailMode = 'throw' }
     return $volume
 }
 
@@ -105,7 +107,14 @@ function Invoke-Fixture($Transfer, $Fresh, $Volume, [datetime]$Deadline = [datet
         [scriptblock]$AfterRemoved = { param($Entry) }, [scriptblock]$Revalidate) {
     $parameters = @{
         Plan = $Transfer.Plan; Request = $Transfer.Request; Fresh = $Fresh; Deadline = $Deadline
-        GetFree = { if ($Volume.Fail) { throw 'fixture volume unavailable' }; $Volume.Free }.GetNewClosure()
+        GetFree = {
+            $Volume.Calls++
+            if ($Volume.Fail) { throw 'fixture volume unavailable' }
+            if ($Volume.FailCall -and $Volume.Calls -eq $Volume.FailCall) {
+                switch ($Volume.FailMode) { 'throw' { throw 'final probe failed (fixture)' } 'null' { return $null } 'invalid' { return 'not a number' } 'zero' { return 0L } }
+            }
+            $Volume.Free
+        }.GetNewClosure()
         Now = { $Volume.Clock = $Volume.Clock + $Volume.Step; $Volume.Clock }.GetNewClosure()
         Result = (New-CleanupResult 'System' 'Manual' 'Running' $null)
         OnRemoved = { param($Entry) $Volume.Free += [long]$Entry['length']; & $AfterRemoved $Entry }.GetNewClosure()
@@ -333,6 +342,77 @@ try {
         Assert-Equal 'ReviewRequired' $result.status 'a folder that became protected blocks'
         Assert-Equal 'location-changed' $result.offendingEntry['code'] 'protected folder code'
         Assert-True ([IO.File]::Exists($paths[0]) -and [IO.File]::Exists($paths[1])) 'nothing deleted'
+    }
+
+    # v0.2.1 task 6: a failed final probe never reuses the last pre-deletion reading.
+    Check 'FailedFinalProbeDoesNotReusePreviousSample' {
+        foreach ($mode in 'throw', 'null', 'invalid', 'zero') {
+            $folder = Join-Path $root "final-$mode"
+            $paths = @(New-Fixture $folder 'f1.tmp'; New-Fixture $folder 'f2.tmp')
+            $entries = Get-FixtureEntries $paths
+            $transfer = Write-Request (New-ReviewedPlan $entries) @('e0', 'e1')
+            $volume = New-FakeVolume 5000
+            $volume.FailCall = 4 # initial, before f1, before f2, final
+            $volume.FailMode = $mode
+            $record = Join-Path $root "final-$mode.json"
+            $result = Invoke-Fixture $transfer (ConvertTo-Fresh $entries) $volume -Record $record
+            Assert-Equal 2 $result.removedCount "confirmed removals kept ($mode)"
+            Assert-Equal 200 ([long]$result.removedBytes) "logical bytes kept ($mode)"
+            Assert-Equal 5000 ([long]$result.freeBeforeBytes) "initial reading kept ($mode)"
+            $saved = [IO.File]::ReadAllText($record)
+            if ($mode -eq 'zero') {
+                Assert-True ($null -ne $result.freeAfterBytes -and [long]$result.freeAfterBytes -eq 0) 'a legitimate zero reading is kept'
+                Assert-True (-not $result.measurementWarning) 'no warning for a real reading'
+                Assert-True ($saved -match '"freeAfterBytes":0') "zero serialized ($saved)"
+            } else {
+                Assert-True ($null -eq $result.freeAfterBytes) "final free space is unknown, not the stale 5100 ($mode, got $($result.freeAfterBytes))"
+                Assert-True ($result.measurementWarning -match 'unavailable') "warning recorded ($mode)"
+                Assert-True ($saved -match '"freeAfterBytes":null' -and $saved -match 'measurementWarning') "serialized as null with the warning ($mode)"
+                Assert-Equal 'SelectionCompleted' $result.status "the selection result is kept, without a measured claim ($mode)"
+            }
+        }
+
+        # Goal modes cannot claim the goal from a failed final reading.
+        $folder = Join-Path $root 'final-goal'
+        $paths = @(New-Fixture $folder 'g1.tmp')
+        $entries = Get-FixtureEntries $paths
+        $transfer = Write-Request (New-ReviewedPlan $entries 100000) @('e0') 'ReachTarget' -Target 100000
+        $volume = New-FakeVolume 99950
+        $volume.FailCall = 3
+        $result = Invoke-Fixture $transfer (ConvertTo-Fresh $entries) $volume
+        Assert-True ($result.status -notin 'TargetReached', 'GoalUnmet') "no verified or refuted goal from a failed probe ($($result.status))"
+        Assert-True ($null -eq $result.freeAfterBytes -and $result.measurementWarning -match 'unknown') 'the goal is reported as unknown'
+
+        # A final failure after cancellation keeps the cancellation.
+        $folder = Join-Path $root 'final-cancel'
+        $paths = @(New-Fixture $folder 'h1.tmp'; New-Fixture $folder 'h2.tmp')
+        $entries = Get-FixtureEntries $paths
+        $transfer = Write-Request (New-ReviewedPlan $entries) @('e0', 'e1')
+        $volume = New-FakeVolume 0
+        $volume.FailCall = 3 # initial, before h1, final (h2 is never attempted)
+        $delete = {
+            param($Entry, $FreshEntry)
+            $problem = [DiskJanitorPlan.Native]::Remove($Entry['path'], $Entry['identity'], [long]$Entry['lastWriteFileTimeUtc'], [long]$Entry['length'], [long]$FreshEntry.cutoff, $true)
+            $script:cleanupStopReason = 'Cancelled by the user.'
+            $problem
+        }
+        $result = Invoke-Fixture $transfer (ConvertTo-Fresh $entries) $volume -Delete $delete
+        Assert-Equal 'Cancelled' $result.status 'cancellation kept'
+        Assert-True ($null -eq $result.freeAfterBytes -and $result.measurementWarning) 'final unknown after cancellation'
+
+        # A null or invalid initial reading is a failure, never zero.
+        foreach ($mode in 'null', 'invalid') {
+            $folder = Join-Path $root "initial-$mode"
+            $paths = @(New-Fixture $folder 'i1.tmp')
+            $entries = Get-FixtureEntries $paths
+            $transfer = Write-Request (New-ReviewedPlan $entries) @('e0')
+            $volume = New-FakeVolume 0
+            $volume.FailCall = 1
+            $volume.FailMode = $mode
+            $result = Invoke-Fixture $transfer (ConvertTo-Fresh $entries) $volume
+            Assert-Equal 'Failed' $result.status "an invalid first reading fails ($mode)"
+            Assert-True ([IO.File]::Exists($paths[0])) "nothing deleted ($mode)"
+        }
     }
 
     Check 'Stop modes and free-space edge cases' {

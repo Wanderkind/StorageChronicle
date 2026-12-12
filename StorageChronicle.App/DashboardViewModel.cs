@@ -78,7 +78,8 @@ internal static class DashboardData
             {
                 attention = last.NeedsAttention;
                 string change = last.FreeBefore is { } before && last.FreeAfter is { } after
-                    ? $", observed free-space change {(after - before >= 0 ? "+" : "")}{Format(after - before)}" : "";
+                    ? $", observed free-space change {(after - before >= 0 ? "+" : "")}{Format(after - before)}"
+                    : last.MeasurementWarning is not null ? ", files removed; final free space unavailable" : "";
                 lastRun = $"{(attention ? "Needs attention: " : "")}{last.Source} {last.When.ToLocalTime():g} · {last.Status}{change}";
             }
         }

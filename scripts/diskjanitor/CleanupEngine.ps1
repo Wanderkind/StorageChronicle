@@ -472,6 +472,7 @@ function New-CleanupResult([string]$Drive, [string]$Source, [string]$Status, [st
         startedUtc = (Get-CleanupUtcText ([datetime]::UtcNow)); finishedUtc = $null; skippedReasons = @{}; errors = @()
         ownerProcessId = $process.Id; ownerStartUtc = (Get-CleanupUtcText $process.StartTime); lastUpdateUtc = $null
         reviewRequired = $false; offendingEntry = $null; unattemptedCount = $null
+        lastObservedFreeBytes = $null; measurementWarning = $null
     }
 }
 
@@ -500,6 +501,19 @@ function Wait-CleanupFixtureBarrier {
     $release = Join-Path $script:cleanupFixtureHooks "continue-$script:cleanupFixtureRemovals"
     $deadline = [datetime]::UtcNow.AddSeconds(30)
     while (-not [IO.File]::Exists($release) -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+}
+
+# Reads free space as whole bytes. An empty, non-numeric or negative reading is a failure and never
+# becomes zero through a PowerShell conversion; a legitimate zero reading is kept.
+function Read-CleanupFree([scriptblock]$GetFree) {
+    $value = @(& $GetFree) | Select-Object -Last 1
+    if ($null -eq $value) { throw 'the reading was empty' }
+    if (-not ($value -is [long] -or $value -is [int] -or $value -is [uint32] -or $value -is [uint64] -or $value -is [double] -or $value -is [decimal])) {
+        throw 'the reading was not a number'
+    }
+    $bytes = [long]$value
+    if ($bytes -lt 0) { throw 'the reading was negative' }
+    return $bytes
 }
 
 <#
@@ -588,11 +602,13 @@ function Invoke-CleanupPlanExecution {
         $skips[$Reason] = 1 + [int]$skips[$Reason]
         $Result['skippedReasons'] = $skips
     }
-    try { $startFree = [long](& $GetFree) } catch {
+    try { $startFree = Read-CleanupFree $GetFree } catch {
         return Complete-CleanupResult $Result 'Failed' "Could not measure free space before cleanup ($($_.Exception.Message))." $RecordPath
     }
     $Result['freeBeforeBytes'] = $startFree
-    $Result['freeAfterBytes'] = $startFree
+    # The last observed reading is progress only; freeAfterBytes is set solely by the final measurement.
+    $Result['lastObservedFreeBytes'] = $startFree
+    $Result['freeAfterBytes'] = $null
     if ($RecordPath) { Write-CleanupRunRecord $RecordPath $Result }
     $status = $null
     $reason = $null
@@ -605,8 +621,8 @@ function Invoke-CleanupPlanExecution {
         $stop = Test-CleanupStopRequested
         if ($stop) { $status = 'Cancelled'; $reason = $stop; break }
         if ((& $Now) -ge $Deadline) { $status = 'Partial'; $reason = 'Stopped at the time limit before every selected file was processed.'; break }
-        try { $free = [long](& $GetFree) } catch { $status = 'Failed'; $reason = "Free-space measurement failed ($($_.Exception.Message)). Stopped safely."; break }
-        $Result['freeAfterBytes'] = $free
+        try { $free = Read-CleanupFree $GetFree } catch { $status = 'Failed'; $reason = "Free-space measurement failed ($($_.Exception.Message)). Stopped safely."; break }
+        $Result['lastObservedFreeBytes'] = $free
         if (Test-CleanupGoalReached $mode $startFree $free $target $requested) { $status = 'TargetReached'; break }
         if ([string]$entry['ruleId'] -cne $currentRule) {
             $currentRule = [string]$entry['ruleId']
@@ -647,7 +663,15 @@ function Invoke-CleanupPlanExecution {
         Write-CleanupEvent @{ type = 'progress'; phase = 'execute'; rule = $currentRule; removed = $Result['removedCount']
             removedBytes = $Result['removedBytes']; skipped = $Result['skippedCount'] }
     }
-    try { $Result['freeAfterBytes'] = [long](& $GetFree) } catch { $errors.Add("Free space after cleanup is unavailable ($($_.Exception.Message)).") }
+    # The final measurement is separate from every earlier reading. If it fails, the final free space and
+    # the measured change are unknown; confirmed removals stay as recorded. Nothing is retried or deleted.
+    $finalFree = $null
+    try { $finalFree = Read-CleanupFree $GetFree }
+    catch {
+        $Result['measurementWarning'] = "Final free space unavailable ($($_.Exception.Message)). The measured change is unknown."
+        $errors.Add($Result['measurementWarning'])
+    }
+    $Result['freeAfterBytes'] = $finalFree
     $Result['errors'] = @($errors)
     $Result['unattemptedCount'] = [Math]::Max(0, $ordered.Count - $attempted)
     if ($offending) {
@@ -660,10 +684,14 @@ function Invoke-CleanupPlanExecution {
             'The reviewed selection is no longer valid. Preview again before cleaning up.'
     }
     if (-not $status) {
-        $after = $Result['freeAfterBytes']
+        $after = $finalFree
         if ($mode -ceq 'AllSelected') {
             $status = if ($Result['skippedCount'] -gt 0) { 'Partial' } else { 'SelectionCompleted' }
             if ($status -eq 'Partial') { $reason = "$($Result['skippedCount']) selected file(s) were skipped by safety checks." }
+        } elseif ($null -eq $after) {
+            # Without a final reading the goal is neither verified nor refuted.
+            $status = if ($Result['skippedCount'] -gt 0) { 'Partial' } else { 'SelectionCompleted' }
+            $reason = 'Every selected file was processed. The final free-space reading failed, so whether the goal was reached is unknown.'
         } elseif (Test-CleanupGoalReached $mode $startFree $after $target $requested) { $status = 'TargetReached' }
         else {
             $status = 'GoalUnmet'

@@ -497,6 +497,8 @@ public partial class DiskJanitorTab
             text += $" {result.RemovedCount:N0} of {result.SelectedCount:N0} selected file(s) removed ({Format(result.RemovedBytes)} by file size)";
         if (result.MeasuredFreeChangeBytes is { } change && result.Status is not (CleanupStatus.PreviewComplete or CleanupStatus.PreviewIncomplete))
             text += $"; measured free-space change {(change >= 0 ? "+" : "")}{Format(change)}";
+        if (result.MeasurementWarning is not null)
+            text += result.RemovedCount > 0 ? ". Files removed. Final free space unavailable" : ". Final free space unavailable";
         if (result.Status is not (CleanupStatus.PreviewComplete or CleanupStatus.PreviewIncomplete or CleanupStatus.Busy or CleanupStatus.ReviewRequired))
             text += ".";
         if (!string.IsNullOrWhiteSpace(result.StopReason))
@@ -533,7 +535,8 @@ public partial class DiskJanitorTab
                 return;
             }
             LastRunText.Text = $"{last.When.ToLocalTime():g}  ·  {last.Source}  ·  {last.Status}" + (last.NeedsAttention ? "  ·  needs attention" : "");
-            LastRunDetails.Text = $"{VolumeRoot.TrimEnd('\\')} {Format(last.FreeBefore)} free before, {Format(last.FreeAfter)} after" +
+            string after = last.FreeAfter is null && last.MeasurementWarning is not null ? "final free space unavailable" : $"{Format(last.FreeAfter)} after";
+            LastRunDetails.Text = $"{VolumeRoot.TrimEnd('\\')} {Format(last.FreeBefore)} free before, {after}" +
                 (last.Removed is { } removed ? $" · {removed:N0} file(s) removed ({Format(last.RemovedBytes)} by file size)" : "") +
                 (string.IsNullOrWhiteSpace(last.Reason) ? "" : Environment.NewLine + last.Reason);
         }
