@@ -131,6 +131,30 @@ try {
     Start-Sleep -Milliseconds 700
     Get-LayoutBounds 'maximized' $window $scale
 
+    # Dashboard and Snapshot manager at the same sizes: their main actions must stay reachable.
+    foreach ($size in @(@{ Name = 'default 1120x760'; W = 1120; H = 760 }, @{ Name = 'minimum 850x600'; W = 850; H = 600 })) {
+        [void][LayoutNative]::ShowWindow($handle, 9)
+        [void][LayoutNative]::SetWindowPos($handle, [IntPtr]::Zero, 40, 40, [int]($size.W * $scale), [int]($size.H * $scale), 0x0004)
+        Start-Sleep -Milliseconds 500
+        foreach ($page in @(@{ Tab = 'Dashboard'; Ids = @('SeriesChoice', 'RecordButton') }, @{ Tab = 'Snapshot manager'; Ids = @('SnapshotsGrid', 'RemoveButton', 'CompactButton', 'SaveRetentionButton') })) {
+            (FindName $window $page.Tab).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+            Start-Sleep -Milliseconds 600
+            $client = $window.Current.BoundingRectangle
+            foreach ($id in $page.Ids) {
+                $element = Find $window $id 5
+                # Controls inside a scrolling page may be scrolled into view by keyboard focus; require that they exist and fit.
+                $rect = $element.Current.BoundingRectangle
+                $reachable = -not $rect.IsEmpty -and $rect.Width -gt 0 -and $rect.Height -gt 0 -and $rect.Width -le $client.Width
+                if ($page.Tab -eq 'Snapshot manager') { $reachable = $reachable -and $client.IntersectsWith($rect) -and $rect.Bottom -le $client.Bottom + 1 }
+                $results.Add([pscustomobject]@{ scenario = "$($size.Name) $($page.Tab)"; element = $id; width = [math]::Round($rect.Width)
+                    height = [math]::Round($rect.Height); onScreen = $reachable; enabled = $element.Current.IsEnabled; pass = $reachable })
+                if (-not $reachable) { $failures++ }
+            }
+        }
+    }
+    (FindName $window 'DiskJanitor').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    Start-Sleep -Milliseconds 500
+
     # Switching drives keeps the review on the first drive.
     $dataTab = Find $window 'DiskJanitorDataTab'
     Select-Element $dataTab

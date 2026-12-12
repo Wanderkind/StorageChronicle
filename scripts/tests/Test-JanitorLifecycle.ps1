@@ -395,6 +395,26 @@ try {
         catch { $threw = $_.Exception.Message -match 'budget exhausted' }
         Assert-True $threw 'pattern inventory reports the time limit'
     }
+    Check 'A drive that moved letters keeps identity-checked files and pauses folder rules' {
+        $priorityRoot = Join-Path $root 'remap-config'
+        $installRoot = Join-Path $root 'remap-install'
+        $logged = [Collections.Generic.List[string]]::new()
+        function Log($Level, $Message) { $logged.Add($Message) }
+        $dataDriveRoot = 'F:\'
+        . (Join-Path $EngineDirectory 'DataDriveCleanup.ps1')
+        $plan = '{"version":4,"root":"E:\\","groups":[' +
+            '{"path":"E:\\a.iso","kind":"exact","folderIdentity":null,"files":[{"path":"E:\\a.iso","identity":"' + ('b' * 40) + '","written":1,"length":1}]},' +
+            '{"path":"E:\\Logs","kind":"pattern","folderIdentity":"' + ('c' * 64) + '","files":[],"pattern":{"name":"*.log","recurse":false,"maxDepth":0,"olderThanDays":3}},' +
+            '{"path":"E:\\Old","kind":"exact","folderIdentity":"' + ('d' * 64) + '","files":[]}]}'
+        $parsed = ConvertFrom-Json $plan
+        ConvertTo-CurrentDataRoot $parsed
+        Assert-Equal 'F:\a.iso' $parsed.groups[0].path 'single file remapped'
+        Assert-Equal 'F:\a.iso' $parsed.groups[0].files[0].path 'its approval remapped'
+        Assert-Equal ('b' * 40) $parsed.groups[0].files[0].identity 'identity still required'
+        Assert-True ($parsed.groups[1].PSObject.Properties['moved'] -and $parsed.groups[2].PSObject.Properties['moved']) 'folder and pattern rules paused'
+        Assert-Equal 'E:\Logs' $parsed.groups[1].path 'paused rules keep their reviewed path'
+        Assert-True (($logged -join ' ') -match 'moved from E:') 'the move is logged'
+    }
 } finally {
     if ([IO.Directory]::Exists($root)) {
         Get-ChildItem -LiteralPath $root -Recurse -Force -Attributes ReparsePoint -ErrorAction SilentlyContinue |

@@ -36,7 +36,7 @@ foreach ($line in Get-Content -LiteralPath $evidencePath) {
     }
 }
 $release = & (Join-Path $PSScriptRoot 'Get-ReleaseVersion.ps1') -Tag $Version | ConvertFrom-Json
-foreach ($name in @('Commit','TestTotal','TestPassed','TestFailed','TestNotExecuted','TestReport','EngineLifecycle','EngineEndToEnd')) {
+foreach ($name in @('Commit','TestTotal','TestPassed','TestFailed','TestNotExecuted','TestReport','EngineLifecycle','EngineEndToEnd','EngineScheduling')) {
     if (-not $map.ContainsKey($name)) { throw "Verification evidence missing $name." }
 }
 if ($map['Commit'] -ne $commit) {
@@ -53,10 +53,10 @@ if (-not [int]::TryParse($map['TestTotal'], [ref]$testTotal) -or
     -not [int]::TryParse($map['TestNotExecuted'], [ref]$testSkipped)) {
     throw 'Test totals in verification evidence are not integers.'
 }
-if ($map['EngineLifecycle'] -ne 'pass' -or $map['EngineEndToEnd'] -ne 'pass') {
+if ($map['EngineLifecycle'] -ne 'pass' -or $map['EngineEndToEnd'] -ne 'pass' -or $map['EngineScheduling'] -ne 'pass') {
     throw 'The isolated DiskJanitor engine harnesses must pass before packaging.'
 }
-if ($testTotal -lt 150 -or $testPassed -ne $testTotal -or
+if ($testTotal -lt 200 -or $testPassed -ne $testTotal -or
     $testFailed -ne 0 -or $testSkipped -ne 0) {
     throw "Release gate not satisfied: $testPassed/$testTotal, failed=$testFailed, skipped=$testSkipped."
 }

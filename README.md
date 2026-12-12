@@ -6,6 +6,8 @@ Windows x64 preview builds are available on the [releases page](https://github.c
 
 ## What it does now
 
+StorageChronicle opens on a read-only **Dashboard**. For each DiskJanitor drive it shows free space and capacity (an offline or inaccessible drive shows as unavailable, never as zero), the estimated reclaimable space from the last complete cleanup preview with its age (or **Preview needed**), the last manual or automatic cleanup with its observed free-space change (interrupted or partial runs are marked **Needs attention**), and when the next automatic check is due. **Free-space history** plots real time-stamped readings (from each snapshot's start and end and from **Record free space now**) over time, breaks the line at long gaps, never draws a trend from one reading and lists every reading in a table. **Largest growing folders** uses the latest two snapshots of the same scan root and never lists a folder together with its own subfolders, so the values do not double count; if that pair has not been compared yet it offers **Compare** instead of computing it. Database storage links to the Snapshot manager. Opening the app or the dashboard never scans, previews, cleans, compares or asks for elevation, and every panel loads on its own.
+
 - Scans an existing directory or entire volume root (such as C:\). The **Browse…** button opens the native Windows folder picker; selecting a folder updates the path, but does not start scanning automatically.
 - Records file paths, logical size, best-effort NTFS allocated size, file identity, link count, and timestamps.
 - Records scan errors, excluded reparse points, volume capacity, and free space both before and after a scan.
@@ -97,6 +99,16 @@ Every step needs **Preview step… → Add step → Save order** before it can r
 
 On the first visit to the DiskJanitor page after upgrading, the app creates `drives.json` once. It does not change any existing setting: the system drive and D: keep reading their existing settings, priorities, plan files and schedule values, which are backed up first to `%LOCALAPPDATA%\DiskJanitor\migration-backup-<time>\`. The app compares the effective settings before and after and keeps the previous state if anything differs. To roll back, delete `drives.json` (added drives are then ignored and their schedules stop). An unreadable `drives.json` is never overwritten; restore `drives.json.bak` or add the drives again.
 
+## Privacy, upgrade and rollback
+
+Everything stays on this PC. The snapshot database contains file names and paths. DiskJanitor's per-user folder (`%LOCALAPPDATA%\DiskJanitor`) holds settings, plans for D: and added drives, run records (which can name skipped files) and short preview summaries without paths. A cleanup preview's file list is passed to the engine through a new folder under `%LOCALAPPDATA%\StorageChronicle\cleanup-transfer` that only your account can read; it is deleted after each use and leftovers are removed after a day. File paths are never passed on the command line. Logs, run records and backups are never part of a package or the repository.
+
+**Upgrading from preview.7 or earlier:** run the new app, then run the installer from the matching package (`DiskJanitor\Install-DiskJanitor.ps1`) or this repository. Settings, priorities, plans, schedules (including turned-off ones and their intervals), cooldowns and logs are kept; the installer only adds `CleanupEngine.ps1` and recompiles the launcher. Opening the DiskJanitor page once creates `drives.json` without changing any setting. Upgrading the app without the engine keeps snapshot features working and disables cleanup until the engine matches.
+
+**Compatibility:** app 0.2 needs engine 2.x (`cleanup-plan-v1`). Engine 2.x refuses the unrestricted manual run of older apps and asks you to update. Older engines read D: plans of version 1 to 3 only, so a plan that uses a filename pattern (version 4) makes them stop instead of guessing.
+
+**Rolling back:** install the previous app, then run the previous package's installer. Delete `drives.json` so added drives stop; D: plans that now contain filename patterns must be re-saved without them (or restored from `migration-backup-*`) for the old engine to read them.
+
 ## Start on Windows
 
 Requires the .NET 10 SDK and NuGet package restore:
@@ -107,6 +119,15 @@ Requires the .NET 10 SDK and NuGet package restore:
     dotnet run --project StorageChronicle.App
 
 Take a snapshot of a test directory, change a few files, take another snapshot, and compare them. Scan C:\ only after this smaller test works.
+
+Windows test harnesses (each uses invented data in a new folder under Temp and refuses to touch the installed engine, your DiskJanitor settings, HKCU schedules or scheduled tasks):
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\tests\Test-JanitorLifecycle.ps1   # engine: plans, deletion races, stop modes, cancellation, records
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\tests\Test-JanitorEndToEnd.ps1    # full engine against a fixture profile (run outside dotnet test)
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\tests\Test-JanitorScheduling.ps1  # launcher and dispatcher with a fake registry and clock
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\tests\Test-JanitorLayout.ps1      # UI bounds at three window sizes (needs a Release build)
+
+`Test-SnapshotManagerUi.ps1`, `Test-EnrolledDriveUi.ps1` and `Test-DashboardUi.ps1` drive the built app in a sandbox, and `Measure-Performance.ps1` compares startup with a baseline build. `scripts\verify-release-candidate.ps1 -UiTests` runs the unit tests and every harness for the exact commit. The sandbox variable `STORAGECHRONICLE_JANITOR_SANDBOX` isolates DiskJanitor settings for tests; `STORAGECHRONICLE_DB` alone does not.
 
 The database is saved to D:\StorageChronicleData\snapshots.db if D:\ exists; otherwise to %LOCALAPPDATA%\StorageChronicle\snapshots.db. Override with the STORAGECHRONICLE_DB environment variable (absolute path to a .db file). **Keep the database off the monitored volume whenever practical**, or it will contribute to the volume's own usage changes.
 

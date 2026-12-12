@@ -180,6 +180,20 @@ try {
         Assert-Equal 'Failed' $unknown.Result['status'] 'an unenrolled key fails closed'
     }
 
+    Check 'A run while another DiskJanitor session holds the lock reports Busy and deletes nothing' {
+        $preview = Invoke-Preview
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $mutex = [Threading.Mutex]::new($false, 'Global\DiskJanitor-' + $sid)
+        $held = $mutex.WaitOne(0)
+        try {
+            Assert-True $held 'the harness holds the per-user lock'
+            $paths = @($preview.Plan['entries'] | ForEach-Object { $_['path'] })
+            $run = Invoke-Execute $preview $paths
+            Assert-Equal 'Busy' $run.Result['status'] 'concurrent run is busy'
+            foreach ($path in $paths) { Assert-True ([IO.File]::Exists($path)) "kept $path" }
+        } finally { if ($held) { $mutex.ReleaseMutex() }; $mutex.Dispose() }
+    }
+
     Check 'The legacy D: run switch is refused' {
         $run = Invoke-Engine @('-RunDataDrive', ('A' * 64)) -WithoutFixture
         Assert-True ($run.ExitCode -ne 0 -and $run.Output -match 'reviewed cleanup plans') "message ($($run.Output))"
