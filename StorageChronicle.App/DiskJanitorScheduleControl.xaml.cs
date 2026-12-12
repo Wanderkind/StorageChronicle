@@ -12,8 +12,10 @@ public partial class DiskJanitorScheduleControl : UserControl
     public string Drive { get; set; } = "System";
 
     private DiskJanitorSchedule? _saved;
-    private string ValueName => Drive == "Data" ? "DataSchedule" : "SystemSchedule";
-    private string CheckpointName => Drive == "Data" ? "DataLastAutomaticCheck" : "SystemLastAutomaticCheck";
+    // System and Data use their existing value names; enrolled drives use their profile key.
+    private string ValueName => Drive + "Schedule";
+    private string CheckpointName => Drive + "LastAutomaticCheck";
+    private bool IsEnrolledDrive => Drive.StartsWith("Volume", StringComparison.Ordinal);
 
     /// <summary>Raised after a schedule is saved, so the next check can be shown at once.</summary>
     public event EventHandler? ScheduleSaved;
@@ -52,18 +54,20 @@ public partial class DiskJanitorScheduleControl : UserControl
         UpdateSave();
     }
 
+    private static JanitorEnvironment Janitor => JanitorEnvironment.Current;
+
     private static void EnsureAvailable()
     {
-        if (Registry.GetValue(DiskJanitorProcess.RegistrationKey, "ScheduleVersion", null) is not 1 ||
-            Registry.GetValue(DiskJanitorProcess.RegistrationKey, "InstallDirectory", null) is not string directory ||
+        if (Janitor.GetValue("ScheduleVersion") is not 1 ||
+            Janitor.GetValue("InstallDirectory") is not string directory ||
             !File.Exists(Path.Combine(directory, "DiskJanitorSchedule.ps1")))
             throw new IOException("Install the matching DiskJanitor engine to manage automatic checks.");
     }
 
     private DiskJanitorSchedule ReadSchedule() =>
-        Registry.GetValue(DiskJanitorProcess.RegistrationKey, ValueName, null) switch
+        Janitor.GetValue(ValueName) switch
         {
-            null => DiskJanitorSchedule.Default,
+            null => IsEnrolledDrive ? DiskJanitorSchedule.Default with { Enabled = false } : DiskJanitorSchedule.Default,
             string value => DiskJanitorSchedule.Parse(value),
             _ => throw new ArgumentException("The saved schedule is invalid.")
         };
@@ -106,9 +110,10 @@ public partial class DiskJanitorScheduleControl : UserControl
                 ScheduleStatus.Text = "The saved schedule changed. The latest settings are shown.";
                 return;
             }
+            // Only this drive's values change; the other drive's schedule and timer are untouched.
             if (draft.Enabled)
-                Registry.SetValue(DiskJanitorProcess.RegistrationKey, CheckpointName, DateTime.UtcNow.ToFileTimeUtc(), RegistryValueKind.QWord);
-            Registry.SetValue(DiskJanitorProcess.RegistrationKey, ValueName, draft.Serialize(), RegistryValueKind.String);
+                Janitor.SetValue(CheckpointName, DateTime.UtcNow.ToFileTimeUtc(), RegistryValueKind.QWord);
+            Janitor.SetValue(ValueName, draft.Serialize(), RegistryValueKind.String);
             _saved = draft;
             UpdateSave();
             ScheduleSaved?.Invoke(this, EventArgs.Empty);
@@ -140,7 +145,7 @@ public partial class DiskJanitorScheduleControl : UserControl
             return "Next automatic check: unavailable. " + ex.Message;
         }
 
-        DateTime? last = Registry.GetValue(DiskJanitorProcess.RegistrationKey, CheckpointName, null) is long value &&
+        DateTime? last = Janitor.GetValue(CheckpointName) is long value &&
             value > 0 && value <= DateTime.MaxValue.ToFileTimeUtc()
             ? DateTime.FromFileTimeUtc(value)
             : null;

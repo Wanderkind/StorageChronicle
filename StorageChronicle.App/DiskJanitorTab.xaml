@@ -3,114 +3,159 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:local="clr-namespace:StorageChronicle.App"
              Loaded="Tab_Loaded" Unloaded="Tab_Unloaded">
-    <Grid Margin="14">
+    <Grid Margin="8,4,8,4">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition x:Name="SettingsRow" Height="1*" MinHeight="60"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
+            <RowDefinition x:Name="PreviewRow" Height="2*" MinHeight="150"/>
         </Grid.RowDefinitions>
-        <GroupBox Header="Free-space thresholds (GiB)" Padding="10" Margin="0,0,0,12">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/>
-                </Grid.RowDefinitions>
-                <StackPanel Margin="0,0,14,0">
-                    <Label Target="{Binding ElementName=UrgentInput}" Content="_Urgent trigger" Padding="0,0,0,4"/>
-                    <TextBox x:Name="UrgentInput" Padding="7,4" TextChanged="Threshold_TextChanged"/>
-                </StackPanel>
-                <StackPanel Grid.Column="1" Margin="0,0,14,0">
-                    <Label Target="{Binding ElementName=PreventiveInput}" Content="_Preventive trigger" Padding="0,0,0,4"/>
-                    <TextBox x:Name="PreventiveInput" Padding="7,4" TextChanged="Threshold_TextChanged"/>
-                </StackPanel>
-                <StackPanel Grid.Column="2" Margin="0,0,14,0">
-                    <Label Target="{Binding ElementName=TargetInput}" Content="Cleanup _target" Padding="0,0,0,4"/>
-                    <TextBox x:Name="TargetInput" Padding="7,4" TextChanged="Threshold_TextChanged"/>
-                </StackPanel>
-                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Bottom">
-                    <Button x:Name="ReloadButton" Content="Reload saved" Padding="12,5" Click="Reload_Click"/>
-                    <Button x:Name="SaveButton" Content="Save settings" Padding="12,5" Margin="8,0,0,0"
-                            Click="Save_Click" IsEnabled="False"/>
-                </StackPanel>
-                <TextBlock Grid.Row="1" Grid.ColumnSpan="4" Margin="0,8,0,0" Foreground="DimGray"
-                           Text="Scheduled checks use the saved settings on their next run." TextWrapping="Wrap"/>
-            </Grid>
-        </GroupBox>
 
-        <local:DiskJanitorScheduleControl x:Name="ScheduleControl" Grid.Row="1"/>
-
-        <Expander Grid.Row="2" x:Name="PriorityExpander" Header="Cleanup priorities" Margin="0,0,0,12">
-            <DockPanel Margin="12,6,0,0" LastChildFill="True">
-                <TextBlock DockPanel.Dock="Bottom" x:Name="PriorityStatusText" Margin="0,6,0,0" Foreground="DimGray"
-                           Text="Steps run from top to bottom. Save the order to apply it." TextWrapping="Wrap"/>
-                <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
-                    <Label DockPanel.Dock="Left" Content="Available steps" Target="{Binding ElementName=AvailablePriorityChoice}"/>
-                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                        <Button x:Name="PreviewPriorityButton" Content="Preview step…" Padding="12,3"
-                                Margin="8,0,0,0" Click="PreviewPriority_Click" IsEnabled="False"/>
-                        <Button x:Name="AddPriorityButton" Content="Add step" Padding="12,3"
-                                Margin="8,0,0,0" Click="AddPriority_Click" IsEnabled="False"/>
-                    </StackPanel>
-                    <ComboBox x:Name="AvailablePriorityChoice" DisplayMemberPath="Label"
-                              SelectionChanged="PriorityOption_SelectionChanged" IsEnabled="False"/>
-                </DockPanel>
-                <StackPanel DockPanel.Dock="Right" Margin="10,0,0,0">
-                    <Button x:Name="RemovePriorityButton" Content="Remove step" Padding="12,3" Margin="0,0,0,4"
-                            Click="RemovePriority_Click" IsEnabled="False"/>
-                    <Button x:Name="MovePriorityUpButton" Content="Move up" Padding="12,3" Margin="0,0,0,4"
-                            Click="MovePriorityUp_Click" IsEnabled="False"/>
-                    <Button x:Name="MovePriorityDownButton" Content="Move down" Padding="12,3" Margin="0,0,0,4"
-                            Click="MovePriorityDown_Click" IsEnabled="False"/>
-                    <Button x:Name="RestorePriorityButton" Content="Restore default" Padding="12,3" Margin="0,0,0,4"
-                            Click="RestorePriority_Click" IsEnabled="False"/>
-                    <Button x:Name="SavePriorityButton" Content="Save order" Padding="12,3"
-                            Click="SavePriority_Click" IsEnabled="False"/>
-                </StackPanel>
-                <ListBox x:Name="PriorityList" DisplayMemberPath="Label" SelectionChanged="Priority_SelectionChanged" MinHeight="78" MaxHeight="150"
-                         ScrollViewer.HorizontalScrollBarVisibility="Auto"
-                         AutomationProperties.Name="Cleanup priority order"/>
-            </DockPanel>
-        </Expander>
-
-        <GroupBox Grid.Row="3" Header="Last and next run" Padding="10" Margin="0,0,0,12">
-            <DockPanel>
-                <Button DockPanel.Dock="Right" Content="Refresh" VerticalAlignment="Top" Padding="10,4"
-                        Margin="12,0,0,0" Click="Refresh_Click"/>
-                <StackPanel>
-                    <TextBlock x:Name="LastRunText" FontWeight="SemiBold" Text="Reading DiskJanitor history…" TextWrapping="Wrap"/>
-                    <TextBlock x:Name="LastRunDetails" Foreground="DimGray" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                    <TextBlock x:Name="NextRunText" Margin="0,8,0,0" TextWrapping="Wrap"
-                               AutomationProperties.LiveSetting="Polite"/>
-                </StackPanel>
-            </DockPanel>
-        </GroupBox>
-
-        <DockPanel Grid.Row="4" Margin="0,0,0,8">
-            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top" Margin="12,0,0,0">
-                <Button x:Name="PreviewButton" Content="Preview cleanup" Padding="12,6"
-                        Click="Preview_Click" IsEnabled="False"/>
-                <Button x:Name="RunButton" Content="Run cleanup…" Padding="12,6" Margin="8,0,0,0"
-                        Click="Run_Click" IsEnabled="False"/>
-            </StackPanel>
+        <!-- Drive header: always visible. -->
+        <DockPanel Grid.Row="0" Margin="0,0,0,6">
+            <Button x:Name="ReloadButton" DockPanel.Dock="Right" Content="_Reload saved" Padding="12,4"
+                    VerticalAlignment="Center" Click="Reload_Click"
+                    ToolTip="Discard unsaved edits on this drive and show the saved settings"/>
             <StackPanel>
-                <TextBlock Text="Manual cleanup" FontWeight="SemiBold"/>
-                <TextBlock x:Name="OperationText" Text="Preview eligible items before running cleanup."
-                           Foreground="DimGray" TextWrapping="Wrap" Margin="0,4,0,0"
-                           AutomationProperties.LiveSetting="Polite"/>
+                <TextBlock x:Name="VolumeText" FontWeight="SemiBold" TextWrapping="Wrap"
+                           Text="Reading drive…"/>
+                <TextBlock x:Name="EngineText" Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"
+                           TextWrapping="Wrap" Margin="0,2,0,0"/>
             </StackPanel>
         </DockPanel>
 
-        <TextBox x:Name="OutputBox" Grid.Row="5" IsReadOnly="True" TextWrapping="Wrap"
-                 VerticalScrollBarVisibility="Auto" Padding="9" FontFamily="Consolas" FontSize="12"
-                 AutomationProperties.Name="DiskJanitor run output"/>
+        <!-- Action bar: always visible, keyboard reachable. -->
+        <Border Grid.Row="1" BorderThickness="0,1,0,1" Padding="0,6,0,6" Margin="0,0,0,6"
+                BorderBrush="{DynamicResource {x:Static SystemColors.ActiveBorderBrushKey}}">
+            <DockPanel>
+                <WrapPanel DockPanel.Dock="Right" VerticalAlignment="Top" Margin="12,0,0,0">
+                    <Button x:Name="PreviewButton" Content="_Preview cleanup" Padding="12,5" Margin="0,0,8,0"
+                            Click="Preview_Click" IsEnabled="False"/>
+                    <Button x:Name="RunButton" Content="Delete selected…" Padding="12,5" Margin="0,0,8,0"
+                            Click="Run_Click" IsEnabled="False" Style="{DynamicResource DestructiveButton}"
+                            AutomationProperties.HelpText="Permanently deletes the reviewed files you selected"/>
+                    <Button x:Name="CancelButton" Content="_Cancel" Padding="12,5"
+                            Click="Cancel_Click" IsEnabled="False"/>
+                </WrapPanel>
+                <StackPanel>
+                    <WrapPanel>
+                        <Label Content="_Stop when" Target="{Binding ElementName=ModeChoice}" Padding="0,3,6,3"/>
+                        <ComboBox x:Name="ModeChoice" MinWidth="230" SelectionChanged="Mode_Changed"
+                                  AutomationProperties.Name="Stop condition">
+                            <ComboBoxItem Content="free space reaches the target"/>
+                            <ComboBoxItem Content="a specific amount is freed"/>
+                            <ComboBoxItem Content="all selected files are removed"/>
+                        </ComboBox>
+                        <TextBox x:Name="AmountInput" Width="70" Margin="8,0,4,0" Padding="4,2" IsEnabled="False"
+                                 TextChanged="Amount_Changed" AutomationProperties.Name="Amount to free in GiB"/>
+                        <TextBlock Text="GiB" VerticalAlignment="Center"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="ProjectionText" TextWrapping="Wrap" Margin="0,4,0,0"
+                               Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"/>
+                    <DockPanel Margin="0,4,0,0">
+                        <ProgressBar x:Name="Progress" DockPanel.Dock="Right" Width="120" Height="12" Margin="8,0,0,0"
+                                     IsIndeterminate="True" Visibility="Collapsed" AutomationProperties.Name="DiskJanitor progress"/>
+                        <TextBlock x:Name="OperationText" TextWrapping="Wrap"
+                                   Text="Preview eligible files before running cleanup."
+                                   AutomationProperties.LiveSetting="Polite"/>
+                    </DockPanel>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Settings, schedule, priorities and history scroll independently of the preview. -->
+        <ScrollViewer x:Name="SettingsScroll" Grid.Row="2" VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled" Focusable="False"
+                      AutomationProperties.Name="DiskJanitor settings">
+            <StackPanel Margin="0,0,6,0">
+                <GroupBox Header="Free-space thresholds (GiB)" Padding="8" Margin="0,0,0,8">
+                    <StackPanel>
+                        <WrapPanel>
+                            <StackPanel Margin="0,0,14,6" MinWidth="120">
+                                <Label Target="{Binding ElementName=UrgentInput}" Content="_Urgent trigger" Padding="0,0,0,3"/>
+                                <TextBox x:Name="UrgentInput" Padding="6,3" TextChanged="Threshold_TextChanged"/>
+                            </StackPanel>
+                            <StackPanel Margin="0,0,14,6" MinWidth="120">
+                                <Label Target="{Binding ElementName=PreventiveInput}" Content="Pre_ventive trigger" Padding="0,0,0,3"/>
+                                <TextBox x:Name="PreventiveInput" Padding="6,3" TextChanged="Threshold_TextChanged"/>
+                            </StackPanel>
+                            <StackPanel Margin="0,0,14,6" MinWidth="120">
+                                <Label Target="{Binding ElementName=TargetInput}" Content="Cleanup _target" Padding="0,0,0,3"/>
+                                <TextBox x:Name="TargetInput" Padding="6,3" TextChanged="Threshold_TextChanged"/>
+                            </StackPanel>
+                            <Button x:Name="SaveButton" Content="Save settings" Padding="12,4" VerticalAlignment="Bottom"
+                                    Margin="0,0,0,6" Click="Save_Click" IsEnabled="False"/>
+                        </WrapPanel>
+                        <TextBlock Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}" TextWrapping="Wrap"
+                                   Text="Scheduled checks use the saved settings: below the preventive trigger they clean up when the PC is idle on AC power, below the urgent trigger at once, and they stop at the target. Manual cleanup uses the stop condition above."/>
+                    </StackPanel>
+                </GroupBox>
+
+                <local:DiskJanitorScheduleControl x:Name="ScheduleControl"/>
+
+                <Expander x:Name="PriorityExpander" Header="Cleanup _priorities" Margin="0,0,0,8">
+                    <DockPanel Margin="12,6,0,0" LastChildFill="True">
+                        <TextBlock DockPanel.Dock="Bottom" x:Name="PriorityStatusText" Margin="0,6,0,0"
+                                   Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"
+                                   Text="Steps run from top to bottom. Save the order to apply it." TextWrapping="Wrap"/>
+                        <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                            <Label DockPanel.Dock="Left" Content="_Available steps" Target="{Binding ElementName=AvailablePriorityChoice}"/>
+                            <WrapPanel DockPanel.Dock="Right">
+                                <Button x:Name="PreviewPriorityButton" Content="Preview step…" Padding="12,3"
+                                        Margin="8,0,0,0" Click="PreviewPriority_Click" IsEnabled="False"/>
+                                <Button x:Name="AddPriorityButton" Content="Add step" Padding="12,3"
+                                        Margin="8,0,0,0" Click="AddPriority_Click" IsEnabled="False"/>
+                            </WrapPanel>
+                            <ComboBox x:Name="AvailablePriorityChoice" DisplayMemberPath="Label"
+                                      SelectionChanged="PriorityOption_SelectionChanged" IsEnabled="False"/>
+                        </DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Margin="10,0,0,0">
+                            <Button x:Name="RemovePriorityButton" Content="Remove step" Padding="12,3" Margin="0,0,0,4"
+                                    Click="RemovePriority_Click" IsEnabled="False"/>
+                            <Button x:Name="MovePriorityUpButton" Content="Move up" Padding="12,3" Margin="0,0,0,4"
+                                    Click="MovePriorityUp_Click" IsEnabled="False"/>
+                            <Button x:Name="MovePriorityDownButton" Content="Move down" Padding="12,3" Margin="0,0,0,4"
+                                    Click="MovePriorityDown_Click" IsEnabled="False"/>
+                            <Button x:Name="RestorePriorityButton" Content="Restore default" Padding="12,3" Margin="0,0,0,4"
+                                    Click="RestorePriority_Click" IsEnabled="False"/>
+                            <Button x:Name="SavePriorityButton" Content="Save order" Padding="12,3"
+                                    Click="SavePriority_Click" IsEnabled="False"/>
+                        </StackPanel>
+                        <ListBox x:Name="PriorityList" DisplayMemberPath="Label" SelectionChanged="Priority_SelectionChanged"
+                                 MinHeight="78" MaxHeight="150" ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                 AutomationProperties.Name="Cleanup priority order"/>
+                    </DockPanel>
+                </Expander>
+
+                <GroupBox Header="Last and next run" Padding="8" Margin="0,0,0,4">
+                    <DockPanel>
+                        <Button DockPanel.Dock="Right" Content="Refresh" VerticalAlignment="Top" Padding="10,3"
+                                Margin="12,0,0,0" Click="Refresh_Click"/>
+                        <StackPanel>
+                            <TextBlock x:Name="LastRunText" FontWeight="SemiBold" Text="Reading DiskJanitor history…" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="LastRunDetails" Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"
+                                       Margin="0,4,0,0" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="NextRunText" Margin="0,6,0,0" TextWrapping="Wrap"
+                                       AutomationProperties.LiveSetting="Polite"/>
+                        </StackPanel>
+                    </DockPanel>
+                </GroupBox>
+            </StackPanel>
+        </ScrollViewer>
+
+        <GridSplitter x:Name="Splitter" Grid.Row="3" Height="6" HorizontalAlignment="Stretch" ResizeDirection="Rows"
+                      ResizeBehavior="PreviousAndNext" Focusable="True" ShowsPreview="False"
+                      AutomationProperties.Name="Resize settings and preview" Background="Transparent"/>
+
+        <DockPanel Grid.Row="4">
+            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+                <ToggleButton x:Name="ReviewOnlyToggle" DockPanel.Dock="Right" Content="Show review only" Padding="8,1"
+                              Checked="ReviewOnly_Changed" Unchecked="ReviewOnly_Changed"
+                              ToolTip="Hide settings to give the reviewed files the whole area"/>
+                <TextBlock Text="Review" FontWeight="SemiBold" VerticalAlignment="Center"/>
+            </DockPanel>
+            <local:CleanupPreviewControl x:Name="PreviewPane"/>
+        </DockPanel>
     </Grid>
 </UserControl>

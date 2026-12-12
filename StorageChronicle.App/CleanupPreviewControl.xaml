@@ -1,0 +1,98 @@
+<UserControl x:Class="StorageChronicle.App.CleanupPreviewControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <DockPanel>
+        <TextBlock x:Name="SummaryText" DockPanel.Dock="Top" TextWrapping="Wrap" Margin="0,0,0,4"
+                   AutomationProperties.LiveSetting="Polite"
+                   Text="Preview eligible files to review them here. Nothing is deleted by a preview."/>
+        <TabControl x:Name="ReviewTabs">
+            <TabItem Header="_Files">
+                <DockPanel Margin="0,4,0,0">
+                    <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+                        <Label Content="Fi_lter" Target="{Binding ElementName=FilterInput}" Padding="0,3,6,3"/>
+                        <TextBox x:Name="FilterInput" MinWidth="180" Padding="4,2" Margin="0,0,12,0"
+                                 TextChanged="Filter_Changed" AutomationProperties.HelpText="Filter by path or step. Hidden files keep their selection."/>
+                        <Label Content="S_ort" Target="{Binding ElementName=SortChoice}" Padding="0,3,6,3"/>
+                        <ComboBox x:Name="SortChoice" MinWidth="150" SelectionChanged="Sort_Changed">
+                            <ComboBoxItem Content="Priority order"/>
+                            <ComboBoxItem Content="Largest first"/>
+                            <ComboBoxItem Content="Smallest first"/>
+                            <ComboBoxItem Content="Path"/>
+                            <ComboBoxItem Content="Oldest first"/>
+                        </ComboBox>
+                        <TextBlock x:Name="HiddenText" VerticalAlignment="Center" Margin="12,0,0,0" TextWrapping="Wrap"
+                                   AutomationProperties.LiveSetting="Polite"/>
+                    </WrapPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="2*" MinWidth="150" MaxWidth="400"/>
+                            <ColumnDefinition Width="6"/>
+                            <ColumnDefinition Width="5*" MinWidth="200"/>
+                        </Grid.ColumnDefinitions>
+                        <DataGrid x:Name="GroupsGrid" AutoGenerateColumns="False" CanUserAddRows="False" CanUserDeleteRows="False"
+                                  HeadersVisibility="Column" SelectionMode="Single" SelectionChanged="Groups_SelectionChanged"
+                                  IsReadOnly="False" AutomationProperties.Name="Cleanup steps in the preview">
+                            <DataGrid.Columns>
+                                <DataGridTemplateColumn Header="Include" Width="52">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <CheckBox IsChecked="{Binding Inclusion, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                      HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                      AutomationProperties.Name="{Binding AccessibleName}"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTextColumn Header="#" Binding="{Binding Priority}" Width="30" IsReadOnly="True"/>
+                                <DataGridTextColumn Header="Step" Binding="{Binding Label}" Width="*" IsReadOnly="True"/>
+                                <DataGridTextColumn Header="Selected" Binding="{Binding Counts}" Width="80" IsReadOnly="True"/>
+                                <DataGridTextColumn Header="Estimate" Binding="{Binding Estimate}" Width="80" IsReadOnly="True"/>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                        <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Stretch" Background="Transparent"
+                                      AutomationProperties.Name="Resize steps and files"/>
+                        <DataGrid x:Name="EntriesGrid" Grid.Column="2" AutoGenerateColumns="False" CanUserAddRows="False"
+                                  CanUserDeleteRows="False" CanUserSortColumns="False" EnableRowVirtualization="True"
+                                  EnableColumnVirtualization="True" VirtualizingPanel.IsVirtualizing="True"
+                                  VirtualizingPanel.VirtualizationMode="Recycling" HeadersVisibility="Column"
+                                  SelectionMode="Extended" PreviewKeyDown="Entries_PreviewKeyDown"
+                                  AutomationProperties.Name="Reviewed files"
+                                  AutomationProperties.HelpText="Space includes or excludes the selected rows" MinHeight="60">
+                            <DataGrid.Columns>
+                                <DataGridTemplateColumn Header="Include" Width="58">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <CheckBox IsChecked="{Binding IsSelected, UpdateSourceTrigger=PropertyChanged}"
+                                                      IsEnabled="{Binding CanSelect}" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                      AutomationProperties.Name="{Binding AccessibleName}"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTextColumn Header="Size" Binding="{Binding Size}" Width="80" IsReadOnly="True"/>
+                                <DataGridTextColumn Header="On disk" Binding="{Binding OnDisk}" Width="80" IsReadOnly="True"/>
+                                <DataGridTextColumn Header="Modified" Binding="{Binding Modified}" Width="125" IsReadOnly="True"/>
+                                <DataGridTextColumn Header="File" Binding="{Binding Path}" Width="*" MinWidth="160" IsReadOnly="True"/>
+                                <DataGridTextColumn Header="Step" Binding="{Binding Rule}" Width="120" IsReadOnly="True"/>
+                                <DataGridTextColumn Header="Why eligible" Binding="{Binding Reason}" Width="170" IsReadOnly="True"/>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </Grid>
+                </DockPanel>
+            </TabItem>
+            <TabItem x:Name="SkippedTab" Header="_Skipped">
+                <DataGrid x:Name="SkippedGrid" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False"
+                          EnableRowVirtualization="True" HeadersVisibility="Column" Margin="0,4,0,0"
+                          AutomationProperties.Name="Items the preview skipped, with reasons">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Item" Binding="{Binding Path}" Width="*"/>
+                        <DataGridTextColumn Header="Reason it was skipped" Binding="{Binding Reason}" Width="*"/>
+                    </DataGrid.Columns>
+                </DataGrid>
+            </TabItem>
+            <TabItem x:Name="DetailsTab" Header="_Details">
+                <TextBox x:Name="DetailsBox" IsReadOnly="True" TextWrapping="Wrap" Margin="0,4,0,0"
+                         VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12" Padding="6"
+                         AutomationProperties.Name="DiskJanitor diagnostics"/>
+            </TabItem>
+        </TabControl>
+    </DockPanel>
+</UserControl>

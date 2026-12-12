@@ -135,6 +135,10 @@ $dataModule = 'DataDriveCleanup.ps1'
 $includeDataModule = '# DiskJanitor capability: data-drive-cleanup-v1' -cin
     @(Get-Content -LiteralPath (Join-Path $sourceDirectory $scriptName) -TotalCount 8)
 if ($includeDataModule) { Confirm-RegularScript (Join-Path $sourceDirectory $dataModule) }
+$cleanupEngine = 'CleanupEngine.ps1'
+$includeCleanupEngine = '# DiskJanitor capability: cleanup-plan-v1' -cin
+    @(Get-Content -LiteralPath (Join-Path $sourceDirectory $scriptName) -TotalCount 16)
+if ($includeCleanupEngine) { Confirm-RegularScript (Join-Path $sourceDirectory $cleanupEngine) }
 $escapedLauncher = [Security.SecurityElement]::Escape($launcherPath)
 $escapedDirectory = [Security.SecurityElement]::Escape($workingDirectory)
 $startAt = [DateTimeOffset]::UtcNow.AddMinutes(1).ToString('yyyy-MM-ddTHH:mm:sszzz', [Globalization.CultureInfo]::InvariantCulture)
@@ -208,6 +212,8 @@ try {
         if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
     }
     Copy-InstalledScript $launcherSource (Join-Path $workingDirectory 'DiskJanitorLauncher.cs')
+    # Dependencies first, the main engine last, so a partly copied upgrade never runs a new engine with old modules.
+    if ($includeCleanupEngine) { Copy-InstalledScript (Join-Path $sourceDirectory $cleanupEngine) (Join-Path $workingDirectory $cleanupEngine) }
     if ($includeDataModule) { Copy-InstalledScript (Join-Path $sourceDirectory $dataModule) (Join-Path $workingDirectory $dataModule) }
     Copy-InstalledScript (Join-Path $sourceDirectory $scheduleName) $schedulePath
     Copy-InstalledScript (Join-Path $sourceDirectory $scriptName) $scriptPath

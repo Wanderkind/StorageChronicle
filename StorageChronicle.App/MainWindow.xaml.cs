@@ -52,6 +52,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        VersionText.Text = "Version " + AppVersion.Display;
         string windowsDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         if (Path.GetPathRoot(windowsDirectory) is { } systemRoot)
             DiskJanitorSystemTab.Header = systemRoot.TrimEnd(Path.DirectorySeparatorChar);
@@ -65,6 +66,36 @@ public partial class MainWindow : Window
         DatabaseLocationText.Text = "Metadata database (local only): " + dbPath;
         StatusText.Text = "Opening snapshot database …";
         Loaded += async (_, _) => await InitializeDatabaseAsync(dbPath);
+        SnapshotManager.HistoryChanged += async (_, _) => await ReloadHistoryAsync();
+        Dashboard.OpenDriveRequested += async (_, key) => await OpenDriveAsync(key);
+        Dashboard.OpenManagerRequested += (_, _) => ResultsTabs.SelectedItem = SnapshotManagerPage;
+        Dashboard.CompareRequested += (_, pair) => OpenComparison(pair.Baseline, pair.Current);
+        SnapshotManager.BusyChanged += (_, busy) =>
+        {
+            _maintenanceBusy = busy;
+            ScanButton.IsEnabled = !busy && _repository is not null && _scanCancellation is null && _compareCancellation is null;
+            UpdateCompareButtonState();
+        };
+    }
+
+    private bool _maintenanceBusy;
+
+    // After history changes, reload every selector and drop results that referred to removed snapshots.
+    private async Task ReloadHistoryAsync()
+    {
+        var store = _repository;
+        if (store is null) return;
+        try
+        {
+            var (choices, shadows) = await Task.Run(() => (LoadChoices(store), LoadShadowChoices(store)));
+            ApplyChoices(choices);
+            ApplyShadowChoices(shadows);
+            StatusText.Text = "Snapshot history updated.";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = "Snapshot list could not be refreshed: " + ex.Message;
+        }
     }
 
     private void ResultsTabs_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
@@ -73,6 +104,24 @@ public partial class MainWindow : Window
             return;
 
         bool showingJanitor = ReferenceEquals(ResultsTabs.SelectedItem, DiskJanitorPage);
+        bool showingManager = ReferenceEquals(ResultsTabs.SelectedItem, SnapshotManagerPage);
+        bool showingDashboard = ReferenceEquals(ResultsTabs.SelectedItem, DashboardPage);
+        SubtitleText.Text = showingJanitor
+            ? "Preview eligible files and review permanent cleanup."
+            : showingManager
+                ? "Manage stored snapshot history, cached reports and database storage."
+                : showingDashboard
+                    ? "Overview of drives, history and cleanup from stored evidence · read-only."
+                    : "Read-only snapshot comparison · File allocation is not the same as total volume usage.";
+        if (showingDashboard && _dashboardReady)
+            _ = Dashboard.RefreshAsync();
+        showingManager |= showingDashboard;
+        if (showingManager)
+            _ = SnapshotManager.RefreshAsync();
+        DrivePanel.Visibility = showingJanitor ? Visibility.Visible : Visibility.Collapsed;
+        if (showingJanitor)
+            _ = EnsureDrivesAsync();
+        showingJanitor |= showingManager;
         Visibility visibility = showingJanitor ? Visibility.Collapsed : Visibility.Visible;
         SnapshotScanPanel.Visibility = SnapshotComparisonPanel.Visibility = SnapshotSummaryPanel.Visibility = visibility;
         SnapshotSummaryRow.Height = new GridLength(showingJanitor ? 0 : 175);
@@ -92,10 +141,17 @@ public partial class MainWindow : Window
             ApplyShadowChoices(shadowChoices);
             ScanButton.IsEnabled = MeasureShadowButton.IsEnabled = true;
             StatusText.Text = "Ready.";
+            Dashboard.Attach(repository);
+            _dashboardReady = true;
+            _ = Dashboard.RefreshAsync();
+            await SnapshotManager.AttachAsync(repository);
         }
         catch (Exception ex)
         {
             StatusText.Text = "Could not initialize database: " + ex.Message;
+            Dashboard.Attach(null);
+            _dashboardReady = true;
+            _ = Dashboard.RefreshAsync().ContinueWith(_ => Dispatcher.Invoke(() => Dashboard.ShowDatabaseError(ex.Message)));
             ScanButton.IsEnabled = CompareButton.IsEnabled = MeasureShadowButton.IsEnabled = false;
             MessageBox.Show(this,
                 "Could not open the snapshot database:\n" + dbPath + "\n\n" + ex.Message,
@@ -191,7 +247,7 @@ public partial class MainWindow : Window
     private void UpdateCompareButtonState()
     {
         CompareButton.IsEnabled =
-            _repository is not null && _scanCancellation is null &&
+            _repository is not null && _scanCancellation is null && !_maintenanceBusy &&
             _compareCancellation is null && !_loadingPage &&
             BaselineChoice.SelectedItem is SnapshotChoice baseline &&
             CurrentChoice.SelectedItem is SnapshotChoice current &&
@@ -237,7 +293,9 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_maintenanceBusy) return;
         _scanCancellation = new CancellationTokenSource();
+        SnapshotManager.SetExternalBusy(true);
         ScanButton.IsEnabled = false;
         BrowseButton.IsEnabled = false;
         CompareButton.IsEnabled = false;
@@ -268,12 +326,27 @@ public partial class MainWindow : Window
             {
                 refreshNote = " Snapshot list could not be refreshed: " + ex.Message;
             }
+            // Optional retention runs only after a successful save, outside the save's transaction.
+            try
+            {
+                var retention = await Task.Run(() => store.ApplyRetentionAfterSave(DateTimeOffset.UtcNow));
+                if (retention is { Committed: true })
+                {
+                    refreshNote += " " + retention.Message;
+                    ApplyChoices(await Task.Run(() => LoadChoices(store)));
+                }
+            }
+            catch (Exception ex)
+            {
+                refreshNote += " Automatic retention did not run: " + ex.Message;
+            }
             var summary = saved.Summary;
             StatusText.Text = $"Saved snapshot #{saved.Id}: {summary.FileCount:N0} files, " +
                 $"{summary.ErrorCount:N0} read failures, " +
                 $"{summary.NoticeCount:N0} total notices. " +
                 $"Elapsed: {(summary.FinishedUtc - summary.StartedUtc).TotalSeconds:F1}s." +
                 refreshNote;
+            Announcer.Announce(StatusText);
             SummaryText.Text = string.Join(Environment.NewLine,
                 saved.FirstIssues.Select(i =>
                     $"[{i.Severity}] {i.Code}: {i.Path} — {i.Detail}"));
@@ -293,6 +366,8 @@ public partial class MainWindow : Window
             scanRunning = false;
             _scanCancellation.Dispose();
             _scanCancellation = null;
+            SnapshotManager.SetExternalBusy(false);
+            _ = SnapshotManager.RefreshAsync();
             ScanButton.IsEnabled = true;
             BrowseButton.IsEnabled = true;
             CancelButton.IsEnabled = false;
@@ -320,7 +395,9 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_maintenanceBusy) return;
         _compareCancellation = new CancellationTokenSource();
+        SnapshotManager.SetExternalBusy(true);
         BaselineChoice.IsEnabled = false;
         CurrentChoice.IsEnabled = false;
         ScanButton.IsEnabled = false;
@@ -374,6 +451,7 @@ public partial class MainWindow : Window
             ReconciliationDetailsText.Text = FormatReconciliation(evidence);
             StatusText.Text = $"Comparison #{baseline.Id} → #{current.Id}: " +
                 $"{report.ChangeCount:N0} changed file groups";
+            Announcer.Announce(StatusText);
             SummaryText.Text =
                 $"Observed free-space loss:         {Signed(evidence.FreeSpaceLossBytes)}\n" +
                 $"Volume used-space delta:          {Signed(evidence.VolumeUsedChangeBytes)}\n" +
@@ -406,6 +484,8 @@ public partial class MainWindow : Window
             showFolderProgress = false;
             _compareCancellation.Dispose();
             _compareCancellation = null;
+            SnapshotManager.SetExternalBusy(false);
+            _ = SnapshotManager.RefreshAsync();
             CancelCompareButton.IsEnabled = false;
             BaselineChoice.IsEnabled = true;
             CurrentChoice.IsEnabled = true;
@@ -934,6 +1014,140 @@ public partial class MainWindow : Window
         lines.Add("This is not an itemized explanation of Windows-managed storage.");
         lines.Add("Do not add parent and child folder totals or delete system files based on the residual.");
         return string.Join(Environment.NewLine, lines);
+    }
+
+    private bool _drivesLoaded;
+    private bool _dashboardReady;
+
+    // Links from the dashboard keep unrelated drafts: they only switch pages and selections.
+    private async Task OpenDriveAsync(string key)
+    {
+        ResultsTabs.SelectedItem = DiskJanitorPage;
+        await EnsureDrivesAsync();
+        foreach (var item in DriveTabs.Items.OfType<System.Windows.Controls.TabItem>())
+        {
+            if (item.Content is DiskJanitorTab tab && tab.Drive == key)
+            {
+                DriveTabs.SelectedItem = item;
+                return;
+            }
+        }
+    }
+
+    private void OpenComparison(long baseline, long current)
+    {
+        ResultsTabs.SelectedItem = FileChangesPage;
+        if ((CurrentChoice.ItemsSource as IEnumerable<SnapshotChoice>)?.FirstOrDefault(choice => choice.Id == current) is not { } currentChoice)
+            return;
+        CurrentChoice.SelectedItem = currentChoice;
+        if ((BaselineChoice.ItemsSource as IEnumerable<SnapshotChoice>)?.FirstOrDefault(choice => choice.Id == baseline) is { } baselineChoice)
+            BaselineChoice.SelectedItem = baselineChoice;
+        ComparisonHintText.Text = $"Snapshots #{baseline} and #{current} are selected. Select Compare to build the report.";
+        CompareButton.Focus();
+    }
+
+    private static string SystemMount =>
+        Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows)) ?? @"C:\";
+
+    // Creates drive profiles from the existing settings once (never changing them) and shows enrolled drives.
+    private async Task EnsureDrivesAsync()
+    {
+        if (_drivesLoaded) return;
+        _drivesLoaded = true;
+        var janitor = JanitorEnvironment.Current;
+        try
+        {
+            if (janitor.GetValue("InstallDirectory") is null)
+            {
+                AddDriveButton.IsEnabled = false;
+                DriveProfilesText.Text = "Install DiskJanitor to add drives.";
+                return;
+            }
+            string engine = janitor.ResolveInstallDirectory();
+            string configuration = janitor.ConfigurationDirectory;
+            var registry = janitor.Snapshot(["SystemSchedule", "DataSchedule", "SystemLastAutomaticCheck", "DataLastAutomaticCheck",
+                "InstallDirectory", "ScheduleVersion"]);
+            string system = SystemMount;
+            var result = await Task.Run(() => DriveProfileMigration.Migrate(configuration, engine, registry, system,
+                VolumeIdentity.TryVolumeId(system), Directory.Exists(@"D:\") ? VolumeIdentity.TryVolumeId(@"D:\") : null, DateTimeOffset.UtcNow));
+            if (result.Status == MigrationStatus.Failed)
+            {
+                AddDriveButton.IsEnabled = false;
+                DriveProfilesText.Text = result.Message;
+                return;
+            }
+            foreach (var profile in result.Profiles!.Profiles.Where(profile => profile.Role == DriveRole.Extra))
+                AddDriveTab(profile);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
+        {
+            AddDriveButton.IsEnabled = false;
+            DriveProfilesText.Text = "Drive profiles are unavailable: " + ex.Message;
+        }
+    }
+
+    private System.Windows.Controls.TabItem AddDriveTab(DriveProfile profile)
+    {
+        var tab = new DiskJanitorTab { Drive = profile.Key, Profile = profile };
+        var item = new System.Windows.Controls.TabItem { Header = $"{profile.DisplayName} ({profile.Mount.TrimEnd('\\')})", Content = tab };
+        System.Windows.Automation.AutomationProperties.SetName(item, $"{profile.DisplayName} drive");
+        DriveTabs.Items.Add(item);
+        return item;
+    }
+
+    private async void AddDrive_Click(object sender, RoutedEventArgs e)
+    {
+        var janitor = JanitorEnvironment.Current;
+        try
+        {
+            string configuration = janitor.ConfigurationDirectory;
+            var set = DriveProfileSet.Load(configuration) ?? throw new InvalidDataException("Open the DiskJanitor tab again to prepare drive profiles.");
+            string system = SystemMount;
+            var volumes = await Task.Run(() => VolumeIdentity.Discover(system));
+            var enrolled = set.Profiles.Select(profile => profile.VolumeId).OfType<string>().ToHashSet(StringComparer.Ordinal);
+            if (AddDriveDialog.Ask(this, volumes, enrolled) is not { } choice)
+                return;
+            var (next, profile, rules) = DriveProfileMigration.Enroll(set, choice.Candidate, choice.Name, DateTimeOffset.UtcNow);
+            // The rule file exists before the profile refers to it; automatic checks start off.
+            DiskJanitorDataPlan.Save(Path.Combine(configuration, "drives"), profile.Key + ".json", rules, null);
+            next.Save(configuration);
+            janitor.SetValue(profile.ScheduleValue, new DiskJanitorSchedule(false, 30).Serialize(), Microsoft.Win32.RegistryValueKind.String);
+            DriveTabs.SelectedItem = AddDriveTab(profile);
+            DriveProfilesText.Text = $"Added {profile.DisplayName}. Preview and save its rules, then turn on automatic checks if you want them.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException or InvalidOperationException)
+        {
+            DriveProfilesText.Text = ex.Message;
+        }
+    }
+
+    private bool _closeAfterCleanup;
+
+    // Closing during DiskJanitor work offers to keep the window open or to stop after the current
+    // file and close once the engine has written its final report. Other processes are never killed.
+    private async void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        if (CleanupCoordinator.Active is not { } operation)
+            return;
+        e.Cancel = true;
+        if (_closeAfterCleanup)
+            return;
+        bool? stop = ChoiceDialog.Show(this, "DiskJanitor is still working",
+            $"{operation.Description} is still running.\n\nCancel and close stops after the current file, records what was done " +
+            "and then closes StorageChronicle. Keep window open lets it finish.",
+            ("Keep window open", false, true), ("Cancel and close", true, false));
+        if (stop != true)
+            return;
+        _closeAfterCleanup = true;
+        operation.RequestStop();
+        StatusText.Text = "Stopping DiskJanitor after the current file…";
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        timer.Tick += (_, _) => Title = $"StorageChronicle — stopping after the current file ({watch.Elapsed.TotalSeconds:N0} s)";
+        timer.Start();
+        await CleanupCoordinator.WhenIdle();
+        timer.Stop();
+        Close();
     }
 
     private static string Signed(long? value) => value is null

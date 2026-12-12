@@ -61,6 +61,8 @@ public sealed partial class SqliteSnapshotRepository
         EnsureComparisonSchema(connection);
         EnsureFolderSchema(connection);
         EnsureShadowStorageSchema(connection);
+        EnsureMaintenanceSchema(connection);
+        EnsureDashboardSchema(connection);
     }
 
     public long Save(DiskSnapshot snapshot)
@@ -235,14 +237,14 @@ public sealed partial class SqliteSnapshotRepository
             DataSource = DatabasePath,
             Mode = SqliteOpenMode.ReadWriteCreate,
             Pooling = false,
-            DefaultTimeout = 30
+            DefaultTimeout = BusyTimeoutSeconds
         };
         var connection = new SqliteConnection(builder.ToString());
         connection.Open();
         connection.CreateCollation("SC_ORDINAL_NOCASE",
             (a, b) => PathComparer.Instance.Compare(a, b));
         using var pragma = connection.CreateCommand();
-        pragma.CommandText = "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=30000; " +
+        pragma.CommandText = $"PRAGMA foreign_keys=ON; PRAGMA busy_timeout={BusyTimeoutSeconds * 1000}; " +
                              "PRAGMA temp_store=FILE; PRAGMA cache_size=-8192;";
         pragma.ExecuteNonQuery();
         return connection;

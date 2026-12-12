@@ -1,0 +1,103 @@
+<UserControl x:Class="StorageChronicle.App.DashboardControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+        <StackPanel Margin="8">
+            <DockPanel Margin="0,0,0,8">
+                <Button DockPanel.Dock="Right" Content="_Refresh" Padding="12,3" Click="Refresh_Click"
+                        ToolTip="Read stored history and current free space again. Nothing is scanned or cleaned."/>
+                <TextBlock x:Name="DashboardStatusText" TextWrapping="Wrap" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"
+                           Text="Overview from stored evidence. The dashboard never scans, previews or cleans anything by itself."/>
+            </DockPanel>
+
+            <GroupBox Header="Drives" Padding="6" Margin="0,0,0,8">
+                <ItemsControl x:Name="DrivesList" Focusable="False" AutomationProperties.Name="Drives">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border BorderThickness="1" Padding="10" Margin="0,0,8,8" Width="340"
+                                    BorderBrush="{DynamicResource {x:Static SystemColors.ActiveBorderBrushKey}}">
+                                <StackPanel>
+                                    <TextBlock Text="{Binding Title}" FontWeight="SemiBold" FontSize="15"/>
+                                    <TextBlock Text="{Binding Space}" Margin="0,4,0,2" TextWrapping="Wrap"/>
+                                    <ProgressBar Value="{Binding UsedPercent, Mode=OneWay}" Height="10" Maximum="100"
+                                                 Visibility="{Binding SpaceKnown, Converter={StaticResource BooleanToVisibility}}"
+                                                 AutomationProperties.Name="Used space, percent"/>
+                                    <TextBlock Text="{Binding SpaceSource}" Style="{StaticResource Caption}"/>
+                                    <TextBlock Margin="0,6,0,0" TextWrapping="Wrap">
+                                        <Run Text="Estimated reclaimable: " FontWeight="SemiBold"/><Run Text="{Binding Reclaimable, Mode=OneWay}"/>
+                                    </TextBlock>
+                                    <TextBlock Margin="0,4,0,0" TextWrapping="Wrap">
+                                        <Run Text="Last cleanup: " FontWeight="SemiBold"/><Run Text="{Binding LastRun, Mode=OneWay}"/>
+                                    </TextBlock>
+                                    <TextBlock Margin="0,4,0,0" TextWrapping="Wrap">
+                                        <Run Text="Automatic checks: " FontWeight="SemiBold"/><Run Text="{Binding Automatic, Mode=OneWay}"/>
+                                    </TextBlock>
+                                    <Button Content="Open in DiskJanitor" HorizontalAlignment="Left" Padding="10,2" Margin="0,8,0,0"
+                                            Tag="{Binding Key}" Click="OpenDrive_Click"
+                                            AutomationProperties.Name="{Binding Title, StringFormat='Open {0} in DiskJanitor'}"/>
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </GroupBox>
+
+            <GroupBox Header="Free-space history" Padding="6" Margin="0,0,0,8">
+                <StackPanel>
+                    <WrapPanel Margin="0,0,0,6">
+                        <Label Content="_Drive" Target="{Binding ElementName=SeriesChoice}" Padding="0,3,6,3"/>
+                        <ComboBox x:Name="SeriesChoice" MinWidth="120" SelectionChanged="SeriesChoice_SelectionChanged"/>
+                        <Button x:Name="RecordButton" Content="Record free space now" Padding="10,2" Margin="12,0,0,0" Click="Record_Click"
+                                ToolTip="Store the current free space of each connected drive as a dated reading"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="SeriesText" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                    <Border BorderThickness="1" Height="190" BorderBrush="{DynamicResource {x:Static SystemColors.ActiveBorderBrushKey}}">
+                        <Canvas x:Name="ChartCanvas" ClipToBounds="True" SizeChanged="Chart_SizeChanged"
+                                AutomationProperties.Name="Free-space chart; the same readings are in the table below"/>
+                    </Border>
+                    <Expander x:Name="ReadingsExpander" Header="Readings _table" Margin="0,6,0,0">
+                        <DataGrid x:Name="SeriesGrid" AutoGenerateColumns="False" IsReadOnly="True" MaxHeight="220" HeadersVisibility="Column"
+                                  AutomationProperties.Name="Free-space readings">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="Time" Binding="{Binding Time}" Width="200"/>
+                                <DataGridTextColumn Header="Free" Binding="{Binding Free}" Width="110"/>
+                                <DataGridTextColumn Header="Capacity" Binding="{Binding Capacity}" Width="110"/>
+                                <DataGridTextColumn Header="Source" Binding="{Binding Source}" Width="*"/>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </Expander>
+                </StackPanel>
+            </GroupBox>
+
+            <GroupBox Header="Largest growing folders" Padding="6" Margin="0,0,0,8">
+                <StackPanel>
+                    <TextBlock x:Name="GrowthText" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                    <DataGrid x:Name="GrowthGrid" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column" MaxHeight="200"
+                              AutomationProperties.Name="Largest growing folders">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Growth (known allocation)" Binding="{Binding Growth}" Width="170"/>
+                            <DataGridTextColumn Header="Folder (including subfolders)" Binding="{Binding Folder}" Width="*"/>
+                            <DataGridTextColumn Header="Note" Binding="{Binding Note}" Width="170"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <Button x:Name="ComparePairButton" HorizontalAlignment="Left" Padding="10,2" Margin="0,6,0,0" Visibility="Collapsed"
+                            Click="ComparePair_Click"/>
+                </StackPanel>
+            </GroupBox>
+
+            <GroupBox Header="Recent activity" Padding="6" Margin="0,0,0,8">
+                <TextBlock x:Name="ActivityText" TextWrapping="Wrap"/>
+            </GroupBox>
+
+            <GroupBox Header="StorageChronicle storage" Padding="6">
+                <DockPanel>
+                    <Button DockPanel.Dock="Right" Content="Open Snapshot manager" Padding="10,2" VerticalAlignment="Top" Click="OpenManager_Click"/>
+                    <TextBlock x:Name="StorageText" TextWrapping="Wrap"/>
+                </DockPanel>
+            </GroupBox>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

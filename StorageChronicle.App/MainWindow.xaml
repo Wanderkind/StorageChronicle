@@ -3,8 +3,8 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:StorageChronicle.App"
         Title="StorageChronicle" Icon="Assets/StorageChronicle.ico" Height="760" Width="1120"
-        MinWidth="850" MinHeight="600" WindowStartupLocation="CenterScreen">
-    <Grid Margin="18">
+        MinWidth="850" MinHeight="600" WindowStartupLocation="CenterScreen" Closing="Window_Closing">
+    <Grid Margin="12">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -13,11 +13,24 @@
             <RowDefinition x:Name="SnapshotSummaryRow" Height="175" />
         </Grid.RowDefinitions>
 
-        <StackPanel Grid.Row="0" Margin="0,0,0,14">
-            <TextBlock FontSize="23" FontWeight="SemiBold" Text="StorageChronicle"/>
-            <TextBlock Foreground="DimGray"
-                       Text="Read-only snapshot comparison · File allocation is not the same as total volume usage."/>
-        </StackPanel>
+        <DockPanel Grid.Row="0" Margin="0,0,0,8">
+            <StackPanel DockPanel.Dock="Right" VerticalAlignment="Top" HorizontalAlignment="Right">
+                <TextBlock x:Name="VersionText" HorizontalAlignment="Right"
+                           Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"
+                           AutomationProperties.Name="App version"/>
+                <StackPanel x:Name="DrivePanel" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0" Visibility="Collapsed">
+                    <TextBlock x:Name="DriveProfilesText" VerticalAlignment="Center" Margin="0,0,8,0" MaxWidth="420" TextWrapping="Wrap"
+                               Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"/>
+                    <Button x:Name="AddDriveButton" Content="_Add drive…" Padding="10,2" Click="AddDrive_Click"
+                            ToolTip="Add another local drive (for example E: or an external disk) to DiskJanitor"/>
+                </StackPanel>
+            </StackPanel>
+            <StackPanel>
+                <TextBlock FontSize="23" FontWeight="SemiBold" Text="StorageChronicle"/>
+                <TextBlock x:Name="SubtitleText" Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}" TextWrapping="Wrap"
+                           Text="Read-only snapshot comparison · File allocation is not the same as total volume usage."/>
+            </StackPanel>
+        </DockPanel>
 
         <StackPanel x:Name="SnapshotScanPanel" Grid.Row="1" Margin="0,0,0,10">
             <TextBlock Text="Scan directory or volume root" FontWeight="SemiBold" Margin="0,0,0,5"/>
@@ -35,7 +48,7 @@
                 <TextBox x:Name="RootPathInput" VerticalContentAlignment="Center"
                          FontFamily="Consolas" Padding="8,6" />
             </DockPanel>
-            <TextBlock x:Name="DatabaseLocationText" FontSize="11" Foreground="DimGray"
+            <TextBlock x:Name="DatabaseLocationText" FontSize="11" Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"
                        TextWrapping="Wrap" Margin="0,6,0,0"/>
         </StackPanel>
 
@@ -71,12 +84,15 @@
                         IsEnabled="False" Click="CancelCompareButton_Click"/>
             </StackPanel>
             <TextBlock Grid.Row="1" Grid.ColumnSpan="4" x:Name="ComparisonHintText"
-                       Foreground="DimGray" Margin="0,7,0,0" TextWrapping="Wrap"/>
+                       Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}" Margin="0,7,0,0" TextWrapping="Wrap"/>
         </Grid>
 
-        <TabControl Grid.Row="3" x:Name="ResultsTabs" Margin="0,0,0,10"
+        <TabControl Grid.Row="3" x:Name="ResultsTabs" Margin="0,0,0,6"
                     SelectionChanged="ResultsTabs_SelectionChanged">
-            <TabItem Header="File changes">
+            <TabItem x:Name="DashboardPage" Header="Dashboard" IsSelected="True">
+                <local:DashboardControl x:Name="Dashboard"/>
+            </TabItem>
+            <TabItem x:Name="FileChangesPage" Header="File changes">
                 <Grid Margin="6">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="*"/>
@@ -85,7 +101,7 @@
                     <DataGrid x:Name="ChangesGrid" Grid.Row="0"
                               AutoGenerateColumns="False" IsReadOnly="True"
                               CanUserAddRows="False" EnableRowVirtualization="True"
-                              AlternatingRowBackground="#F5F7F9">
+                              AlternatingRowBackground="{DynamicResource AlternateRowBrush}">
                         <DataGrid.Columns>
                             <DataGridTextColumn Header="Change" Binding="{Binding Kind}" Width="115"/>
                             <DataGridTextColumn Header="Allocated delta" Binding="{Binding Delta}" Width="125"/>
@@ -117,13 +133,13 @@
                     <StackPanel Grid.Row="0" Margin="0,0,0,6">
                         <TextBlock x:Name="FolderTotalsText" Text="No folder summary loaded"
                                    FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,3"/>
-                        <TextBlock TextWrapping="Wrap" Foreground="DimGray"
+                        <TextBlock TextWrapping="Wrap" Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"
                                    Text="Cumulative allocation changes including subdirectories. Parent and child totals overlap; do not add rows. Directly contained root files appear in root totals. File moves can shift allocation between folders without consuming volume space."/>
                     </StackPanel>
                     <DataGrid x:Name="FolderGrid" Grid.Row="1"
                               AutoGenerateColumns="False" IsReadOnly="True"
                               CanUserAddRows="False" EnableRowVirtualization="True"
-                              AlternatingRowBackground="#F5F7F9">
+                              AlternatingRowBackground="{DynamicResource AlternateRowBrush}">
                         <DataGrid.Columns>
                             <DataGridTextColumn Header="Net delta" Binding="{Binding Net}" Width="125"/>
                             <DataGridTextColumn Header="Growth" Binding="{Binding Growth}" Width="115"/>
@@ -160,7 +176,7 @@
                                Text="Compare two saved snapshots to review reconciliation evidence."
                                FontSize="15" FontWeight="SemiBold"
                                TextWrapping="Wrap" Margin="0,0,0,10"/>
-                    <TextBlock Grid.Row="1" Foreground="DimGray"
+                    <TextBlock Grid.Row="1" Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"
                                TextWrapping="Wrap" Margin="0,0,0,10"
                                Text="Positive free-space loss means less free space at the end of the current scan. Positive file allocation change means measured file growth. Their difference is an unassigned accounting residual, never proof that Windows or a particular program consumed it."/>
                     <TextBox x:Name="ReconciliationDetailsText" Grid.Row="2"
@@ -195,7 +211,7 @@
                                   MinHeight="29"
                                   SelectionChanged="ShadowHistoryChoice_SelectionChanged"/>
                     </DockPanel>
-                    <TextBlock Grid.Row="1" TextWrapping="Wrap" Foreground="DimGray"
+                    <TextBlock Grid.Row="1" TextWrapping="Wrap" Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"
                                Margin="0,0,0,8"
                                Text="Read-only, on-demand Windows shadow-copy differential-area measurement. It does not create or delete shadow copies. Readings are timestamped when measured; they cannot explain older snapshots retroactively. Used and allocated space are different."/>
                     <TextBlock x:Name="ShadowSummaryText" Grid.Row="2"
@@ -205,7 +221,7 @@
                     <DataGrid x:Name="ShadowAreasGrid" Grid.Row="3"
                               AutoGenerateColumns="False" IsReadOnly="True"
                               CanUserAddRows="False" EnableRowVirtualization="True"
-                              AlternatingRowBackground="#F5F7F9">
+                              AlternatingRowBackground="{DynamicResource AlternateRowBrush}">
                         <DataGrid.Columns>
                             <DataGridTextColumn Header="Original volume" Binding="{Binding Source}" Width="*"/>
                             <DataGridTextColumn Header="Storage volume" Binding="{Binding Destination}" Width="*"/>
@@ -261,12 +277,12 @@
                                Text="Select a saved snapshot to inspect its recorded coverage."
                                Margin="0,0,0,5"/>
                     <TextBlock x:Name="CoverageCategoriesText" Grid.Row="2"
-                               TextWrapping="Wrap" Foreground="DimGray"
+                               TextWrapping="Wrap" Foreground="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}"
                                Margin="0,0,0,8" MaxHeight="75"/>
                     <DataGrid x:Name="CoverageIssuesGrid" Grid.Row="3"
                               AutoGenerateColumns="False" IsReadOnly="True"
                               CanUserAddRows="False" EnableRowVirtualization="True"
-                              AlternatingRowBackground="#F5F7F9">
+                              AlternatingRowBackground="{DynamicResource AlternateRowBrush}">
                         <DataGrid.Columns>
                             <DataGridTextColumn Header="Severity" Binding="{Binding Severity}" Width="85"/>
                             <DataGridTextColumn Header="Code" Binding="{Binding Code}" Width="185"/>
@@ -288,12 +304,15 @@
                     </StackPanel>
                 </Grid>
             </TabItem>
+            <TabItem x:Name="SnapshotManagerPage" Header="Snapshot manager">
+                <local:SnapshotManagerControl x:Name="SnapshotManager"/>
+            </TabItem>
             <TabItem x:Name="DiskJanitorPage" Header="DiskJanitor">
-                <TabControl Margin="6">
+                <TabControl x:Name="DriveTabs" Margin="2">
                     <TabItem x:Name="DiskJanitorSystemTab" Header="System drive">
                         <local:DiskJanitorTab/>
                     </TabItem>
-                    <TabItem Header="D:">
+                    <TabItem x:Name="DiskJanitorDataTab" Header="D:">
                         <local:DiskJanitorTab Drive="Data"/>
                     </TabItem>
                 </TabControl>

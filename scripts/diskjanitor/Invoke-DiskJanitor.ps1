@@ -5,13 +5,23 @@
 # DiskJanitor capability: data-drive-cleanup-v1
 # DiskJanitor capability: data-drive-editor-v2
 # DiskJanitor capability: drive-controls-v3
+# DiskJanitor capability: cleanup-plan-v1
+# DiskJanitor capability: enrolled-drives-v1
+# DiskJanitor engine version: 2.0.0
 [CmdletBinding()]
 param([switch]$WhatIf, [switch]$Force, [switch]$Scheduled, [string]$TestRoot, [switch]$Manual,
     [string]$ExpectedThresholds, [string]$ExpectedPriorities, [string]$PreviewFolder,
     [ValidateNotNullOrEmpty()][string]$DescribeDataDrive, [switch]$PreviewDataDrive,
     [ValidateNotNullOrEmpty()][string]$DataDrivePreviewPlan,
     [ValidatePattern('\A[0-9A-Fa-f]{64}\z')][string]$RunDataDrive,
-    [ValidateSet('System','Data','Both')][string]$ScheduledDrive = 'Both')
+    [ValidatePattern('\A(System|Data|Both|Volume[0-9a-f]{16})\z')][string]$ScheduledDrive = 'Both',
+    [ValidatePattern('\A(System|Data|Volume[0-9a-f]{16})\z')][string]$Drive = 'System',
+    [ValidateNotNullOrEmpty()][string]$PlanDirectory,
+    [ValidateNotNullOrEmpty()][string]$ExecutePlan,
+    [ValidatePattern('\A[0-9a-f]{64}\z')][string]$PlanDigest,
+    [ValidatePattern('\ALocal\\StorageChronicle-Stop-[0-9a-f]{32}\z')][string]$StopEvent,
+    [ValidateRange(1, 2147483647)][int]$OwnerPid,
+    [ValidateNotNullOrEmpty()][string]$FixtureProfile)
 
 $ErrorActionPreference = 'Stop'
 $profileRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
@@ -22,6 +32,7 @@ if (-not $profileRoot -or -not $localRoot -or -not $roamingRoot -or -not $window
     throw 'Could not resolve the current Windows user folders or system volume.'
 }
 if ($Manual -or $DescribeDataDrive -or $PreviewDataDrive -or $RunDataDrive) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
+$protocol = [bool]($PlanDirectory -or $ExecutePlan)
 $systemRoot = [IO.Path]::GetPathRoot($windowsRoot)
 if ($systemRoot -notmatch '^[A-Za-z]:\\$') { throw 'Could not resolve a local Windows system volume.' }
 $volumeLabel = $systemRoot.TrimEnd('\')
@@ -39,6 +50,27 @@ $statePath = Join-Path $installRoot 'state.json'
 $settingsPath = Join-Path $installRoot 'settings.json'
 $priorityRoot = Join-Path $localRoot 'DiskJanitor'
 $priorityPath = Join-Path $priorityRoot 'priorities.json'
+if ($FixtureProfile) {
+    # Test-only isolation for reviewed-plan runs: every per-user root, setting, log and record moves
+    # inside a disposable dj-fixture-* folder directly in this user's Temp. It never widens scope.
+    $FixtureProfile = [IO.Path]::GetFullPath($FixtureProfile).TrimEnd('\')
+    if (-not $protocol -or $Scheduled -or $Force -or $TestRoot -or
+        -not [string]::Equals([IO.Path]::GetDirectoryName($FixtureProfile), $tempRoot, [StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetFileName($FixtureProfile) -cnotmatch '^dj-fixture-[a-z0-9-]+$' -or -not [IO.Directory]::Exists($FixtureProfile)) {
+        throw 'FixtureProfile requires a reviewed-plan run and an existing direct dj-fixture-* child of this user Temp.'
+    }
+    $profileRoot = Join-Path $FixtureProfile 'profile'
+    $localRoot = Join-Path $profileRoot 'AppData\Local'
+    $roamingRoot = Join-Path $profileRoot 'AppData\Roaming'
+    $tempRoot = Join-Path $localRoot 'Temp'
+    $claudeTemp = Join-Path $tempRoot 'claude'
+    $localPrograms = Join-Path $localRoot 'Programs'
+    $logRoot = Join-Path $FixtureProfile 'logs'
+    $statePath = Join-Path $FixtureProfile 'state.json'
+    $priorityRoot = Join-Path $FixtureProfile 'config'
+    $settingsPath = Join-Path $priorityRoot 'settings.json'
+    $priorityPath = Join-Path $priorityRoot 'priorities.json'
+}
 $folderApprovalPattern = '\Afolder:(?<identity>[0-9a-f]{64}):(?<path>[A-Za-z0-9+/]+={0,2})\z'
 $strictUtf8 = [Text.UTF8Encoding]::new($false, $true)
 $hour = [DateTime]::UtcNow.AddHours(-1)
@@ -120,14 +152,68 @@ function Log([string]$Level, [string]$Message) {
     Write-Information $line -InformationAction Continue
 }
 function Write-DataDriveOutcome([string]$Outcome, [Nullable[long]]$Before, [Nullable[long]]$After, [string]$Details) {
+    $label = if ($dataDriveLabel) { $dataDriveLabel } else { 'D:' }
     if ($WhatIf) {
-        Log 'DATA' "D: $Outcome | $Details"
+        Log 'DATA' "$label $Outcome | $Details"
         return
     }
-    $source = if ($RunDataDrive) { 'Manual' } else { 'Scheduled' }
-    Log 'DATA' "D: completed run | $source | $Outcome | $Before | $After | $Details"
+    $source = if ($Manual) { 'Manual' } else { 'Scheduled' }
+    Log 'DATA' "$label completed run | $source | $Outcome | $Before | $After | $Details"
+    if ($source -eq 'Scheduled' -and (Get-Command Write-CleanupRunRecord -ErrorAction SilentlyContinue)) {
+        # Scheduled history is kept per drive, separate from manual runs.
+        try {
+            $status = switch -CaseSensitive ($Outcome) {
+                'OK' { 'NoAction' } 'No items removed' { 'NoAction' } 'Deferred' { 'Deferred' } 'Partial' { 'Partial' }
+                'Completed with errors' { 'Partial' }
+                'Cleanup complete' { if ($After -and $dataThresholds -and $After -ge $dataThresholds.Target) { 'TargetReached' } else { 'GoalUnmet' } }
+                default { 'Failed' }
+            }
+            $record = New-CleanupResult $dataDriveKey 'Scheduled' $status $Details
+            $record['freeBeforeBytes'] = $Before
+            $record['freeAfterBytes'] = $After
+            $record['finishedUtc'] = Get-CleanupUtcText ([datetime]::UtcNow)
+            Write-CleanupRunRecord (Join-Path (Get-CleanupRunDirectory (Confirm-PriorityRoot) $dataDriveKey) "$cleanupRunId.json") $record
+        } catch { Log 'WARN' "Could not record the scheduled $label result. $($_.Exception.Message)" }
+    }
+}
+
+# Resolves an enrolled drive from drives.json by its stable volume identity. The drive letter is only
+# looked up; a different volume on the same letter never matches.
+function Resolve-ExtraDrive([string]$Key) {
+    $path = Join-Path $priorityRoot 'drives.json'
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    if (-not $item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 1MB) {
+        throw "Drive $Key is not enrolled."
+    }
+    $set = (New-CleanupSerializer).DeserializeObject([IO.File]::ReadAllText($item.FullName))
+    if ($set['version'] -ne 1) { throw 'Unsupported DiskJanitor drive profiles.' }
+    $profile = @($set['profiles']) | Where-Object { $_['key'] -ceq $Key -and $_['role'] -ceq 'Extra' } | Select-Object -First 1
+    if (-not $profile -or -not ($profile['volumeId'] -is [string]) -or
+        ('Volume' + (Get-CleanupSha256 ([Text.UTF8Encoding]::new($false).GetBytes($profile['volumeId']))).Substring(0, 16)) -cne $Key) {
+        throw "Drive $Key is not enrolled or its identity does not match."
+    }
+    $mount = [DiskJanitorPlan.Native]::MountFor([string]$profile['volumeId'])
+    $plans = Join-Path $priorityRoot 'drives'
+    return @{ Key = $Key; VolumeId = [string]$profile['volumeId']; Mount = $mount; Name = [string]$profile['displayName']
+        PlanPath = Join-Path $plans "$Key.json" }
+}
+
+# Selects the drive module's target before DataDriveCleanup.ps1 is dot-sourced.
+function Use-DataDriveTarget([string]$Key) {
+    $script:dataDriveKey = $Key
+    if ($Key -ceq 'Data') { return $true }
+    $extra = Resolve-ExtraDrive $Key
+    if (-not $extra.Mount) { return $false }
+    $script:dataDriveRoot = $extra.Mount
+    $script:dataDriveLabel = $extra.Mount.TrimEnd('\')
+    $script:dataDrivePlanPath = $extra.PlanPath
+    return $true
 }
 function Skip([string]$Path, [string]$Reason) {
+    if ($protocol -and $planSkips.Count -lt $cleanupMaxSkips) { $planSkips.Add([ordered]@{ path = $Path; reason = $Reason }) }
+    if ($Reason -match 'budget exhausted|time limit' -and -not $script:planIncomplete) {
+        $script:planIncomplete = "Inventory stopped early: $Reason."
+    }
     if ($WhatIf) {
         $key = "$stepName | $Reason"
         $script:skipTallies[$key]++
@@ -137,6 +223,10 @@ function Skip([string]$Path, [string]$Reason) {
 }
 
 function Test-InventoryBudget([string]$Path) {
+    if ($protocol -and (Test-CleanupStopRequested)) {
+        if (-not $script:planIncomplete) { $script:planIncomplete = Test-CleanupStopRequested }
+        return $false
+    }
     if ($runClock.Elapsed -lt $runBudget -and $stepClock.Elapsed -lt $stepBudget) { return $true }
     if (-not $script:reportedBudget) {
         Skip $Path "inventory budget exhausted after $script:inspectedCount items"
@@ -255,7 +345,30 @@ function Test-EntryHandle([IO.FileSystemInfo]$Item, [datetime]$Cutoff, [switch]$
         $length, $Delete.IsPresent, $UpdatedDirectory.IsPresent)
 }
 
-function Preview([IO.FileSystemInfo]$Item, [string]$Root) {
+function Add-PlanEntry([IO.FileSystemInfo]$Item, [datetime]$Cutoff, [string]$Reason) {
+    if (-not $protocol -or $Item -isnot [IO.FileInfo]) { return }
+    if ($planEntries.Count -ge $cleanupMaxEntries) {
+        if (-not $script:planIncomplete) { $script:planIncomplete = "The preview reached the $cleanupMaxEntries-file review limit." }
+        return
+    }
+    try {
+        $facts = [DiskJanitorPlan.Native]::Inspect($Item.FullName)
+        $parent = [DiskJanitorPlan.Native]::DirectoryIdentity($Item.DirectoryName)
+    } catch { Skip $Item.FullName "cannot record file identity ($($_.Exception.Message))"; return }
+    if ($facts.Directory -or $facts.Written -ge $Cutoff.ToFileTimeUtc() -or $facts.Created -ge $Cutoff.ToFileTimeUtc()) {
+        Skip $Item.FullName 'changed while previewing'
+        return
+    }
+    $key = Get-CleanupKey $Item.FullName
+    if ($planKeys.ContainsKey($key)) { return } # The earliest approved priority owns a file.
+    $entry = New-CleanupPlanEntry ('e' + $planEntries.Count) $currentRuleId $stepName $currentRank $Item.FullName $facts $parent $Reason
+    $planCutoffs[$key] = $Cutoff.ToFileTimeUtc()
+    $planKeys[$key] = $true
+    $planEntries.Add($entry)
+}
+
+function Preview([IO.FileSystemInfo]$Item, [string]$Root, [datetime]$Cutoff = [datetime]::UtcNow) {
+    Add-PlanEntry $Item $Cutoff "eligible in $Root"
     $length = if ($Item -is [IO.FileInfo]) { $Item.Length } else { 0L }
     $script:previewCount++
     $script:previewBytes += $length
@@ -296,7 +409,7 @@ function Remove-Entry {
     if (-not $WhatIf -and -not $PSCmdlet.ShouldProcess($Item.FullName, 'Remove verified cache or temporary item')) { return }
     $problem = Test-EntryHandle $Item $Cutoff -Delete:(-not $WhatIf) -UpdatedDirectory:$UpdatedDirectory
     if ($problem) { Skip $Item.FullName $problem; return }
-    if ($WhatIf) { Preview $Item $PreviewRoot; return }
+    if ($WhatIf) { Preview $Item $PreviewRoot $Cutoff; return }
     $length = if ($Item -is [IO.FileInfo]) { $Item.Length } else { 0L }
     Write-Removed $Item.FullName $length
 }
@@ -527,7 +640,7 @@ function Clear-WithTool([string]$Name, [string]$Exe, [string[]]$Arguments, [stri
         Log 'WHATIF' "$Name would run $Exe $($Arguments -join ' ')"
         foreach ($entry in $inventories) {
             foreach ($item in $entry.Tree.Entries) {
-                if ($item -is [IO.FileInfo] -and (& $FileFilter $item)) { Preview $item $entry.Path }
+                if ($item -is [IO.FileInfo] -and (& $FileFilter $item)) { Preview $item $entry.Path $hour }
             }
         }
         return
@@ -664,7 +777,7 @@ function Clear-NuGet {
     }
     foreach ($kind in $paths.Keys) {
         if ($kind -eq 'global-packages' -and (Free) -ge $urgentThreshold) { Skip "NuGet $kind" "requires less than $(GiB $urgentThreshold) free"; continue }
-        if (-not $ignoreTarget -and (Free) -ge $target) { Skip "NuGet $kind" "$(GiB $target) target reached"; continue }
+        if (-not $WhatIf -and -not $ignoreTarget -and (Free) -ge $target) { Skip "NuGet $kind" "$(GiB $target) target reached"; continue }
         try {
             $base = @('nuget', 'locals', $kind, '--force-english-output')
             $result = @(Tool $exe ($base + '--list'))
@@ -834,7 +947,7 @@ function Get-OrderedCleanupStep([string[]]$Ids) {
     foreach ($id in $Ids) {
         if ($id.StartsWith('folder:', [StringComparison]::Ordinal)) {
             $folder = Read-FolderApproval $id
-            @{ Name = $folder.Path; Folder = $folder }
+            @{ Id = $id; Name = $folder.Path; Folder = $folder }
         } else {
             $cleanupSteps | Where-Object { [string]::Equals($_.Id, $id, [StringComparison]::Ordinal) }
         }
@@ -1162,6 +1275,137 @@ namespace DiskJanitor {
     }
 }
 
+# Activity guards per built-in rule, shared by reviewed manual execution.
+$ruleGuards = @{
+    'installer-temp' = { Busy $installerProcess }
+    'pip' = { Busy '^pip(\d+(\.\d+)?)?$' '(?:^|\s)-m\s*["'']?pip(?:\s|["'']|$)|[\\/]pip(?:[\\/]__main__\.py|\.exe)' '^(python.*|py)$' }
+    'gradle' = { Busy '^(studio64|idea64)$' 'GradleDaemon' '^javaw?$' }
+    'opam' = { Busy '^(opam.*|dune.*|ocaml.*)$' }
+    'nuget' = { Busy '^(dotnet|nuget|msbuild|devenv|vstest.*|testhost)$' }
+    'app-update-installers' = { Busy "($installerProcess)|(^zoom.*$)|(^onedrive(setup|update|standaloneupdater).*$)" }
+    'other-developer-caches' = { Busy '^(python.*|pip.*|uv|node|npm|npx|yarn|pnpm|dvisvgm|pre-commit|update|squirrel.*|setup|msiexec)$' }
+}
+
+function Confirm-PriorityRoot {
+    for ($directory = [IO.DirectoryInfo]::new($priorityRoot); $directory; $directory = $directory.Parent) {
+        if ($directory.Exists -and ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "DiskJanitor settings directory is redirected at $($directory.FullName)."
+        }
+    }
+    $null = [IO.Directory]::CreateDirectory($priorityRoot)
+    return $priorityRoot
+}
+
+function Get-SettingsRevision {
+    $item = Get-Item -LiteralPath $settingsPath -Force -ErrorAction SilentlyContinue
+    $bytes = if ($item -and -not $item.PSIsContainer) { [IO.File]::ReadAllBytes($item.FullName) }
+        else { [Text.Encoding]::UTF8.GetBytes('default-thresholds') }
+    return Get-CleanupSha256 $bytes
+}
+
+# Finishes a reviewed-plan preview or execution on the system drive. The inventory above ran
+# read-only with the engine's own rules, so $planEntries is the engine's current eligible set.
+function Complete-SystemProtocol {
+    $volumeId = [DiskJanitorPlan.Native]::VolumeId($systemRoot)
+    $settingsRevision = Get-SettingsRevision
+    $prioritiesRevision = Get-CleanupSha256 ([Text.UTF8Encoding]::new($false).GetBytes([string]$priorityToken))
+    $freeNow = Free
+    $protocolResult['volumeId'] = $volumeId
+    $protocolResult['freeBeforeBytes'] = $freeNow
+    $protocolResult['freeAfterBytes'] = $freeNow
+    if ($PlanDirectory) {
+        $warnings = @(if ($planIncomplete) { $planIncomplete })
+        $plan = New-CleanupPlan 'System' $volumeId $systemRoot $settingsRevision $prioritiesRevision (-not $planIncomplete) $warnings $target $freeNow $planEntries $planSkips
+        $null = Write-CleanupPlanFile $PlanDirectory $plan $stateRoot
+        $protocolResult['planId'] = $plan.planId
+        $protocolResult['selectedCount'] = $plan.entryCount
+        $protocolResult['selectedBytes'] = $plan.totalBytes
+        $status = if ($planIncomplete) { 'PreviewIncomplete' } else { 'PreviewComplete' }
+        $null = Complete-CleanupResult $protocolResult $status $planIncomplete $null
+        return
+    }
+    if ([string]$transfer.Plan['volumeId'] -cne $volumeId) { throw 'The drive changed since the preview. Preview again.' }
+    if ([string]$transfer.Plan['settingsRevision'] -cne $settingsRevision -or
+        [string]$transfer.Plan['prioritiesRevision'] -cne $prioritiesRevision) {
+        throw 'Cleanup settings or priorities changed since the preview. Preview again.'
+    }
+    if ([long]$transfer.Plan['targetBytes'] -ne $target) { throw 'The target changed since the preview. Preview again.' }
+    if ($planIncomplete) {
+        $null = Complete-CleanupResult $protocolResult 'ReviewRequired' "Could not recheck every reviewed location: $planIncomplete" $protocolRecord
+        return
+    }
+    $fresh = @{}
+    foreach ($entry in $planEntries) {
+        $key = Get-CleanupKey $entry.path
+        $fresh[$key] = [pscustomobject]@{ path = $entry.path; identity = $entry.identity; length = $entry.length
+            lastWriteFileTimeUtc = $entry.lastWriteFileTimeUtc; cutoff = $planCutoffs[$key]; ruleId = $entry.ruleId }
+    }
+    $difference = Compare-CleanupPlan $transfer.Plan $fresh @($transfer.Request['selected'])
+    if ($difference.New.Count -or $difference.Changed.Count) {
+        $examples = @(@($difference.New) + @($difference.Changed) | Select-Object -First 20)
+        Write-CleanupEvent @{ type = 'difference'; new = $difference.New.Count; changed = $difference.Changed.Count
+            missing = $difference.Missing.Count; examples = $examples }
+        $reason = "Eligibility changed since the preview: $($difference.New.Count) newly eligible, $($difference.Changed.Count) selected changed. Preview again."
+        Log 'INFO' "Manual cleanup needs another review. $reason"
+        $null = Complete-CleanupResult $protocolResult 'ReviewRequired' $reason $protocolRecord
+        return
+    }
+    $script:WhatIf = [switch]$false
+    Log 'INFO' "Reviewed manual cleanup started. Mode=$($transfer.Request['mode']) Selected=$(@($transfer.Request['selected']).Count)"
+    Write-CleanupEvent @{ type = 'phase'; phase = 'execute'; message = 'Removing reviewed files' }
+    $removedByRule = @{}
+    $gate = {
+        param($RuleId)
+        $deferral = Get-CleanupDeferral -CheckWork
+        if ($deferral) { return @{ Stop = $true; Reason = "Manual cleanup paused: $deferral." } }
+        $guard = $ruleGuards[$RuleId]
+        if ($RuleId.StartsWith('folder:', [StringComparison]::Ordinal) -and
+            (Test-UnderPath (Read-FolderApproval $RuleId).Path $tempRoot)) { $guard = { Busy $installerProcess } }
+        if ($guard) {
+            $reason = & $guard
+            if ($reason) { return "skipped while $reason" }
+        }
+    }
+    $revalidate = {
+        param($Entry, $FreshEntry)
+        $problem = Get-PathProblem $Entry['path']
+        if ($problem) { return $problem }
+        $rule = [string]$Entry['ruleId']
+        if (($rule -eq 'other-developer-caches' -or ($rule -eq 'nuget' -and (Test-UnderPath $Entry['path'] "$profileRoot\.nuget\packages"))) -and
+            (Free) -ge $urgentThreshold) { return "requires less than $(GiB $urgentThreshold) free" }
+        if ($rule.StartsWith('folder:', [StringComparison]::Ordinal) -and
+            [IO.Path]::GetExtension($Entry['path']) -notin @('.tmp', '.log', '.dmp', '.cache')) { return 'not an approved disposable file type' }
+        # Per-item activity guards, as in the Temp cleanup steps.
+        if (($rule -eq 'old-temp' -or $rule.StartsWith('folder:', [StringComparison]::Ordinal)) -and (Test-UnderPath $Entry['path'] $tempRoot)) {
+            $relative = $Entry['path'].Substring($tempRoot.TrimEnd('\').Length + 1)
+            $top = $relative.Split('\')[0]
+            $pattern = if ($top -like 'codex-*') { "($installerProcess)|(^codex.*$)" }
+                elseif ([IO.Path]::GetFileName($Entry['path']) -match '^(dd_|wct)' -or $top -match '^(Diagnostics|DiagOutputDir|tdsi-[\w.-]+)$') { $installerProcess }
+            if ($pattern) {
+                $reason = Busy $pattern
+                if ($reason) { return "skipped while $reason" }
+            }
+        }
+    }
+    $onRemoved = {
+        param($Entry)
+        Write-Removed $Entry['path'] ([long]$Entry['length'])
+        $removedByRule[[string]$Entry['ruleId']] = 1 + [int]$removedByRule[[string]$Entry['ruleId']]
+    }
+    $deadline = [datetime]::UtcNow + ($runBudget - $runClock.Elapsed)
+    $result = Invoke-CleanupPlanExecution -Plan $transfer.Plan -Request $transfer.Request -Fresh $fresh `
+        -GetFree { Free } -Now { [datetime]::UtcNow } -Deadline $deadline -Result $protocolResult `
+        -GroupGate $gate -Revalidate $revalidate -OnRemoved $onRemoved -RecordPath $protocolRecord
+    foreach ($step in $steps) {
+        if ($step.Cache -and $removedByRule[[string]$step.Id]) {
+            $cacheState[$step.Name] = [DateTimeOffset]::UtcNow.ToString('o')
+            Write-CooldownState $cacheState
+        }
+    }
+    Log 'INFO' "$volumeLabel free after run: $(Size (Free))"
+    Log 'RESULT' "$($result.status) | $($result.stopReason)"
+}
+
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run from a non-elevated PowerShell session.'
@@ -1183,9 +1427,43 @@ if (($DescribeDataDrive -or $PreviewDataDrive) -and
     throw 'Use DescribeDataDrive or PreviewDataDrive as a separate read-only operation.'
 }
 if ($DataDrivePreviewPlan -and -not $PreviewDataDrive) { throw 'DataDrivePreviewPlan is for read-only D: previews.' }
-if ($RunDataDrive -and ($Scheduled -or $Manual -or $Force -or $WhatIf -or $TestRoot -or $PreviewFolder -or
-        $DescribeDataDrive -or $PreviewDataDrive -or $ExpectedThresholds -or $ExpectedPriorities)) {
-    throw 'RunDataDrive requires its own manual invocation and the previewed plan revision.'
+if ($RunDataDrive) {
+    throw 'RunDataDrive was replaced by reviewed cleanup plans. Update StorageChronicle to the matching version, then preview D: again.'
+}
+if ($Manual -and -not $WhatIf -and -not $ExecutePlan) {
+    throw 'This DiskJanitor engine runs manual cleanup only from a reviewed plan. Update StorageChronicle to the matching version, then preview and review before running cleanup.'
+}
+if ($PlanDirectory -and (-not $Manual -or -not $WhatIf -or $ExecutePlan -or $PreviewFolder -or $ExpectedThresholds -or $ExpectedPriorities)) {
+    throw 'PlanDirectory is for a manual read-only preview.'
+}
+if ($ExecutePlan -and (-not $Manual -or $WhatIf -or -not $PlanDigest -or $PreviewFolder -or $ExpectedThresholds -or $ExpectedPriorities)) {
+    throw 'ExecutePlan requires -Manual and the reviewed plan digest.'
+}
+if (-not $protocol -and ($StopEvent -or $OwnerPid -or $PlanDigest -or
+        ($PSBoundParameters.ContainsKey('Drive') -and -not ($DescribeDataDrive -or $PreviewDataDrive)))) {
+    throw 'Drive, PlanDigest, StopEvent and OwnerPid are for reviewed cleanup plans and drive step previews.'
+}
+if (($DescribeDataDrive -or $PreviewDataDrive) -and $Drive -eq 'System') {
+    if ($PSBoundParameters.ContainsKey('Drive')) { throw 'Step previews are for D: or an enrolled drive.' }
+    $Drive = 'Data'
+}
+if ($protocol) {
+    $cleanupEngineItem = Get-Item -LiteralPath (Join-Path $installRoot 'CleanupEngine.ps1') -Force
+    if ($cleanupEngineItem.PSIsContainer -or ($cleanupEngineItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'CleanupEngine.ps1 must be a regular script file beside the engine.'
+    }
+    . $cleanupEngineItem.FullName
+    Initialize-CleanupNative
+    Initialize-CleanupStop $StopEvent $OwnerPid
+    $planEntries = [Collections.Generic.List[object]]::new()
+    $planSkips = [Collections.Generic.List[object]]::new()
+    $planKeys = @{}
+    $planCutoffs = @{}
+    $planIncomplete = $null
+    $currentRuleId = 'unknown'
+    $currentRank = 0
+    $protocolFinished = $false
+    $protocolResult = New-CleanupResult $Drive 'Manual' 'Running' $null
 }
 if ($PSBoundParameters.ContainsKey('ScheduledDrive') -and (-not $Scheduled -or $TestRoot)) {
     throw 'ScheduledDrive is for a scheduled check only.'
@@ -1203,7 +1481,14 @@ $entered = $false
 $runScheduledDataDrive = $false
 try {
     try { $entered = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $entered = $true }
-    if (-not $entered) { Write-Information 'SKIP Another DiskJanitor session is running.' -InformationAction Continue; return }
+    if (-not $entered) {
+        Write-Information 'SKIP Another DiskJanitor session is running.' -InformationAction Continue
+        if ($protocol) {
+            $null = Complete-CleanupResult $protocolResult 'Busy' 'Another DiskJanitor session is running. Try again after it finishes.' $null
+            $protocolFinished = $true
+        }
+        return
+    }
     $installVolume = [IO.Path]::GetPathRoot($installRoot)
     if ($installVolume -notmatch '^[A-Za-z]:\\$' -or [IO.DriveInfo]::new($installVolume).DriveType -ne 'Fixed') {
         throw 'DiskJanitor must be installed on a local fixed drive.'
@@ -1227,23 +1512,53 @@ try {
         throw "Log file is a reparse point at $logPath"
     }
     $runScheduledDataDrive = $Scheduled -and -not $TestRoot -and $ScheduledDrive -ne 'System' -and
-        ($ScheduledDrive -eq 'Data' -or [IO.File]::Exists((Join-Path $priorityRoot 'data-drive-cleanup.json')))
-    if ($Scheduled -and $ScheduledDrive -eq 'Data') { return }
+        ($ScheduledDrive -ne 'Both' -or [IO.File]::Exists((Join-Path $priorityRoot 'data-drive-cleanup.json')))
+    if ($Scheduled -and $ScheduledDrive -notin 'System', 'Both') { return }
     if ($DescribeDataDrive -or $PreviewDataDrive) {
+        if ($Drive -ne 'Data') {
+            $cleanupEngineItem = Get-Item -LiteralPath (Join-Path $installRoot 'CleanupEngine.ps1') -Force
+            if ($cleanupEngineItem.PSIsContainer -or ($cleanupEngineItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'CleanupEngine.ps1 must be a regular script file beside the engine.'
+            }
+            . $cleanupEngineItem.FullName
+            Initialize-CleanupNative
+            if (-not (Use-DataDriveTarget $Drive)) { throw 'This drive is not connected. Connect it to preview a step.' }
+        }
         . (Get-DataDriveModulePath)
         if ($DescribeDataDrive) { New-DataDrivePlan $DescribeDataDrive }
         elseif ($DataDrivePreviewPlan) { Invoke-DataDriveCleanup -Preview -IgnoreTrigger -PlanFile $DataDrivePreviewPlan }
         else { Invoke-DataDriveCleanup -Preview -IgnoreTrigger }
         return
     }
-    if ($RunDataDrive) {
-        . (Get-DataDriveModulePath)
-        try { Invoke-DataDriveCleanup -ManualRun -ExpectedRevision $RunDataDrive }
-        catch { Write-DataDriveOutcome 'Completed with errors' -Details $_.Exception.Message; throw }
-        return
+    if ($protocol) {
+        $stateRoot = Confirm-PriorityRoot
+        $runDirectory = Get-CleanupRunDirectory $stateRoot $Drive
+        Update-InterruptedCleanupRuns $runDirectory
+        $protocolRecord = if ($ExecutePlan) { Join-Path $runDirectory "$cleanupRunId.json" } else { $null }
+        if ($ExecutePlan) {
+            $transfer = Read-CleanupTransfer $ExecutePlan $PlanDigest
+            if ([string]$transfer.Plan['drive'] -cne $Drive) { throw 'The reviewed preview is for another drive.' }
+            Use-IssuedCleanupPlan $stateRoot ([string]$transfer.Plan['planId']) $PlanDigest $Drive
+            $null = Assert-CleanupRequest $transfer.Plan $transfer.Request $PlanDigest
+            $protocolResult['mode'] = [string]$transfer.Request['mode']
+            $protocolResult['planId'] = [string]$transfer.Plan['planId']
+        }
+        Write-CleanupEvent @{ type = 'phase'; phase = 'inventory'; message = 'Checking eligible files' }
+        if ($Drive -ne 'System') {
+            if (-not (Use-DataDriveTarget $Drive)) {
+                $null = Complete-CleanupResult $protocolResult 'Deferred' 'This drive is not connected. Cleanup is paused and its history is kept.' $protocolRecord
+                $protocolFinished = $true
+                return
+            }
+            . (Get-DataDriveModulePath)
+            $null = Invoke-DataDrivePlanProtocol $stateRoot
+            $protocolFinished = $true
+            return
+        }
     }
     $before = Free
     Log 'INFO' "$volumeLabel free before: $(Size $before). Force=$Force WhatIf=$WhatIf Scheduled=$Scheduled Manual=$Manual"
+    if ($ExecutePlan) { $WhatIf = [switch]$true } # Recompute eligibility read-only before deleting reviewed files.
     $priorityIds = @('installer-temp')
     if (-not $TestRoot -and -not $PreviewFolder) {
         try {
@@ -1289,13 +1604,14 @@ try {
     }
     $freeAtGate = Free
     $urgent = $freeAtGate -lt $urgentThreshold
-    $ignoreTarget = ($Force -or $Manual) -and $freeAtGate -ge $target
+    # Only forced dry runs and fixture tests ignore the target. Interactive runs use an explicit stop mode.
+    $ignoreTarget = $Force -and $freeAtGate -ge $target
     if ($TestRoot) { $ignoreTarget = $true }
     if (-not $Force -and -not $Manual -and $freeAtGate -ge $threshold) {
         Log 'OK' "$volumeLabel is at or above $(GiB $threshold). Free after: $(Size (Free))."
         return
     }
-    if (-not $priorityIds.Count) {
+    if (-not $priorityIds.Count -and -not $protocol) {
         Log 'SKIP' 'No cleanup steps are enabled in the saved priorities.'
         if ($WhatIf) { Write-PreviewSummary }
         Log 'INFO' "$volumeLabel free after run: $(Size (Free))"
@@ -1306,6 +1622,10 @@ try {
     $deferral = Get-CleanupDeferral -CheckWork
     if ($deferral) {
         Log 'DEFER' "$deferralLabel | $deferral. Free after check: $(Size (Free))."
+        if ($protocol) {
+            $null = Complete-CleanupResult $protocolResult 'Deferred' "Manual cleanup is waiting: $deferral." $protocolRecord
+            $protocolFinished = $true
+        }
         return
     }
     if ($PreviewFolder) {
@@ -1335,14 +1655,25 @@ try {
         $cacheState = if ($TestRoot) { @{} } else { Read-CooldownState }
         if ($Force) { Log 'INFO' 'Force ignores cache cooldowns.' }
         $reached = $false
+        $stepRank = -1
         foreach ($step in $steps) {
+            $stepRank++
             $stepName = $step.Name
+            if ($protocol) {
+                $currentRuleId = $step.Id
+                $currentRank = $stepRank
+                $stop = Test-CleanupStopRequested
+                if ($stop) { if (-not $planIncomplete) { $planIncomplete = $stop }; break }
+                Write-CleanupEvent @{ type = 'progress'; phase = 'inventory'; rule = $stepName; eligible = $planEntries.Count; skipped = $planSkips.Count }
+            }
             if ($WhatIf) { $previewSteps[$stepName] = @{ Count = 0; Bytes = 0L } }
-            if ($reached -and -not $ignoreTarget) { Skip $stepName "$(GiB $target) target reached"; continue }
+            # A preview never stops at the target: it lists everything eligible for review.
+            if (-not $WhatIf -and $reached -and -not $ignoreTarget) { Skip $stepName "$(GiB $target) target reached"; continue }
             if ($runClock.Elapsed -ge $runBudget) { Skip $stepName 'whole-run budget exhausted'; break }
             $deferral = Get-CleanupDeferral -CheckWork
             if ($deferral) {
                 Log 'DEFER' "$deferralLabel paused before $($step.Name) | $deferral."
+                if ($protocol -and -not $planIncomplete) { $planIncomplete = "Paused before $($step.Name): $deferral." }
                 break
             }
             $freeNow = Free
@@ -1371,6 +1702,11 @@ try {
             $reached = $freeAfter -ge $target
         }
         if ($WhatIf) { Write-PreviewSummary }
+        if ($protocol) {
+            Complete-SystemProtocol
+            $protocolFinished = $true
+            return
+        }
         $after = Free
         Log 'INFO' "$volumeLabel free after run: $(Size $after)"
         if (-not $TestRoot -and $after -lt $threshold) { Log 'WARN' "$volumeLabel is still below $(GiB $threshold). Investigate the growth manually." }
@@ -1384,13 +1720,35 @@ try {
             Write-GrowthReport
         }
     } finally { Pop-Location }
+} catch {
+    if ($protocol -and -not $protocolFinished) {
+        $protocolFinished = $true
+        try { $null = Complete-CleanupResult $protocolResult 'Failed' $_.Exception.Message $protocolRecord }
+        catch { Write-Error -ErrorAction Continue "Could not record the failed run. $($_.Exception.Message)" }
+    }
+    throw
 } finally {
     try {
         if ($runScheduledDataDrive) {
+            $scheduledKey = if ($ScheduledDrive -eq 'Both') { 'Data' } else { $ScheduledDrive }
             try {
-                . (Get-DataDriveModulePath)
-                if ([IO.File]::Exists($dataDrivePlanPath)) { Invoke-DataDriveCleanup -Preview:$WhatIf }
-                else { Write-DataDriveOutcome 'No items removed' -Details 'No cleanup priorities are configured.' }
+                $engineFile = Join-Path $installRoot 'CleanupEngine.ps1'
+                if (-not $protocol -and [IO.File]::Exists($engineFile) -and
+                    -not ([IO.File]::GetAttributes($engineFile) -band [IO.FileAttributes]::ReparsePoint)) {
+                    . $engineFile
+                    Initialize-CleanupNative
+                }
+                if ($scheduledKey -ne 'Data' -and -not (Get-Command Resolve-ExtraDrive -ErrorAction SilentlyContinue)) {
+                    throw 'Enrolled drives need CleanupEngine.ps1 beside the engine.'
+                }
+                if (-not (Use-DataDriveTarget $scheduledKey)) {
+                    $dataDriveLabel = $scheduledKey
+                    Write-DataDriveOutcome 'Deferred' -Details 'Not connected. Automatic checks are paused and history is kept.'
+                } else {
+                    . (Get-DataDriveModulePath)
+                    if ([IO.File]::Exists($dataDrivePlanPath)) { Invoke-DataDriveCleanup -Preview:$WhatIf }
+                    else { Write-DataDriveOutcome 'No items removed' -Details 'No cleanup priorities are configured.' }
+                }
             } catch {
                 Write-DataDriveOutcome 'Completed with errors' -Details $_.Exception.Message
             }
