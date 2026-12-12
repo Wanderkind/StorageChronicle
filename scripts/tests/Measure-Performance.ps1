@@ -53,7 +53,8 @@ function Measure-Launch([string]$Build, [string]$Exe, [string]$Database, [string
             $status = $window.FindFirst($Tree::Descendants, [Windows.Automation.AndCondition]::new(
                 [Windows.Automation.PropertyCondition]::new($A::AutomationIdProperty, 'StatusText'),
                 [Windows.Automation.PropertyCondition]::new($A::ClassNameProperty, 'TextBlock')))
-            $all = $window.FindAll($Tree::Descendants, [Windows.Automation.PropertyCondition]::new($A::AutomationIdProperty, 'StatusText'))
+            $all = @($window.FindAll($Tree::Descendants, [Windows.Automation.PropertyCondition]::new($A::AutomationIdProperty, 'StatusText'))) +
+                @($window.FindAll($Tree::Descendants, [Windows.Automation.PropertyCondition]::new($A::AutomationIdProperty, 'DashboardStatusText')))
             foreach ($item in $all) {
                 if (-not $ready -and $item.Current.Name -eq 'Ready.') { $ready = $watch.Elapsed.TotalSeconds }
                 if ($dashboard -eq $null -and $item.Current.Name -match 'Nothing was scanned or cleaned') { $dashboard = $watch.Elapsed.TotalSeconds }

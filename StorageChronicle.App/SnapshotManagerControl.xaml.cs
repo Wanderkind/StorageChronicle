@@ -90,7 +90,7 @@ public partial class SnapshotManagerControl : UserControl
         }
         catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException or InvalidDataException)
         {
-            StatusText.Text = "Could not read snapshot history: " + ex.Message;
+            ManagerStatusText.Text = "Could not read snapshot history: " + ex.Message;
         }
         UpdateButtons();
     }
@@ -130,7 +130,7 @@ public partial class SnapshotManagerControl : UserControl
         try { plan = await Task.Run(() => store.PlanSnapshotRemoval(ids)); }
         catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or KeyNotFoundException)
         {
-            StatusText.Text = ex.Message;
+            ManagerStatusText.Text = ex.Message;
             return;
         }
         string list = string.Join("\n", plan.Snapshots.Take(15).Select(row =>
@@ -157,7 +157,7 @@ public partial class SnapshotManagerControl : UserControl
         if (_repository is not { } store) return;
         if (!int.TryParse(ReportAgeInput.Text, NumberStyles.None, CultureInfo.CurrentCulture, out int days) || days < 0 || days > 36500)
         {
-            StatusText.Text = "Enter the report age in whole days.";
+            ManagerStatusText.Text = "Enter the report age in whole days.";
             return;
         }
         var cutoff = DateTimeOffset.UtcNow.AddDays(-days);
@@ -168,10 +168,10 @@ public partial class SnapshotManagerControl : UserControl
     {
         ComparisonCachePlan plan;
         try { plan = await Task.Run(planner); }
-        catch (Exception ex) when (ex is KeyNotFoundException or ArgumentException) { StatusText.Text = ex.Message; return; }
+        catch (Exception ex) when (ex is KeyNotFoundException or ArgumentException) { ManagerStatusText.Text = ex.Message; return; }
         if (plan.ComparisonIds.Count == 0)
         {
-            StatusText.Text = "No cached reports match.";
+            ManagerStatusText.Text = "No cached reports match.";
             return;
         }
         string message = $"Clear {plan.ComparisonIds.Count:N0} cached comparison report(s) ({plan.ChangeRows:N0} change rows, " +
@@ -266,20 +266,20 @@ public partial class SnapshotManagerControl : UserControl
     {
         if (_busy) return;
         SetBusy(true);
-        StatusText.Text = "Working…";
+        ManagerStatusText.Text = "Working…";
         try
         {
             var report = await Task.Run(work);
-            StatusText.Text = report?.Message ?? success ?? "Done.";
+            ManagerStatusText.Text = report?.Message ?? success ?? "Done.";
             if (report is { Committed: true, Completed: false })
-                StatusText.Text = "Committed, but incomplete: " + report.Message;
+                ManagerStatusText.Text = "Committed, but incomplete: " + report.Message;
             if (report?.BackupPath is { } backup)
-                StatusText.Text += $" Backup: {backup}";
+                ManagerStatusText.Text += $" Backup: {backup}";
         }
         catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or KeyNotFoundException or ArgumentException
             or IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException or OperationCanceledException)
         {
-            StatusText.Text = "Nothing was changed: " + ex.Message;
+            ManagerStatusText.Text = "Nothing was changed: " + ex.Message;
         }
         finally
         {

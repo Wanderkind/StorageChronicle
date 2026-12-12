@@ -6,7 +6,7 @@
             <DockPanel Margin="0,0,0,8">
                 <Button DockPanel.Dock="Right" Content="_Refresh" Padding="12,3" Click="Refresh_Click"
                         ToolTip="Read stored history and current free space again. Nothing is scanned or cleaned."/>
-                <TextBlock x:Name="StatusText" TextWrapping="Wrap" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"
+                <TextBlock x:Name="DashboardStatusText" TextWrapping="Wrap" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"
                            Text="Overview from stored evidence. The dashboard never scans, previews or cleans anything by itself."/>
             </DockPanel>
 

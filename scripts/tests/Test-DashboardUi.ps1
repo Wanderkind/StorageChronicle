@@ -50,7 +50,7 @@ try {
     $process = [Diagnostics.Process]::Start($start)
     while ($process.MainWindowHandle -eq [IntPtr]::Zero -and $watch.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100; $process.Refresh() }
     $window = $A::FromHandle($process.MainWindowHandle)
-    $dashboardStatus = FindId $window 'StatusText'
+    $dashboardStatus = FindId $window 'DashboardStatusText'
     Check 'the dashboard is the opening view' ((FindName $window 'Dashboard').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected)
     Check 'the dashboard finishes loading' (Wait-Text $dashboardStatus 'Nothing was scanned or cleaned' 30) $dashboardStatus.Current.Name
     Write-Host ("Time to a loaded dashboard: {0:N1} s" -f $watch.Elapsed.TotalSeconds)
@@ -70,7 +70,7 @@ try {
     $null = Wait-Text $status 'Saved snapshot #2'
 
     Select-Tab $window 'Dashboard'
-    $dashboardStatus = FindId $window 'StatusText'
+    $dashboardStatus = FindId $window 'DashboardStatusText'
     $null = Wait-Text $dashboardStatus 'Updated' 30
     Start-Sleep -Seconds 1
     # The readings table is the keyboard-readable form of the chart; expand it like a user would.

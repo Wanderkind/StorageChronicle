@@ -10,7 +10,7 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <TextBlock x:Name="StatusText" TextWrapping="Wrap" Margin="0,0,0,6" AutomationProperties.LiveSetting="Polite"
+        <TextBlock x:Name="ManagerStatusText" TextWrapping="Wrap" Margin="0,0,0,6" AutomationProperties.LiveSetting="Polite"
                    Text="Manage stored snapshot history. Removing a snapshot affects only StorageChronicle's history, never the scanned files."/>
 
         <DockPanel Grid.Row="1">

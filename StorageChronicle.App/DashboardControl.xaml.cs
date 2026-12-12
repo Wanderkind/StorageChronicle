@@ -43,7 +43,7 @@ public partial class DashboardControl : UserControl
         var token = _refresh.Token;
         int version = ++_version;
         bool Current() => version == _version && !token.IsCancellationRequested;
-        StatusText.Text = "Reading stored evidence…";
+        DashboardStatusText.Text = "Reading stored evidence…";
         var janitor = TryJanitor();
         var store = _repository;
 
@@ -54,7 +54,7 @@ public partial class DashboardControl : UserControl
             var now = DateTime.UtcNow;
             var cards = await Task.Run(() => profiles.Select(profile => DashboardData.LoadDrive(profile, janitor, now)).ToList(), token);
             if (Current()) DrivesList.ItemsSource = cards;
-        }, message => { if (Current()) DrivesList.ItemsSource = null; StatusText.Text = "Drives unavailable: " + message; });
+        }, message => { if (Current()) DrivesList.ItemsSource = null; DashboardStatusText.Text = "Drives unavailable: " + message; });
 
         var history = LoadPanel(async () =>
         {
@@ -123,7 +123,7 @@ public partial class DashboardControl : UserControl
 
         await Task.WhenAll(drives, history, growth, activity, storage);
         if (Current())
-            StatusText.Text = $"Updated {DateTime.Now:t} from stored evidence. Nothing was scanned or cleaned.";
+            DashboardStatusText.Text = $"Updated {DateTime.Now:t} from stored evidence. Nothing was scanned or cleaned.";
     }
 
     private static string Mib(long bytes) => (bytes / 1048576d).ToString("N1") + " MiB";
@@ -240,12 +240,12 @@ public partial class DashboardControl : UserControl
                 }
                 return count;
             });
-            StatusText.Text = $"Recorded free space for {recorded:N0} connected drive(s).";
+            DashboardStatusText.Text = $"Recorded free space for {recorded:N0} connected drive(s).";
             await RefreshAsync();
         }
         catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException)
         {
-            StatusText.Text = "Could not record free space: " + ex.Message;
+            DashboardStatusText.Text = "Could not record free space: " + ex.Message;
         }
         finally { RecordButton.IsEnabled = true; }
     }

@@ -44,11 +44,11 @@ function Rows($Grid) {
 function Select-Row($Row) { $Row.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
 function Click-Dialog([string]$Button) {
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    # Owned dialogs appear under the main window; never enumerate other applications' windows.
+    $main = $A::FromHandle($process.MainWindowHandle)
     while ([DateTime]::UtcNow -lt $deadline) {
-        foreach ($window in $A::RootElement.FindAll($Tree::Children, [Windows.Automation.PropertyCondition]::new($A::ProcessIdProperty, $process.Id))) {
-            $target = FindName $window $Button
-            if ($target) { Invoke-Element $target; return }
-        }
+        $target = FindName $main $Button
+        if ($target) { Invoke-Element $target; return }
         Start-Sleep -Milliseconds 250
     }
     throw "Dialog button '$Button' did not appear."
@@ -86,7 +86,7 @@ try {
     Check 'manager lists both snapshots' ($rows.Count -eq 2) "rows=$($rows.Count)"
     Select-Row $rows[1] # snapshot #1 (newest first)
     Invoke-Element (Find $window 'ProtectButton')
-    $managerStatus = Find $window 'StatusText'
+    $managerStatus = Find $window 'ManagerStatusText'
     Start-Sleep -Seconds 1
     $text = (Rows $grid)[1].Current.Name
     $protected = $false
