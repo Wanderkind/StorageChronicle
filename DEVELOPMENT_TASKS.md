@@ -1,0 +1,367 @@
+# StorageChronicle development tasks
+
+33 focused assignments · One assignment per session · Planned against [c493d6e](https://github.com/Wanderkind/StorageChronicle/tree/c493d6ea008c80238e1f3f44a08b5efe15b91e78)
+
+> **Instruction for the next agent** — Read this file, select one eligible task using the rules below, and read its linked specification. Implement only that task. Test it, commit locally, update the tracking row and handoff log in a separate local commit, report the result and stop. Do not start another task.
+
+## How to run a session
+
+1. **Check the checkout.** Read applicable repository instructions. Run `git status --short --branch` and `git log -5 --oneline`. Preserve unrelated edits. Use the branch containing prior work. If a dependency's implementation is absent, locate the correct branch before building on it. Never assume local commits are visible to another agent on GitHub.
+2. **Choose exactly one ID.** Honor an explicit user selection if its prerequisites are met. Otherwise resume the lowest numbered unfinished `Active` or `Partial` task assigned to this workstream, then choose the lowest numbered eligible `Ready` task. All listed dependencies must be `Done` in this checkout. Skip blocked tasks and tasks already owned by someone else. If none qualify, report the blockers. Priority indicates severity. Numeric order resolves default selection.
+3. **Read the spec.** Follow its global constraints, review focus and relevant acceptance checks. The linked documents describe multiple sessions. The scope and exclusions here control this session. Check for work already implemented upstream. Prove existing behavior with tests instead of rebuilding it. Mark the row `Active` and note the owner and starting SHA in the local log.
+4. **Budget one hour.** Aim for 5 minutes of inspection, 10 for a failing regression or acceptance fixture, 25 for implementation, 15 for verification and 5 for documentation and handoff. Estimates include testing. Finish early by strengthening tests. If the task exceeds its budget, leave a safe checkpoint and record the next precise step under the same ID. Never ship a partial safety mechanism or mark unverified work complete.
+5. **Verify and commit.** Follow the checks below. Stage only your files. Make a focused local implementation commit such as `T03: refresh visible history after recording`. Then put that SHA in the tracker, append evidence and commit the tracker separately. This avoids a self-referential commit hash. For a verified upstream fix, record the existing SHA. Leave review pending until someone independently verifies it.
+6. **Stop and report.** Give the task ID, behavior changed, test results and counts, unresolved risks, implementation and tracker SHAs, and next eligible ID. Do not push, publish, install, enable automation or alter the live setup without separate user authorization. To continue on another machine, the operator must first make both commits available there.
+
+### Safety and verification for every task
+
+- Use synthetic data and isolated settings, database, volumes, clocks, registry and engine fixtures. A database path override alone does not isolate DiskJanitor. Never delete real files, modify live schedules or scan personal content for tests. Use a disposable VM for real task registration, destructive integration, power loss and disk-full testing.
+- Preserve explicit drive settings, user protections, approvals, histories and backup safety. Keep recording, investigation and cleanup authorization independent. No implicit opt-in. Keep private paths, screenshots, credentials and fixture artifacts out of Git.
+- Run the smallest relevant tests first. Restore before building a fresh checkout. Run the Release build and solution tests for code changes, plus the affected Windows harnesses. Verify actual discovery, counts and exit codes. Run engine end-to-end tests after build and test processes finish. Inspect each harness's parameters and isolation first.
+- For UI work, exercise the user-visible flow in a sandbox. For migrations, compare before/after inventories, retry the migration and test recovery. For schedule work, use fake time and registry plus the compiled launcher. For safety changes, include the negative case that must never execute.
+- Use the full Windows gate at T15 and T33 on a clean local commit. Keep existing thresholds intact. Document the exact tested SHA, simulated cases and unavailable environments. A missing required check means `Partial` or `Blocked`. Optional hardware checks can be explicitly deferred to the integration gate. Never describe a simulation as a physical test.
+
+```powershell
+dotnet restore StorageChronicle.slnx
+dotnet build StorageChronicle.slnx -c Release --no-restore
+dotnet test StorageChronicle.slnx -c Release --no-build
+git diff --check
+git diff --cached --check
+# Integration milestones T15 and T33
+.\scripts\verify-release-candidate.ps1 -UiTests
+```
+
+## Tracking board
+
+**Status** — `Ready` means unstarted, subject to dependencies. `Active` means claimed. `Partial` means resumable. `Blocked` requires a recorded prerequisite. `Done` means implemented with passing acceptance evidence.
+
+**Review** — Use `Pending`, `Passed` or `Changes requested`. A reviewer records their identity, reviewed SHA and evidence in the log. Reopen the same ID as `Partial` if review requires changes. Review is separate from implementation status.
+
+**Priority** — P0 protects data or fixes broken recording. P1 covers core functionality and safety gates. P2 adds analytical depth and convenience. P3 covers optional conversational features. All times are estimates in minutes.
+
+| ID | Assignment | Priority | Minutes | Requires | Status | Implementation SHA | Review |
+|---|---|---|---:|---|---|---|---|
+| [T01](#t01) | Retention authorization | P0 | 30–45 | — | Ready | — | Pending |
+| [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Ready | — | Pending |
+| [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Ready | — | Pending |
+| [T04](#t04) | Readable chart and overlapping points | P1 | 60 | T03 | Ready | — | Pending |
+| [T05](#t05) | Range and navigation controls | P1 | 60 | T04 | Ready | — | Pending |
+| [T06](#t06) | Dedicated History workspace | P1 | 60 | T05 | Ready | — | Pending |
+| [T07](#t07) | Independent measurement storage | P1 | 60 | T01, T06 | Ready | — | Pending |
+| [T08](#t08) | Automatic recording engine | P1 | 60 | T07 | Ready | — | Pending |
+| [T09](#t09) | Recording settings and background operation | P1 | 60 | T02, T08 | Ready | — | Pending |
+| [T10](#t10) | Statistics and coverage | P1 | 60 | T07 | Ready | — | Pending |
+| [T11](#t11) | Significant events and thresholds | P1 | 60 | T09, T10 | Ready | — | Pending |
+| [T12](#t12) | Janitor events on the timeline | P1 | 60 | T11 | Ready | — | Pending |
+| [T13](#t13) | Select and investigate a period | P1 | 60 | T12 | Ready | — | Pending |
+| [T14](#t14) | Export, notes and history management | P2 | 60 | T07, T10 | Ready | — | Pending |
+| [T15](#t15) | History integration and performance gate | P1 | 60 | T13, T14 | Ready | — | Pending |
+| [T16](#t16) | Investigation models and coordinator | P1 | 60 | T15 | Ready | — | Pending |
+| [T17](#t17) | Risk and recovery accounting | P1 | 60 | T16 | Ready | — | Pending |
+| [T18](#t18) | Quick and Standard inventories | P1 | 60 | T17 | Ready | — | Pending |
+| [T19](#t19) | Disposable-category detectors | P1 | 60 | T18 | Ready | — | Pending |
+| [T20](#t20) | Investigator tab and results UI | P1 | 60 | T19 | Ready | — | Pending |
+| [T21](#t21) | Deep duplicate verification | P1 | 60 | T20 | Ready | — | Pending |
+| [T22](#t22) | Archives, installers and downloads | P2 | 60 | T21 | Ready | — | Pending |
+| [T23](#t23) | Application ownership and leftovers | P2 | 60 | T22 | Ready | — | Pending |
+| [T24](#t24) | Development artifacts | P2 | 60 | T23 | Ready | — | Pending |
+| [T25](#t25) | Historical decline attribution | P1 | 60 | T13, T20 | Ready | — | Pending |
+| [T26](#t26) | Recurring growth and regeneration | P2 | 60 | T25 | Ready | — | Pending |
+| [T27](#t27) | Preferences and protection manager | P1 | 60 | T20 | Ready | — | Pending |
+| [T28](#t28) | Recovery target planning | P1 | 60 | T24, T26, T27 | Ready | — | Pending |
+| [T29](#t29) | Safe DiskJanitor handoff | P1 | 60 | T28 | Ready | — | Pending |
+| [T30](#t30) | Offline conversational queries | P3 | 60 | T29 | Ready | — | Pending |
+| [T31](#t31) | Optional local and cloud providers | P3 | 60 | T30 | Ready | — | Pending |
+| [T32](#t32) | AI privacy and adversarial review | P1 | 60 | T31 | Ready | — | Pending |
+| [T33](#t33) | Full Investigator integration gate | P1 | 60 | T32 | Ready | — | Pending |
+
+## Assignment cards
+
+Each linked section supplies the detailed design and fixtures. The board above is the single source for dependencies, time, priority and status.
+
+## Phase 1 — Safety and free-space history
+
+### T01
+
+**Retention authorization** · [Repair §1][repair]
+
+- **Deliver** — Validate every required retention field before planning and under the SQLite write lock. Show invalid policies as paused and require explicit recovery.
+- **Boundary** — Leave scheduler behavior and manual removal semantics unchanged.
+- **Accept when** — Reproduce both five-snapshot fixtures. Missing minimum and malformed age must preserve all five snapshots and every report. Test corruption after planning, valid recovery and protection.
+
+### T02
+
+**Retry and sign-in safety** · [Repair §§2–4][repair]
+
+- **Deliver** — Consume each retry before dispatch. Bind it to a sign-in and per-drive schedule generation. Coordinate schedule saves and result commits across processes.
+- **Boundary** — No new recording service, interval changes or extra retries.
+- **Accept when** — Simulate interruption after deletion, a stale retry 30 seconds after sign-in, an interval change during work and disable/re-enable with identical settings. No early replay. Valid retries still work. UI and dispatcher agree.
+
+### T03
+
+**Immediate history refresh** · [Chart §§0–1][chart]
+
+- **Deliver** — Trace recording through SQLite and WPF. Explicitly update the selected series, marker, count and table after commit. Separate save feedback from reload errors.
+- **Boundary** — No chart redesign, schema migration or automatic recording.
+- **Accept when** — Without restarting, resizing or switching tabs, see 26 → 27 → 28 readings and correct marker IDs. Test equal values, partial saves, stale reads and a display retry that inserts nothing.
+
+### T04
+
+**Readable chart and overlapping points** · [Chart §2][chart]
+
+- **Deliver** — Improve responsive ticks, grid, units, latest marker, signed delta, precise timestamps, accessible point inspection and gap handling.
+- **Boundary** — No navigation gestures, new History tab or recording worker.
+- **Accept when** — Test constant values, close timestamps, two readings weeks apart and missing data. Every overlapping reading remains inspectable by keyboard. No fabricated connecting line.
+
+### T05
+
+**Range and navigation controls** · [Chart §§2–3][chart], [Roadmap §4][road]
+
+- **Deliver** — Add time presets and custom ranges, zoom, pan, reset, Follow latest and return-to-latest. Query per drive before paging. Preserve user selection.
+- **Boundary** — No interval investigation or background sampling.
+- **Accept when** — A quieter drive remains visible after 2,000 newer observations on another. Follow advances only when enabled. Pan, zoom and filtering never write measurements.
+
+### T06
+
+**Dedicated History workspace** · [Chart §3][chart], [Roadmap §4][road]
+
+- **Deliver** — Extract the shared chart into a History tab with a compact Dashboard entry point, expansion, responsive layout and retained per-drive view state.
+- **Boundary** — Keep snapshot and Janitor workflows intact. No new storage format.
+- **Accept when** — Navigate both ways with the same drive and range. Verify controls and current reading at 850 × 600, 1120 × 760 and maximized. Comparison controls return on their own tabs.
+
+### T07
+
+**Independent measurement storage** · [Roadmap §2][road]
+
+- **Deliver** — Implement a durable observation store with source keys, verified volume identity, separate space metrics and idempotent endpoint migration. Switch history reads and successful snapshot saves.
+- **Boundary** — No background scheduling or automatic measurement pruning.
+- **Accept when** — Three snapshots and four explicit observations yield ten readings after two migrations. Removing two snapshot inventories preserves all ten. Test interrupted upgrade, letter reuse and quota differences.
+
+### T08
+
+**Automatic recording engine** · [Roadmap §3][road]
+
+- **Deliver** — Build the opt-in per-volume probe and timing logic with fake providers, sign-in/resume coalescing, failure diagnostics, bounded retries and deduplication.
+- **Boundary** — No task registration, UI, file enumeration or cleanup engine invocation.
+- **Accept when** — Use a fake clock for sleep, duplicates, locked database, offline media and disabled state. One scheduled slot writes at most once. Deliberate manual clicks remain separate.
+
+### T09
+
+**Recording settings and background operation** · [Roadmap §3][road]
+
+- **Deliver** — Add per-drive settings, health and next-run display. Wire quiet closed-app recording with explicit consent and upgrade-safe registration.
+- **Boundary** — Never modify Janitor permissions, timers or retries. No waking the machine.
+- **Accept when** — Test every combination of recording and cleanup enabled/disabled. With the app closed and cleanup off, history grows once per due slot with no cleanup calls or visible console. Use a VM for registration.
+
+### T10
+
+**Statistics and coverage** · [Roadmap §§4, 7][road]
+
+- **Deliver** — Compute observed endpoints, extrema, gains, declines, consumption rates, daily ranges, gap duration and coverage. Add metric and source filters.
+- **Boundary** — No forecasting or event notifications.
+- **Accept when** — Compare against hand-calculated irregular fixtures. Exclude unknown periods from duration claims. Do not mix quota and total-free metrics. Show unavailable for insufficient evidence.
+
+### T11
+
+**Significant events and thresholds** · [Roadmap §5][road]
+
+- **Deliver** — Detect configurable losses, recoveries, sustained declines, crossings, lows and missing observations. Group repeated incidents and distinguish historical thresholds from reference lines.
+- **Boundary** — No cleanup triggers or external alerts.
+- **Accept when** — A long gap never proves a 30-minute event. Boundary crossings show uncertainty. Repeated refreshes create no duplicate incidents or cleanup actions.
+
+### T12
+
+**Janitor events on the timeline** · [Roadmap §§2, 5][road]
+
+- **Deliver** — Link manual and scheduled runs, deferrals and interruptions to interval markers. Display details, measured before/after values and separately reported file bytes.
+- **Boundary** — No rerunning cleanup, double recording or assuming causal attribution.
+- **Accept when** — Matched events appear once. A failed final probe stays unknown. Expired details leave observations intact. Unrelated concurrent writes cannot be described as cleanup gains.
+
+### T13
+
+**Select and investigate a period** · [Roadmap §6][road]
+
+- **Deliver** — Add interval selection, compatible snapshot-pair choice and links to comparisons, coverage, shadow data and reconciliation. Show requested versus actual evidence windows.
+- **Boundary** — No automatic scans, speculative diagnoses or Investigator ranking.
+- **Accept when** — Test matching, mismatched and absent pairs. Explain residuals without double counting. Ask before expensive comparisons. Missing historical evidence remains explicit.
+
+### T14
+
+**Export, notes and history management** · [Roadmap §7][road]
+
+- **Deliver** — Add scoped CSV/JSON export, chart image export, bookmarks, private annotations and reversible exclusion of erroneous readings. Show export scope and omissions.
+- **Boundary** — No automatic pruning, raw-data rewriting, forecasting or cloud upload.
+- **Accept when** — Round-trip exact times, units and unknowns in exported data. Confirm private fields are omitted by default, image scope matches the view and undo restores statistics.
+
+### T15
+
+**History integration and performance gate** · [Chart §4][chart], [Roadmap §8][road], [Repair §5][repair]
+
+- **Deliver** — Exercise T01–T14 together. Benchmark dense and sparse histories, migration, chart latency, background isolation and accessibility. Fix focused integration regressions and report evidence.
+- **Boundary** — No new feature work or public release.
+- **Accept when** — Full Windows gate passes. Record exact tested SHA, actual metrics, outstanding hardware checks and any reopened IDs. Verify no cleanup side effects with recording on.
+
+## Phase 2 — Storage Investigator
+
+### T16
+
+**Investigation models and coordinator** · [Investigator §§0–1][inv]
+
+- **Deliver** — Define immutable evidence, request, observation, finding and result types. Add cancellable, bounded detector orchestration with progress and partial outcomes.
+- **Boundary** — No production detectors, content reads, UI or deletion paths.
+- **Accept when** — Fake detectors prove bounded work, cancellation, failure isolation and evidence references. Incomplete results never imply a clean drive.
+
+### T17
+
+**Risk and recovery accounting** · [Investigator §1][inv]
+
+- **Deliver** — Implement deterministic protection precedence, separate confidence and deletion risk, and deduplicated estimates by volume and physical identity.
+- **Boundary** — No AI scoring or permission grants.
+- **Accept when** — A verified backup remains protected. Overlapping detectors, hard links, unknown allocations, compressed files and replaced volumes cannot inflate estimates.
+
+### T18
+
+**Quick and Standard inventories** · [Investigator §2][inv]
+
+- **Deliver** — Implement Quick from stored evidence and Standard from explicit scoped metadata collection. Add freshness, skipped areas, identity checks, paging and cancellation.
+- **Boundary** — No deep hashing, archive reads or out-of-scope traversal.
+- **Accept when** — Quick performs no new enumeration. Standard respects roots, redirects, links, access denial, remounts and cancellation. Verify fixture contents unchanged.
+
+### T19
+
+**Disposable-category detectors** · [Investigator §2][inv]
+
+- **Deliver** — Add provider-specific cache, temporary file, unfinished download, dump and diagnostic log detection. Include consequences, activity checks, evidence and limitations.
+- **Boundary** — No blanket extension deletion, automatic changes to exclusions or cleanup.
+- **Accept when** — Active downloads and locked files stay protected. Known disposable content has evidence and regeneration costs. Age alone grants no eligibility.
+
+### T20
+
+**Investigator tab and results UI** · [Investigator §2][inv]
+
+- **Deliver** — Build scope, mode, start/cancel, coverage, virtualized results, evidence detail and risk-separated totals. Expose only implemented actions.
+- **Boundary** — No cleanup handoff, fake results or AI dependency.
+- **Accept when** — UI works offline without an engine. Exercise empty, partial, large and stale results, narrow layouts, keyboard navigation and drive switching during a run.
+
+### T21
+
+**Deep duplicate verification** · [Investigator §3][inv]
+
+- **Deliver** — Implement Deep opt-in, byte/time limits, size grouping, sample hashes, full digest and streaming equality checks. Revalidate metadata and identities before and after reads.
+- **Boundary** — No archive expansion, automatic survivor choice or deletion.
+- **Accept when** — Equal samples with different middles are rejected. Preserve backups, independent copies and hard-link accounting. Cancellation and budget exhaustion stop I/O cleanly.
+
+### T22
+
+**Archives, installers and downloads** · [Investigator §3][inv]
+
+- **Deliver** — Compare ZIP manifests and contents with extracted trees under budgets. Flag superseded installers and forgotten downloads using multiple signals. Use an inventory interface for software evidence.
+- **Boundary** — No extraction to user folders, executing installers or deleting originals.
+- **Accept when** — Test partial matches, unsafe archive paths, unsupported encryption, excessive expansion, offline recovery media and paused downloads. Explain inconclusive findings.
+
+### T23
+
+**Application ownership and leftovers** · [Investigator §4][inv]
+
+- **Deliver** — Provide the real read-only application inventory and ownership resolver. Correlate verified versions and installation roots with possible leftovers and obsolete datasets.
+- **Boundary** — Do not run uninstallers, elevate or infer disuse from missing inventory.
+- **Accept when** — Test portable apps, shared runtimes, side-by-side SDKs, user documents and ambiguous owners. Retain private data and expose uncertainty.
+
+### T24
+
+**Development artifacts** · [Investigator §4][inv]
+
+- **Deliver** — Use project structure, manifests and toolchain evidence to identify potentially reproducible outputs, package caches and obsolete environments. Include recovery costs.
+- **Boundary** — Never run project scripts or assume a directory name proves disposability.
+- **Accept when** — Protect custom source directories, unpublished binaries, private dependencies, local configuration and environments with unrecorded packages.
+
+### T25
+
+**Historical decline attribution** · [Investigator §5][inv]
+
+- **Deliver** — Connect History’s selected period to Investigator. Correlate observed growth, offsets, capacity, coverage, shadow and cleanup evidence. Separate explanation from eligibility.
+- **Boundary** — No repeat implementation of T13, unrequested inventory or recurring classification.
+- **Accept when** — Use the 8 GiB fixture. Account for 3.8 + 2.1 + 1.3 GiB and a 0.8 GiB residual. Show the actual comparison window and never label the residual removable.
+
+### T26
+
+**Recurring growth and regeneration** · [Investigator §5][inv]
+
+- **Deliver** — Identify multiple growth and recovery cycles tied to a verified provider. Show rate, coverage, regeneration cost, competing explanations and possible settings changes.
+- **Boundary** — No extrapolation across sparse gaps or automatic cleanup rules.
+- **Accept when** — Two observed cycles can support a recurrence finding. One isolated decline, sparse gaps and replacement volumes cannot. Show evidence behind the estimate.
+
+### T27
+
+**Preferences and protection manager** · [Investigator §6][inv]
+
+- **Deliver** — Add transactional per-user decisions, scoped protections, intentional backups, temporary ignore, undo, expiry and a manager. Explain conflicts with existing Janitor rules.
+- **Boundary** — Never infer permission from behavior or silently alter scheduled rules.
+- **Accept when** — Test folder boundaries, identifier changes, expiry, two users, corruption, remount and restart. Protections win and damaged state pauses actionable proposals.
+
+### T28
+
+**Recovery target planning** · [Investigator §7][inv]
+
+- **Deliver** — Build Conservative, Balanced and Extensive proposals for bytes to recover or desired free space. Rank by downside, regrowth, confidence and allocation. Expose every exclusion.
+- **Boundary** — Planning only. No engine execution or silent expansion to reach a goal.
+- **Accept when** — 15 GiB requested with 8.4 GiB eligible shows a 6.6 GiB shortfall. Test unknown free space, already-met targets, duplicate copies, integer overflow and changed protections.
+
+### T29
+
+**Safe DiskJanitor handoff** · [Investigator §7][inv]
+
+- **Deliver** — Request a fresh engine-owned preview. Intersect verified identities, revisions, metadata and consent. Recheck protections, retain exclusions and use normal Janitor confirmation.
+- **Boundary** — No arbitrary paths, manufactured approvals, bypasses or recurring rule creation.
+- **Accept when** — Isolated fixtures prove unrelated, replaced and newly protected items survive. No engine means read-only. Cancellation deletes nothing. Only approved fixture identities may disappear in an isolated execution test.
+
+### T30
+
+**Offline conversational queries** · [Investigator §8][inv]
+
+- **Deliver** — Implement bounded typed queries, local evidence lookup, deterministic natural-language templates and links for supported questions. Include interval, growth, finding and target queries.
+- **Boundary** — No model dependency, network, raw SQL, shell or direct filesystem operations.
+- **Accept when** — With networking blocked, answer the guide’s example questions from evidence. Ask for ambiguous scope and reject unknown IDs or requests to execute cleanup.
+
+### T31
+
+**Optional local and cloud providers** · [Investigator §8][inv]
+
+- **Deliver** — Implement optional provider adapters, consent UI, minimum redacted payloads, OS credential protection, deterministic fallback and evidence validation. Keep external access gated pending T32.
+- **Boundary** — No real user-data transmission, automatic cloud fallback or model control of tools.
+- **Accept when** — Mock providers prove local-only mode, denial, timeout and malformed output are safe. No credentials enter logs. A user without any provider retains T30 functionality.
+
+### T32
+
+**AI privacy and adversarial review** · [Investigator §8][inv]
+
+- **Deliver** — Independently exercise redaction, consent boundaries, hostile metadata, answer validation and side-effect isolation. Repair failures and document residual risks before exposing provider options.
+- **Boundary** — No real secrets, live uploads or widening the query allowlist to satisfy a model.
+- **Accept when** — Capture fake payloads. No private paths, raw content or hashes escape. Fabricated IDs, wrong totals and injected instructions cannot change permissions, start work or replace verified evidence.
+
+### T33
+
+**Full Investigator integration gate** · [Investigator §9][inv]
+
+- **Deliver** — Run the integrated synthetic fixture across both volumes, all modes, preferences, historical attribution, target planning, handoff and optional AI. Measure resource use and document evidence.
+- **Boundary** — No feature expansion, deployment, real cleanup or public release.
+- **Accept when** — Run the full gate. Record counts, latency, memory, bytes read, cancellation, accessibility and remaining gaps. Verify subject-file integrity across investigation and protected survivors after fixture-only cleanup.
+
+## Session handoff log
+
+Append one entry per attempt or independent review. Keep prior entries. Use synthetic evidence only. Record any failed checks, the exact next test or implementation step for unfinished work, and the branch containing the commits.
+
+```text
+Date / task / owner / branch / starting SHA
+Status / implementation SHA or checkpoint / review status
+Behavior changed and files touched
+Commands and observed pass, fail, skip counts
+Limits, outstanding risks or blocker
+Next step under this ID or next eligible ID
+Independent reviewer, reviewed SHA and findings if applicable
+```
+
+[repair]: docs/superpowers/plans/2026-12-12-storagechronicle-v0.2.2-repairs.md
+[chart]: docs/superpowers/plans/2026-12-15-free-space-history.md
+[road]: docs/FREE_SPACE_HISTORY_ROADMAP.md
+[inv]: docs/superpowers/plans/2026-12-15-storage-investigator.md
