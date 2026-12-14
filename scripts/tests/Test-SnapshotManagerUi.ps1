@@ -153,6 +153,58 @@ try {
     Check 'newest backup and manual copy remain' ($left.Count -eq 2 -and (Test-Path -LiteralPath $manual)) "files=$($left.Count)"
     Check 'manual copy unchanged after review' ((Get-FileHash -LiteralPath $manual -Algorithm SHA256).Hash -eq $manualHash)
 
+    # v0.2.2 task 1: an incomplete or damaged retention policy displays as paused, does not auto-enable
+    # or repair on refresh, keeps manual snapshot actions available, and requires preview + explicit save to enable again.
+    $retentionEnabled = Find $window 'RetentionEnabled'
+    $retentionDays = Find $window 'RetentionDays'
+    $retentionKeep = Find $window 'RetentionKeep'
+    $previewRetention = Find $window 'PreviewRetentionButton'
+    $saveRetention = Find $window 'SaveRetentionButton'
+    $retentionText = Find $window 'RetentionText'
+    $toggle = $retentionEnabled.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+    if ($toggle.Current.ToggleState -ne [Windows.Automation.ToggleState]::On) { $toggle.Toggle() }
+    $retentionDays.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('30')
+    $retentionKeep.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('10')
+    Start-Sleep -Milliseconds 300
+    Check 'enabling retention requires preview before save' (-not $saveRetention.Current.IsEnabled)
+    Invoke-Element $previewRetention
+    Check 'retention preview enables save' (Wait-Text $retentionText 'would remove nothing' 15) $retentionText.Current.Name
+    Start-Sleep -Milliseconds 300
+    Invoke-Element $saveRetention
+    Check 'valid retention policy saved' (Wait-Text $managerStatus 'Automatic retention is on' 15) $managerStatus.Current.Name
+    Start-Sleep -Milliseconds 500
+
+    # Corrupt the sandbox database only (never a user database): delete retention.minimumPerRoot.
+    $sandboxDb = Join-Path $sandbox 'snapshots.db'
+    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($pyCmd) {
+        & $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute(sys.argv[2]); c.commit(); c.close()' $sandboxDb "DELETE FROM maintenance_settings WHERE key='retention.minimumPerRoot';"
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to mutate sandbox database for paused-retention check.' }
+        Invoke-Element (FindName $window 'Refresh')
+        Check 'damaged retention policy displays as paused' (Wait-Text $retentionText 'paused' 15) $retentionText.Current.Name
+        Start-Sleep -Milliseconds 400
+        $pausedState = $retentionEnabled.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState
+        Check 'paused retention does not check the enabled box' ($pausedState -eq [Windows.Automation.ToggleState]::Off) "state=$pausedState"
+        Check 'paused retention preserves valid saved age limit' ($retentionDays.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -eq '30')
+        $stillMissing = & $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); row = c.execute(sys.argv[2]).fetchone(); c.close(); print(row[0] if row else sys.argv[3])' $sandboxDb "SELECT value FROM maintenance_settings WHERE key='retention.minimumPerRoot';" 'MISSING'
+        Check 'refresh did not auto-repair damaged retention row' ($stillMissing.Trim() -eq 'MISSING') "row=$stillMissing"
+
+        # Re-enabling requires preview + explicit save.
+        $retentionEnabled.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+        Start-Sleep -Milliseconds 300
+        Check 're-enabling paused retention requires preview before save' (-not $saveRetention.Current.IsEnabled)
+        Invoke-Element $previewRetention
+        Check 'recovery preview succeeds' (Wait-Text $retentionText 'would remove nothing' 15) $retentionText.Current.Name
+        Start-Sleep -Milliseconds 300
+        Invoke-Element $saveRetention
+        Check 'explicit recovery saves valid policy' (Wait-Text $managerStatus 'Automatic retention is on' 15) $managerStatus.Current.Name
+        Start-Sleep -Milliseconds 500
+        $repaired = & $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); row = c.execute(sys.argv[2]).fetchone(); c.close(); print(row[0] if row else sys.argv[3])' $sandboxDb "SELECT value FROM maintenance_settings WHERE key='retention.minimumPerRoot';" 'MISSING'
+        Check 'explicit recovery restored minimumPerRoot in database' ($repaired.Trim() -eq '2') "row=$repaired"
+    } else {
+        throw 'python is required for the damaged-retention UI check.'
+    }
+
     $fileTab = FindName $window 'File changes'
     $fileTab.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
     Start-Sleep -Milliseconds 500

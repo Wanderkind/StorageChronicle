@@ -329,7 +329,12 @@ public partial class MainWindow : Window
             // Optional retention runs only after a successful save, outside the save's transaction.
             try
             {
-                var retention = await Task.Run(() => store.ApplyRetentionAfterSave(DateTimeOffset.UtcNow));
+                var (retention, retentionAuth) = await Task.Run(() =>
+                {
+                    var report = store.ApplyRetentionAfterSave(DateTimeOffset.UtcNow);
+                    var auth = report is null ? store.ReadRetentionAuthorization() : null;
+                    return (report, auth);
+                });
                 if (retention is { Committed: true })
                 {
                     refreshNote += " " + retention.Message;
@@ -337,6 +342,8 @@ public partial class MainWindow : Window
                 }
                 else if (retention is { Committed: false } && retention.Message.StartsWith("Automatic retention removed nothing", StringComparison.Ordinal))
                     refreshNote += " " + retention.Message; // a skipped cycle says why
+                else if (retentionAuth is { State: RetentionAuthorizationState.Invalid })
+                    refreshNote += $" Automatic retention is paused ({retentionAuth.Reason}). Open Snapshot manager to review and save retention settings.";
             }
             catch (Exception ex)
             {

@@ -18,6 +18,8 @@ public partial class SnapshotManagerControl : UserControl
     private bool _externalBusy;
     private int _loadVersion;
     private SnapshotRemovalPlan? _retentionPreview;
+    private RetentionAuthorization? _savedRetention;
+    private bool _loadingRetention;
     private int? _savedBackupKeep;
 
     public SnapshotManagerControl() => InitializeComponent();
@@ -74,8 +76,8 @@ public partial class SnapshotManagerControl : UserControl
         try
         {
             string backupFolder = BackupFolder(store);
-            var (snapshots, reports, storage, policy, backups, keep) = await Task.Run(() =>
-                (store.ListForManager(), store.ListComparisonsForManager(), store.MeasureStorage(), store.ReadRetentionPolicy(),
+            var (snapshots, reports, storage, retention, backups, keep) = await Task.Run(() =>
+                (store.ListForManager(), store.ListComparisonsForManager(), store.MeasureStorage(), store.ReadRetentionAuthorization(),
                  store.ListManagedBackups(backupFolder), store.ReadBackupKeepCount()));
             if (version != _loadVersion)
                 return; // a newer refresh is in flight
@@ -88,10 +90,20 @@ public partial class SnapshotManagerControl : UserControl
                 row.CreatedUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture), row.ChangeCount.ToString("N0", CultureInfo.CurrentCulture),
                 row.HasFolderSummary ? "Included" : "—")).ToList();
             ShowStorage(store, storage);
-            RetentionEnabled.IsChecked = policy.Enabled;
-            RetentionDays.Text = policy.MaxAgeDays.ToString(CultureInfo.InvariantCulture);
-            RetentionKeep.Text = policy.MinimumPerRoot.ToString(CultureInfo.InvariantCulture);
+            _savedRetention = retention;
             _retentionPreview = null;
+            _loadingRetention = true;
+            try
+            {
+                RetentionEnabled.IsChecked = retention.IsAuthorized;
+                RetentionDays.Text = retention.Policy.MaxAgeDays.ToString(CultureInfo.InvariantCulture);
+                RetentionKeep.Text = retention.Policy.MinimumPerRoot.ToString(CultureInfo.InvariantCulture);
+                RetentionText.Text = DescribeRetentionState(retention);
+            }
+            finally
+            {
+                _loadingRetention = false;
+            }
             ShowBackups(backupFolder, backups, keep);
         }
         catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException or InvalidDataException)
@@ -311,11 +323,30 @@ public partial class SnapshotManagerControl : UserControl
         return policy;
     }
 
+    private static string DescribeRetentionState(RetentionAuthorization retention) => retention.State switch
+    {
+        RetentionAuthorizationState.Enabled =>
+            "Automatic retention is on. Protected snapshots are always kept. Retention runs only after a successful scan and never from DiskJanitor or a scheduled task.",
+        RetentionAuthorizationState.Disabled =>
+            "Automatic retention is off. Protected snapshots are always kept. Check the box, preview impact and save to turn it on.",
+        RetentionAuthorizationState.Invalid =>
+            $"Automatic retention is paused ({retention.Reason}). Preview impact and save to enable again, or save unchecked to turn it off.",
+        _ =>
+            "Off by default. Protected snapshots are always kept. Retention runs only after a successful scan and never from DiskJanitor or a scheduled task."
+    };
+
     private void Retention_Changed(object sender, RoutedEventArgs e)
     {
+        if (_loadingRetention)
+            return;
         _retentionPreview = null;
-        if (RetentionText is not null && RetentionEnabled.IsChecked == true)
-            RetentionText.Text = "Preview the impact before saving automatic retention.";
+        if (RetentionText is not null)
+        {
+            if (RetentionEnabled.IsChecked == true)
+                RetentionText.Text = "Preview the impact before saving automatic retention.";
+            else if (_savedRetention is { State: RetentionAuthorizationState.Invalid } invalid)
+                RetentionText.Text = DescribeRetentionState(invalid);
+        }
         UpdateButtons();
     }
 

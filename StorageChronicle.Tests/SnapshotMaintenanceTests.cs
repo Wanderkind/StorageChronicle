@@ -509,6 +509,269 @@ public sealed class SnapshotMaintenanceTests : IDisposable
         Assert.Null(store.ApplyRetentionAfterSave(Base.AddYears(2)));
     }
 
+    public static TheoryData<int, int, string> IncompleteRetentionMutations => new()
+    {
+        { 30, 10, "DELETE FROM maintenance_settings WHERE key='retention.minimumPerRoot';" },
+        { 3650, 1, "UPDATE maintenance_settings SET value='bad' WHERE key='retention.maxAgeDays';" },
+    };
+
+    /// <summary>
+    /// v0.2.2 task 1: incomplete or malformed retention settings must never fall back to defaults
+    /// while keeping the enabled flag active. Both five-snapshot fixtures must keep every snapshot,
+    /// report, file row, issue, folder summary and shadow measurement intact.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(IncompleteRetentionMutations))]
+    public void IncompleteOrMalformedRetentionPolicyPreservesAllHistory(int maxAgeDays, int minimumPerRoot, string mutationSql)
+    {
+        var (store, a, _, _) = Fixture();
+        store.SetProtected(a[0], false); // test-only: expose all five candidates across both roots
+        store.SaveRetentionPolicy(new RetentionPolicy(true, maxAgeDays, minimumPerRoot));
+        Assert.Empty(store.PlanRetention(store.ReadRetentionPolicy(), Base.AddYears(2)).SnapshotIds);
+
+        var expectedSnapshots = Ids(store);
+        var expectedReports = ReportIds(store);
+        long expectedFiles = CountAllRows("snapshot_files");
+        long expectedIssues = CountAllRows("snapshot_issues");
+        long expectedSummaries = CountAllRows("comparison_folder_summaries");
+        long expectedSummaryRuns = CountAllRows("comparison_folder_summary_runs");
+        var expectedShadows = store.ListShadowStorageMeasurements().Select(m => m.Id).Order().ToArray();
+
+        using (var other = new SqliteConnection($"Data Source={Database};Pooling=False"))
+        {
+            other.Open();
+            using var command = other.CreateCommand();
+            command.CommandText = mutationSql;
+            Assert.Equal(1, command.ExecuteNonQuery());
+        }
+
+        var report = store.ApplyRetentionAfterSave(Base.AddYears(2));
+        Assert.False(report?.Committed ?? false, report?.Message);
+        Assert.Equal(RetentionAuthorizationState.Invalid, store.ReadRetentionAuthorization().State);
+        Assert.False(store.ReadRetentionAuthorization().IsAuthorized);
+        Assert.NotNull(store.ReadRetentionAuthorization().Reason);
+        Assert.Null(ReadMaintenanceSetting("retention.lastAppliedUtc"));
+        Assert.Equal(5, Ids(store).Length);
+        Assert.Equal(expectedSnapshots, Ids(store));
+        Assert.Equal(expectedReports, ReportIds(store));
+        Assert.Equal(expectedFiles, CountAllRows("snapshot_files"));
+        Assert.Equal(expectedIssues, CountAllRows("snapshot_issues"));
+        Assert.Equal(expectedSummaries, CountAllRows("comparison_folder_summaries"));
+        Assert.Equal(expectedSummaryRuns, CountAllRows("comparison_folder_summary_runs"));
+        Assert.Equal(expectedShadows, store.ListShadowStorageMeasurements().Select(m => m.Id).Order().ToArray());
+        AssertHealthy(store);
+    }
+
+    public static TheoryData<string, string> InvalidRetentionFieldMutations => new()
+    {
+        { "missing-enabled", "DELETE FROM maintenance_settings WHERE key='retention.enabled';" },
+        { "missing-max-age", "DELETE FROM maintenance_settings WHERE key='retention.maxAgeDays';" },
+        { "missing-minimum", "DELETE FROM maintenance_settings WHERE key='retention.minimumPerRoot';" },
+        { "missing-revision", "DELETE FROM maintenance_settings WHERE key='retention.revision';" },
+        { "empty-enabled", "UPDATE maintenance_settings SET value='' WHERE key='retention.enabled';" },
+        { "word-enabled", "UPDATE maintenance_settings SET value='true' WHERE key='retention.enabled';" },
+        { "out-of-range-enabled", "UPDATE maintenance_settings SET value='2' WHERE key='retention.enabled';" },
+        { "empty-max-age", "UPDATE maintenance_settings SET value='' WHERE key='retention.maxAgeDays';" },
+        { "bad-max-age", "UPDATE maintenance_settings SET value='abc' WHERE key='retention.maxAgeDays';" },
+        { "zero-max-age", "UPDATE maintenance_settings SET value='0' WHERE key='retention.maxAgeDays';" },
+        { "negative-max-age", "UPDATE maintenance_settings SET value='-5' WHERE key='retention.maxAgeDays';" },
+        { "too-large-max-age", "UPDATE maintenance_settings SET value='36501' WHERE key='retention.maxAgeDays';" },
+        { "overflow-max-age", "UPDATE maintenance_settings SET value='99999999999999999999' WHERE key='retention.maxAgeDays';" },
+        { "leading-zero-max-age", "UPDATE maintenance_settings SET value='030' WHERE key='retention.maxAgeDays';" },
+        { "empty-minimum", "UPDATE maintenance_settings SET value='' WHERE key='retention.minimumPerRoot';" },
+        { "bad-minimum", "UPDATE maintenance_settings SET value='two' WHERE key='retention.minimumPerRoot';" },
+        { "zero-minimum", "UPDATE maintenance_settings SET value='0' WHERE key='retention.minimumPerRoot';" },
+        { "negative-minimum", "UPDATE maintenance_settings SET value='-1' WHERE key='retention.minimumPerRoot';" },
+        { "too-large-minimum", "UPDATE maintenance_settings SET value='1001' WHERE key='retention.minimumPerRoot';" },
+        { "overflow-minimum", "UPDATE maintenance_settings SET value='99999999999999999999' WHERE key='retention.minimumPerRoot';" },
+        { "empty-revision", "UPDATE maintenance_settings SET value='' WHERE key='retention.revision';" },
+        { "bad-revision", "UPDATE maintenance_settings SET value='rev' WHERE key='retention.revision';" },
+        { "zero-revision", "UPDATE maintenance_settings SET value='0' WHERE key='retention.revision';" },
+        { "negative-revision", "UPDATE maintenance_settings SET value='-2' WHERE key='retention.revision';" },
+        { "overflow-revision", "UPDATE maintenance_settings SET value='9223372036854775808' WHERE key='retention.revision';" },
+        { "empty-token", "UPDATE maintenance_settings SET value='' WHERE key='retention.token';" },
+        { "bad-token", "UPDATE maintenance_settings SET value='not-a-hex-token!' WHERE key='retention.token';" },
+    };
+
+    [Theory]
+    [MemberData(nameof(InvalidRetentionFieldMutations))]
+    public void EveryInvalidOrMissingRetentionFieldPausesWithoutDeleting(string label, string mutationSql)
+    {
+        var (store, a, _, _) = Fixture();
+        // Save an aggressive policy that would remove a[1] and b[0] if intact, while keeping protected a[0].
+        store.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        Assert.NotEmpty(store.PlanRetention(store.ReadRetentionPolicy(), Base.AddYears(2)).SnapshotIds);
+
+        var expectedSnapshots = Ids(store);
+        var expectedReports = ReportIds(store);
+        long expectedFiles = CountAllRows("snapshot_files");
+        long expectedIssues = CountAllRows("snapshot_issues");
+
+        ExecuteRawSql(mutationSql);
+
+        var auth = store.ReadRetentionAuthorization();
+        Assert.Equal(RetentionAuthorizationState.Invalid, auth.State);
+        Assert.False(auth.IsAuthorized, label);
+        Assert.False(auth.Policy.Enabled, label);
+        Assert.False(string.IsNullOrWhiteSpace(auth.Reason), label);
+
+        // Neither automatic retention nor a fresh snapshot save may remove history while paused.
+        long newlySaved = store.Save(Snap(Path.Combine(_root, "alpha"), 10, ("n", 4, "N")));
+        Assert.Null(store.ApplyRetentionAfterSave(Base.AddYears(2)));
+        Assert.Null(ReadMaintenanceSetting("retention.lastAppliedUtc"));
+        Assert.Equal(expectedSnapshots.Append(newlySaved).Order(), Ids(store));
+        Assert.Equal(expectedReports, ReportIds(store));
+        Assert.Equal(expectedFiles + 1, CountAllRows("snapshot_files"));
+        Assert.Equal(expectedIssues + 1, CountAllRows("snapshot_issues")); // day 10 is even -> 1 issue
+
+        // Manual snapshot management stays available while automatic retention is paused.
+        var manualPlan = store.PlanSnapshotRemoval([newlySaved]);
+        Assert.True(store.ApplySnapshotRemoval(manualPlan, CancellationToken.None).Committed);
+        Assert.Equal(expectedSnapshots, Ids(store));
+        Assert.True(store.ListForManager().Single(row => row.Id == a[0]).Protected);
+        AssertHealthy(store);
+    }
+
+    public static TheoryData<string, string> PostPlanDamageMutations => new()
+    {
+        { "delete-minimum", "DELETE FROM maintenance_settings WHERE key='retention.minimumPerRoot';" },
+        { "corrupt-max-age", "UPDATE maintenance_settings SET value='bad' WHERE key='retention.maxAgeDays';" },
+        { "corrupt-enabled", "UPDATE maintenance_settings SET value='true' WHERE key='retention.enabled';" },
+        { "corrupt-revision", "UPDATE maintenance_settings SET value='9223372036854775808' WHERE key='retention.revision';" },
+        { "delete-revision", "DELETE FROM maintenance_settings WHERE key='retention.revision';" },
+    };
+
+    [Theory]
+    [MemberData(nameof(PostPlanDamageMutations))]
+    public void DamageAfterPlanningStopsRemovalUnderWriteLock(string label, string mutationSql)
+    {
+        var (store, a, b, _) = Fixture();
+        store.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        Assert.Equal([a[1], b[0]], store.PlanRetention(store.ReadRetentionPolicy(), Base.AddYears(2)).SnapshotIds);
+
+        var expectedSnapshots = Ids(store);
+        var expectedReports = ReportIds(store);
+        long expectedFiles = CountAllRows("snapshot_files");
+        long expectedIssues = CountAllRows("snapshot_issues");
+
+        store.AfterRetentionPlanned = () => ExecuteRawSql(mutationSql);
+        var report = store.ApplyRetentionAfterSave(Base.AddYears(2));
+
+        Assert.NotNull(report);
+        Assert.False(report.Committed, $"{label}: {report.Message}");
+        Assert.Contains("invalid", report.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(ReadMaintenanceSetting("retention.lastAppliedUtc"));
+        Assert.Equal(expectedSnapshots, Ids(store));
+        Assert.Equal(expectedReports, ReportIds(store));
+        Assert.Equal(expectedFiles, CountAllRows("snapshot_files"));
+        Assert.Equal(expectedIssues, CountAllRows("snapshot_issues"));
+        AssertHealthy(store);
+    }
+
+    [Fact]
+    public void TypedStatesLegacyReviewExplicitRecoveryAndRevisionOverflowPreventRevival()
+    {
+        var (store, a, b, _) = Fixture();
+
+        // 1. Clean database is Unconfigured (off), never authorized.
+        var unconfigured = store.ReadRetentionAuthorization();
+        Assert.Equal(RetentionAuthorizationState.Unconfigured, unconfigured.State);
+        Assert.False(unconfigured.IsAuthorized);
+        Assert.False(unconfigured.Policy.Enabled);
+        Assert.Equal(0, unconfigured.Revision);
+        Assert.Null(store.ApplyRetentionAfterSave(Base.AddYears(2)));
+
+        // 2. Legacy policy without retention.revision is paused (Invalid), preserves legacy values for review, and removes nothing.
+        ExecuteRawSql("""
+            INSERT INTO maintenance_settings (key, value) VALUES ('retention.enabled', '1');
+            INSERT INTO maintenance_settings (key, value) VALUES ('retention.maxAgeDays', '45');
+            INSERT INTO maintenance_settings (key, value) VALUES ('retention.minimumPerRoot', '3');
+            """);
+        var legacy = store.ReadRetentionAuthorization();
+        Assert.Equal(RetentionAuthorizationState.Invalid, legacy.State);
+        Assert.False(legacy.IsAuthorized);
+        Assert.False(legacy.Policy.Enabled);
+        Assert.Equal(45, legacy.Policy.MaxAgeDays);
+        Assert.Equal(3, legacy.Policy.MinimumPerRoot);
+        Assert.Contains("revision", legacy.Reason, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(store.ApplyRetentionAfterSave(Base.AddYears(2)));
+        Assert.Equal(5, Ids(store).Length);
+
+        // 3. Explicit save of disabled policy transitions cleanly to Disabled without requiring retention.lastAppliedUtc.
+        var disabledSave = store.SaveRetentionPolicy(new RetentionPolicy(false, 45, 3));
+        Assert.True(disabledSave.Revision >= 1);
+        Assert.Null(disabledSave.LastAutomaticRemovalUtc);
+        var disabled = store.ReadRetentionAuthorization();
+        Assert.Equal(RetentionAuthorizationState.Disabled, disabled.State);
+        Assert.False(disabled.IsAuthorized);
+        Assert.False(disabled.Policy.Enabled);
+        Assert.Null(store.ApplyRetentionAfterSave(Base.AddYears(2)));
+
+        // 4. Corruption + re-save with identical policy after planning must not revive an earlier authorization.
+        var enabledSave = store.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        var other = new SqliteSnapshotRepository(Database);
+        store.AfterRetentionPlanned = () =>
+        {
+            ExecuteRawSql("UPDATE maintenance_settings SET value='bad' WHERE key IN ('retention.revision', 'retention.revisionFloor');");
+            other.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        };
+        var afterCorruptResave = store.ApplyRetentionAfterSave(Base.AddYears(2));
+        Assert.NotNull(afterCorruptResave);
+        Assert.False(afterCorruptResave.Committed, afterCorruptResave.Message);
+        Assert.Equal(5, Ids(store).Length);
+
+        // 5. Revision overflow (long.MaxValue): saving produces a valid fresh revision and token without throwing or reviving earlier plans.
+        ExecuteRawSql($"UPDATE maintenance_settings SET value='{long.MaxValue}' WHERE key IN ('retention.revision', 'retention.revisionFloor');");
+        Assert.Equal(RetentionAuthorizationState.Enabled, store.ReadRetentionAuthorization().State);
+        store.AfterRetentionPlanned = () =>
+        {
+            var wrapped = other.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+            Assert.Equal(1, wrapped.Revision);
+        };
+        var afterOverflowSave = store.ApplyRetentionAfterSave(Base.AddYears(2));
+        Assert.NotNull(afterOverflowSave);
+        Assert.False(afterOverflowSave.Committed, afterOverflowSave.Message);
+        Assert.Equal(5, Ids(store).Length);
+
+        // 6. Positive control: valid recovered retention removes only eligible unprotected history across both roots,
+        // preserving protected baseline a[0] and newest per root (a[2] and b[1]).
+        store.AfterRetentionPlanned = null;
+        var applied = store.ApplyRetentionAfterSave(Base.AddYears(2));
+        Assert.NotNull(applied);
+        Assert.True(applied.Committed, applied.Message);
+        Assert.Equal(new[] { a[0], a[2], b[1] }.Order(), Ids(store));
+        Assert.NotNull(ReadMaintenanceSetting("retention.lastAppliedUtc"));
+        AssertHealthy(store);
+    }
+
+    private void ExecuteRawSql(string sql, string? database = null)
+    {
+        using var connection = new SqliteConnection($"Data Source={database ?? Database};Pooling=False");
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        command.ExecuteNonQuery();
+    }
+
+    private string? ReadMaintenanceSetting(string key, string? database = null)
+    {
+        using var connection = new SqliteConnection($"Data Source={database ?? Database};Pooling=False");
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT value FROM maintenance_settings WHERE key=$k;";
+        command.Parameters.AddWithValue("$k", key);
+        return command.ExecuteScalar() as string;
+    }
+
+    private long CountAllRows(string table, string? database = null)
+    {
+        using var connection = new SqliteConnection($"Data Source={database ?? Database};Pooling=False");
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = $"SELECT count(*) FROM {table};";
+        return (long)command.ExecuteScalar()!;
+    }
+
     private static void LimitPages(SqliteConnection connection, int pages)
     {
         using var command = connection.CreateCommand();

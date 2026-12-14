@@ -40,8 +40,30 @@ public sealed record RetentionPolicy(bool Enabled, int MaxAgeDays, int MinimumPe
     }
 }
 
-/// <summary>The saved retention policy together with its revision, read in one place.</summary>
-public sealed record RetentionAuthorization(RetentionPolicy Policy, long Revision);
+/// <summary>The validated state of saved automatic retention settings.</summary>
+public enum RetentionAuthorizationState
+{
+    Unconfigured,
+    Disabled,
+    Enabled,
+    Invalid
+}
+
+/// <summary>
+/// The saved retention policy together with its validated state, revision, per-save token and any pause reason.
+/// Only <see cref="RetentionAuthorizationState.Enabled"/> authorizes automatic snapshot removal.
+/// </summary>
+public sealed record RetentionAuthorization(
+    RetentionAuthorizationState State,
+    RetentionPolicy Policy,
+    long Revision,
+    string? Reason = null,
+    string? Token = null,
+    string? SavedMaxAgeDaysText = null,
+    string? SavedMinimumPerRootText = null)
+{
+    public bool IsAuthorized => State == RetentionAuthorizationState.Enabled && Policy.Enabled && Revision > 0;
+}
 
 /// <summary>The outcome of saving retention settings, including when automatic retention last committed.</summary>
 public sealed record RetentionSaveResult(long Revision, DateTimeOffset? LastAutomaticRemovalUtc);
@@ -226,11 +248,39 @@ public sealed partial class SqliteSnapshotRepository
 
     public RetentionPolicy ReadRetentionPolicy() => ReadRetentionAuthorization().Policy;
 
-    /// <summary>The saved policy and its revision. Missing, corrupt or invalid settings read as disabled.</summary>
+    /// <summary>
+    /// Reads and validates the entire saved retention authorization. An unconfigured database is off;
+    /// any missing, empty, malformed, overflowing or out-of-range required field returns Invalid and
+    /// never authorizes deletion. Display defaults may populate an editor but never enable retention.
+    /// </summary>
     public RetentionAuthorization ReadRetentionAuthorization()
     {
         using var connection = Open();
         return ReadRetentionAuthorization(connection, null);
+    }
+
+    private const string RetentionEnabledKey = "retention.enabled";
+    private const string RetentionMaxAgeKey = "retention.maxAgeDays";
+    private const string RetentionMinimumPerRootKey = "retention.minimumPerRoot";
+    private const string RetentionRevisionKey = "retention.revision";
+    private const string RetentionRevisionFloorKey = "retention.revisionFloor";
+    private const string RetentionTokenKey = "retention.token";
+    private const string RetentionAppliedKey = "retention.lastAppliedUtc";
+
+    private static bool TryParseStrictInt(string text, int min, int max, out int value)
+    {
+        value = 0;
+        if (text.Length == 0 || (text.Length > 1 && text[0] == '0') || !text.All(char.IsAsciiDigit))
+            return false;
+        return int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out value) && value >= min && value <= max;
+    }
+
+    private static bool TryParseStrictPositiveLong(string text, out long value)
+    {
+        value = 0;
+        if (text.Length == 0 || (text.Length > 1 && text[0] == '0') || !text.All(char.IsAsciiDigit))
+            return false;
+        return long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out value) && value >= 1;
     }
 
     private static RetentionAuthorization ReadRetentionAuthorization(SqliteConnection connection, SqliteTransaction? transaction)
@@ -242,25 +292,82 @@ public sealed partial class SqliteSnapshotRepository
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         while (reader.Read())
             values[reader.GetString(0)] = reader.GetString(1);
+
         var fallback = RetentionPolicy.ConservativeDefault;
-        int Read(string key, int value) => values.TryGetValue(key, out var text) &&
-            int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int parsed) ? parsed : value;
-        long revision = 0;
-        bool corruptRevision = values.TryGetValue(RetentionRevisionKey, out var revisionText) &&
-            !long.TryParse(revisionText, NumberStyles.None, CultureInfo.InvariantCulture, out revision);
-        var policy = new RetentionPolicy(values.TryGetValue("retention.enabled", out var enabled) && enabled == "1",
-            Read("retention.maxAgeDays", fallback.MaxAgeDays), Read("retention.minimumPerRoot", fallback.MinimumPerRoot));
-        try { policy.Validate(); }
-        catch (ArgumentException) { return new(fallback, revision); } // An unreadable policy never enables deletion.
-        return corruptRevision ? new(policy with { Enabled = false }, -1) : new(policy, revision);
+        bool hasPolicyKeys = values.Keys.Any(key =>
+            key is RetentionEnabledKey or RetentionMaxAgeKey or RetentionMinimumPerRootKey
+                or RetentionRevisionKey or RetentionTokenKey or RetentionRevisionFloorKey);
+        if (!hasPolicyKeys)
+            return new(RetentionAuthorizationState.Unconfigured, fallback, 0);
+
+        var problems = new List<string>();
+
+        bool enabled = false;
+        if (!values.TryGetValue(RetentionEnabledKey, out var enabledText) || enabledText.Length == 0)
+            problems.Add("the enabled flag is missing");
+        else if (enabledText == "1")
+            enabled = true;
+        else if (enabledText == "0")
+            enabled = false;
+        else
+            problems.Add("the enabled flag is invalid");
+
+        int maxAgeDays = fallback.MaxAgeDays;
+        values.TryGetValue(RetentionMaxAgeKey, out var maxAgeText);
+        if (string.IsNullOrEmpty(maxAgeText))
+            problems.Add("the age limit is missing");
+        else if (!TryParseStrictInt(maxAgeText, 1, 36500, out maxAgeDays))
+        {
+            maxAgeDays = fallback.MaxAgeDays;
+            problems.Add("the age limit is invalid or out of range");
+        }
+
+        int minimumPerRoot = fallback.MinimumPerRoot;
+        values.TryGetValue(RetentionMinimumPerRootKey, out var minimumText);
+        if (string.IsNullOrEmpty(minimumText))
+            problems.Add("the minimum snapshots per root is missing");
+        else if (!TryParseStrictInt(minimumText, 1, 1000, out minimumPerRoot))
+        {
+            minimumPerRoot = fallback.MinimumPerRoot;
+            problems.Add("the minimum snapshots per root is invalid or out of range");
+        }
+
+        long revision = -1;
+        if (!values.TryGetValue(RetentionRevisionKey, out var revisionText) || revisionText.Length == 0)
+            problems.Add("the policy revision is missing");
+        else if (!TryParseStrictPositiveLong(revisionText, out revision))
+        {
+            revision = -1;
+            problems.Add("the policy revision is invalid");
+        }
+
+        string? token = null;
+        if (values.TryGetValue(RetentionTokenKey, out var tokenText))
+        {
+            if (tokenText.Length == 0 || !tokenText.All(char.IsAsciiHexDigit))
+                problems.Add("the authorization token is invalid");
+            else
+                token = tokenText;
+        }
+
+        if (problems.Count > 0)
+        {
+            // Preserve valid saved numeric limits for UI review, using display defaults only for missing/invalid fields.
+            var displayPolicy = new RetentionPolicy(false, maxAgeDays, minimumPerRoot);
+            string reason = "saved retention settings are incomplete or invalid (" + string.Join("; ", problems) + ")";
+            return new(RetentionAuthorizationState.Invalid, displayPolicy, -1, reason, null, maxAgeText, minimumText);
+        }
+
+        var policy = new RetentionPolicy(enabled, maxAgeDays, minimumPerRoot);
+        policy.Validate();
+        var state = enabled ? RetentionAuthorizationState.Enabled : RetentionAuthorizationState.Disabled;
+        return new(state, policy, revision, null, token, maxAgeText, minimumText);
     }
 
-    private const string RetentionRevisionKey = "retention.revision";
-    private const string RetentionAppliedKey = "retention.lastAppliedUtc";
-
     /// <summary>
-    /// Saves the policy and increments its revision in one write transaction, so every save, even with the
-    /// same values, invalidates an automatic plan made earlier. A save that commits before automatic
+    /// Saves the complete validated policy with a fresh revision and unique authorization token in one
+    /// write transaction, so every save — even with the same values or after revision overflow or
+    /// corruption — invalidates every earlier automatic plan. A save that commits before automatic
     /// retention starts its removal wins; one that waits for a removal already committing reports when that
     /// removal committed, which this save does not undo.
     /// </summary>
@@ -269,15 +376,28 @@ public sealed partial class SqliteSnapshotRepository
         policy.Validate();
         using var connection = Open();
         using var transaction = BeginImmediate(connection);
-        long revision = Math.Max(0, ReadRetentionAuthorization(connection, transaction).Revision) + 1;
-        foreach (var (key, value) in new[] { ("retention.enabled", policy.Enabled ? "1" : "0"),
-                     ("retention.maxAgeDays", policy.MaxAgeDays.ToString(CultureInfo.InvariantCulture)),
-                     ("retention.minimumPerRoot", policy.MinimumPerRoot.ToString(CultureInfo.InvariantCulture)),
-                     (RetentionRevisionKey, revision.ToString(CultureInfo.InvariantCulture)) })
+        long existingRevision = ReadSetting(connection, transaction, RetentionRevisionKey) is { } revText &&
+            TryParseStrictPositiveLong(revText, out long parsedRevision) ? parsedRevision : 0;
+        long existingFloor = ReadSetting(connection, transaction, RetentionRevisionFloorKey) is { } floorText &&
+            TryParseStrictPositiveLong(floorText, out long parsedFloor) ? parsedFloor : 0;
+        long highestValid = Math.Max(existingRevision, existingFloor);
+        // Handle long.MaxValue overflow cleanly without wrapping negative; the fresh random token prevents reviving any earlier revision.
+        long revision = highestValid == long.MaxValue ? 1 : highestValid + 1;
+        string token = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+        foreach (var (key, value) in new[] { (RetentionEnabledKey, policy.Enabled ? "1" : "0"),
+                     (RetentionMaxAgeKey, policy.MaxAgeDays.ToString(CultureInfo.InvariantCulture)),
+                     (RetentionMinimumPerRootKey, policy.MinimumPerRoot.ToString(CultureInfo.InvariantCulture)),
+                     (RetentionRevisionKey, revision.ToString(CultureInfo.InvariantCulture)),
+                     (RetentionRevisionFloorKey, revision.ToString(CultureInfo.InvariantCulture)),
+                     (RetentionTokenKey, token) })
             WriteSetting(connection, transaction, key, value);
         string? applied = ReadSetting(connection, transaction, RetentionAppliedKey);
+        DateTimeOffset? lastApplied = applied is not null &&
+            DateTimeOffset.TryParse(applied, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsedApplied)
+            ? parsedApplied
+            : null;
         transaction.Commit();
-        return new(revision, applied is null ? null : Parse(applied));
+        return new(revision, lastApplied);
     }
 
     private static void WriteSetting(SqliteConnection connection, SqliteTransaction transaction, string key, string value)
@@ -327,14 +447,18 @@ public sealed partial class SqliteSnapshotRepository
     public MaintenanceReport? ApplyRetentionAfterSave(DateTimeOffset nowUtc, CancellationToken cancellationToken = default)
     {
         var watch = Stopwatch.StartNew();
-        var authorization = ReadRetentionAuthorization();
-        if (!authorization.Policy.Enabled)
-            return null;
-        var cutoff = nowUtc.ToUniversalTime().AddDays(-authorization.Policy.MaxAgeDays);
+        RetentionAuthorization authorization;
+        DateTimeOffset cutoff;
         SnapshotRemovalPlan plan;
         using (var connection = Open())
         using (var transaction = connection.BeginTransaction())
+        {
+            authorization = ReadRetentionAuthorization(connection, transaction);
+            if (!authorization.IsAuthorized)
+                return null;
+            cutoff = nowUtc.ToUniversalTime().AddDays(-authorization.Policy.MaxAgeDays);
             plan = PlanRetention(connection, transaction, authorization.Policy, cutoff);
+        }
         AfterRetentionPlanned?.Invoke();
         if (plan.SnapshotIds.Count == 0)
             return new("Retention", false, true, MeasureStorage(), MeasureStorage(), TimeSpan.Zero, null, "Retention found nothing to remove.");
@@ -347,12 +471,21 @@ public sealed partial class SqliteSnapshotRepository
             using var connection = Open();
             using var transaction = BeginImmediate(connection);
             var current = ReadRetentionAuthorization(connection, transaction);
-            if (!current.Policy.Enabled)
+            if (current.State == RetentionAuthorizationState.Invalid)
+                return Skip($"the saved retention settings became invalid ({current.Reason}). Review and save retention settings in Snapshot manager.");
+            if (!current.IsAuthorized)
                 return Skip("it was turned off before removal started.");
-            if (current.Revision != authorization.Revision || current.Policy != authorization.Policy)
+            if (current.Revision != authorization.Revision ||
+                !string.Equals(current.Token, authorization.Token, StringComparison.Ordinal) ||
+                current.Policy != authorization.Policy)
                 return Skip("the retention settings changed after it planned. It runs again after the next scan.");
-            var recheck = PlanRetention(connection, transaction, current.Policy, cutoff);
-            if (!recheck.SnapshotIds.SequenceEqual(plan.SnapshotIds) || recheck.Revision != plan.Revision)
+            var currentCutoff = nowUtc.ToUniversalTime().AddDays(-current.Policy.MaxAgeDays);
+            if (currentCutoff != cutoff)
+                return Skip("the retention cutoff changed after it planned. It runs again after the next scan.");
+            var recheck = PlanRetention(connection, transaction, current.Policy, currentCutoff);
+            if (!recheck.SnapshotIds.SequenceEqual(plan.SnapshotIds) ||
+                !recheck.DependentComparisonIds.SequenceEqual(plan.DependentComparisonIds) ||
+                recheck.Revision != plan.Revision)
                 return Skip("snapshot history, protection or reports changed after it planned. It runs again after the next scan.");
             RemoveSnapshots(connection, transaction, recheck, cancellationToken);
             WriteSetting(connection, transaction, RetentionAppliedKey, Stamp(DateTimeOffset.UtcNow));
