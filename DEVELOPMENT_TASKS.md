@@ -41,7 +41,7 @@ git diff --cached --check
 
 | ID | Assignment | Priority | Minutes | Requires | Status | Implementation SHA | Review |
 |---|---|---|---:|---|---|---|---|
-| [T01](#t01) | Retention authorization | P0 | 30–45 | — | Ready | — | Pending |
+| [T01](#t01) | Retention authorization | P0 | 30–45 | — | Done | `1b4bba5` | Pending |
 | [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Ready | — | Pending |
 | [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Ready | — | Pending |
 | [T04](#t04) | Readable chart and overlapping points | P1 | 60 | T03 | Ready | — | Pending |
@@ -359,6 +359,16 @@ Commands and observed pass, fail, skip counts
 Limits, outstanding risks or blocker
 Next step under this ID or next eligible ID
 Independent reviewer, reviewed SHA and findings if applicable
+```
+
+```text
+2026-12-15 / T01 / Antigravity / main / f834014
+Done / 1b4bba5 / Pending
+Validated all required retention fields (enabled flag, age limit, minimum per root, positive revision, and optional hex token) before planning and under the SQLite immediate write lock; added typed RetentionAuthorizationState (Unconfigured, Disabled, Enabled, Invalid) with pause reasons and preserved valid numeric limits for review; prevented revision overflow or corruption from reviving earlier authorizations via revision floor and per-save cryptographic token; updated Snapshot Manager to display paused policies without auto-repair or auto-enabling and MainWindow post-save status reporting; added 35 unit test cases and 11 UI checks. Files: StorageChronicle.Core/SqliteSnapshotRepository.Maintenance.cs, StorageChronicle.App/SnapshotManagerControl.xaml.cs, StorageChronicle.App/MainWindow.xaml.cs, StorageChronicle.Tests/SnapshotMaintenanceTests.cs, scripts/tests/Test-SnapshotManagerUi.ps1
+Pre-fix reproduction: IncompleteOrMalformedRetentionPolicyPreservesAllHistory failed 2/2 on f834014 (30d/10 missing retention.minimumPerRoot removed 1 snapshot and 2 reports; 3650d/1 retention.maxAgeDays='bad' removed 3 snapshots and 4 reports). Post-fix: dotnet restore StorageChronicle.slnx (exit 0); dotnet build StorageChronicle.slnx -c Release --no-restore -nr:false -m:1 (0 errors, 0 C# warnings, 4 offline NU1900 audit warnings); dotnet test StorageChronicle.slnx -c Release --no-build (288 passed, 0 failed, 0 skipped; 253 baseline + 35 new); Test-SnapshotManagerUi.ps1 (34 passed, 0 failed); Test-JanitorLayout.ps1 (0 failed); git diff --check (exit 0).
+Limits/risks: Offline NuGet audit emits NU1900 without network access; README/VERIFICATION_v0.2.2.md documentation updates and full verify-release-candidate.ps1 gate remain scheduled for T02/T15; independent review pending.
+Next eligible ID: T02
+Independent review: Pending
 ```
 
 [repair]: docs/superpowers/plans/2026-12-12-storagechronicle-v0.2.2-repairs.md
