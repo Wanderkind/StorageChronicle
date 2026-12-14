@@ -41,7 +41,7 @@ git diff --cached --check
 
 | ID | Assignment | Priority | Minutes | Requires | Status | Implementation SHA | Review |
 |---|---|---|---:|---|---|---|---|
-| [T01](#t01) | Retention authorization | P0 | 30–45 | — | Done | `1b4bba5` | Pending |
+| [T01](#t01) | Retention authorization | P0 | 30–45 | — | Partial | `1b4bba5` | Changes requested |
 | [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Ready | — | Pending |
 | [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Ready | — | Pending |
 | [T04](#t04) | Readable chart and overlapping points | P1 | 60 | T03 | Ready | — | Pending |
@@ -88,6 +88,30 @@ Each linked section supplies the detailed design and fixtures. The board above i
 - **Deliver** — Validate every required retention field before planning and under the SQLite write lock. Show invalid policies as paused and require explicit recovery.
 - **Boundary** — Leave scheduler behavior and manual removal semantics unchanged.
 - **Accept when** — Reproduce both five-snapshot fixtures. Missing minimum and malformed age must preserve all five snapshots and every report. Test corruption after planning, valid recovery and protection.
+
+#### T01 follow-up — Independent review of `1b4bba5`
+
+**Resume T01 first.** Keep the original fixes and tests. Both five-snapshot regressions passed. Budget another 30–45 minutes for the two findings below. Add failing tests before fixing each issue. Keep the same ID if more time is needed.
+
+**P0 — A stale preview can enable a different retention policy**
+
+In `StorageChronicle.App/SnapshotManagerControl.xaml.cs`, `PreviewRetention_Click` publishes a result after an asynchronous query even if the draft changed. `UpdateButtons` accepts any non-null preview. `SaveRetention_Click` saves the current draft without verifying that it matches the preview.
+
+- [ ] Extend `scripts/tests/Test-SnapshotManagerUi.ps1` with a disposable database containing two unprotected snapshots of the same root and a comparison. Make snapshot #1 several years old and #2 recent. Start with retention off. Check Enable, set 30 days and keep 10, and start Preview. Hold the query with a deterministic barrier or a second SQLite connection holding `BEGIN IMMEDIATE`. While pending, change both limits to 1. Release the query. Use a bounded wait and always release the lock.
+- [ ] Reproduce the failure on the reviewed build. The old result said nothing would be removed, Save became available, and the database accepted 1 day and keep 1. The third sandbox scan removed #1 and left only #2 and #3.
+- [ ] Bind the preview to an immutable draft, repository context and request generation. Invalidate it on edits, toggles, refresh, a newer request or a failed preview. Ignore obsolete completions and errors, including when values change back. Never let an earlier request overwrite newer feedback.
+- [ ] Require a matching completed preview both when enabling Save and immediately before saving an enabled policy. Persist exactly the reviewed values. Keep explicit disabling available without a preview.
+- [ ] Prove the stale result leaves Save disabled and the stored policy unchanged. After a third scan all three snapshots and the original comparison must survive. Verify a fresh preview of the stricter policy shows its actual impact and allows explicit save. Cover out-of-order completions and editing back to the original values.
+
+**P1 — Damaged modern authorization tokens still allow retention**
+
+In `StorageChronicle.Core/SqliteSnapshotRepository.Maintenance.cs`, `SaveRetentionPolicy` writes a random 16-byte token as 32 hex characters. `ReadRetentionAuthorization` accepts any nonempty hex string and permits absence. Replacing a newly saved token with `a` or deleting its row left the UI reporting retention on. This test established acceptance of invalid state. It did not independently demonstrate deletion.
+
+- [ ] In `StorageChronicle.Tests/SnapshotMaintenanceTests.cs`, start each case with a newly saved enabled policy and eligible history. Remove `retention.token` or replace it with empty, non-hex, one-character, 31-character and 33-character values. Repeat damage between planning and removal using `AfterRetentionPlanned`.
+- [ ] Write an explicit policy format version atomically with new saves. Require exactly 32 ASCII hexadecimal characters for token-bearing formats before planning and under the write lock. Recognize existing unversioned T01 records using their token or revision-floor metadata. Never downgrade a damaged modern record to legacy because a field disappeared. Preserve proven valid legacy policies and pause unknown, inconsistent or ambiguous formats for explicit review.
+- [ ] Verify invalid policies show Paused, never auto-repair on load and leave snapshots, dependent reports and the last-applied marker unchanged. Test valid legacy and existing T01 records, valid new saves, revision overflow and recovery through a fresh preview and explicit save. Keep token values out of logs.
+
+**Completion gate** — Rerun the original regressions, Release build, full .NET suite, isolated Snapshot Manager UI and Janitor layout checks. Record the new regression names and actual results below. After both fixes pass, update the implementation SHA, set review to `Pending` for a fresh independent review and stop before T02.
 
 ### T02
 
@@ -370,6 +394,13 @@ Limits/risks: Offline NuGet audit emits NU1900 without network access; README/VE
 Next eligible ID: T02
 Independent review: Pending
 ```
+
+#### 2026-12-15 · T01 independent review · Codex
+
+- **Changes requested** on `1b4bba5`, reviewed with tracker commit `82595d2` on local main. This supersedes the previous entry's Pending review and T02 handoff.
+- **Passed** — Release build with zero warnings and errors (NuGet audit disabled for this run), 288/288 .NET tests, 34/34 isolated Snapshot Manager UI checks and `git diff --check`. Both original corruption cases passed.
+- **Additional checks** — A delayed sandbox preview allowed unreviewed limits to be saved and the next scan removed snapshot #1. A one-character or missing token on a newly saved policy left retention enabled. These were separate review probes. Add them to the permanent suites.
+- **Next step** — Resume [T01](#t01) with the stale-preview regression. Complete both findings before requesting another review. No live data was used for the deletion test.
 
 [repair]: docs/superpowers/plans/2026-12-12-storagechronicle-v0.2.2-repairs.md
 [chart]: docs/superpowers/plans/2026-12-15-free-space-history.md
