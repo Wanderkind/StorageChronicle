@@ -131,7 +131,40 @@ public sealed partial class SqliteSnapshotRepository
             );
             """;
         command.ExecuteNonQuery();
+        EnsureRetentionFormatFloorMigration(connection);
         EnsureBackupCatalogSchema(connection);
+    }
+
+    /// <summary>
+    /// Records the database-level minimum retention format floor for databases that already contain
+    /// modern or unversioned T01 metadata before those rows can be lost. Runs atomically and idempotently
+    /// without enabling, repairing or lowering any policy or existing floor.
+    /// </summary>
+    private static void EnsureRetentionFormatFloorMigration(SqliteConnection connection)
+    {
+        if (ReadSetting(connection, null, DatabaseMinRetentionFormatKey) is not null)
+            return;
+        if (!HasAnyModernRetentionMetadata(connection, null))
+            return;
+        using var transaction = connection.BeginTransaction(deferred: false);
+        if (ReadSetting(connection, transaction, DatabaseMinRetentionFormatKey) is null &&
+            HasAnyModernRetentionMetadata(connection, transaction))
+        {
+            WriteSetting(connection, transaction, DatabaseMinRetentionFormatKey, RetentionCurrentFormatVersionText);
+        }
+        transaction.Commit();
+    }
+
+    private static bool HasAnyModernRetentionMetadata(SqliteConnection connection, SqliteTransaction? transaction)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT 1 FROM maintenance_settings
+            WHERE key IN ('retention.formatVersion', 'retention.token', 'retention.revisionFloor')
+            LIMIT 1;
+            """;
+        return command.ExecuteScalar() is not null;
     }
 
     public void SetProtected(long snapshotId, bool isProtected)
@@ -280,6 +313,7 @@ public sealed partial class SqliteSnapshotRepository
 
     public const int LegacyRevisionRetentionFormatVersion = 1;
     public const int CurrentRetentionFormatVersion = 2;
+    private const string DatabaseMinRetentionFormatKey = "database.minRetentionFormatVersion";
     private const string RetentionFormatVersionKey = "retention.formatVersion";
     private const string RetentionCurrentFormatVersionText = "2";
     private const int RetentionTokenHexLength = 32;
@@ -327,6 +361,20 @@ public sealed partial class SqliteSnapshotRepository
 
         var problems = new List<string>();
 
+        string? minFormatText = ReadSetting(connection, transaction, DatabaseMinRetentionFormatKey);
+        bool requiresModernByDatabase = false;
+        bool invalidMinFormat = false;
+        if (minFormatText is not null)
+        {
+            if (string.Equals(minFormatText, RetentionCurrentFormatVersionText, StringComparison.Ordinal))
+                requiresModernByDatabase = true;
+            else
+            {
+                invalidMinFormat = true;
+                problems.Add("the database minimum retention format version is unsupported or invalid");
+            }
+        }
+
         bool hasUnknownKeys = values.Keys.Any(key =>
             key is not (RetentionFormatVersionKey or RetentionEnabledKey or RetentionMaxAgeKey
                 or RetentionMinimumPerRootKey or RetentionRevisionKey or RetentionRevisionFloorKey
@@ -338,9 +386,9 @@ public sealed partial class SqliteSnapshotRepository
         bool hasTokenKey = values.TryGetValue(RetentionTokenKey, out var tokenText);
         bool hasFloorKey = values.TryGetValue(RetentionRevisionFloorKey, out var floorText);
 
-        // Recognize explicit modern records and existing unversioned T01 records (via token or revision-floor metadata).
-        // Never downgrade a damaged modern record to legacy because a field disappeared.
-        bool isModernRecord = hasFormatVersion || hasTokenKey || hasFloorKey;
+        // Recognize database-level modern requirements, explicit modern records and existing unversioned T01 records.
+        // Never downgrade a migrated or damaged modern record to legacy because metadata rows disappeared.
+        bool isModernRecord = requiresModernByDatabase || invalidMinFormat || hasFormatVersion || hasTokenKey || hasFloorKey;
         int formatVersion = isModernRecord ? CurrentRetentionFormatVersion : LegacyRevisionRetentionFormatVersion;
 
         if (hasFormatVersion && !string.Equals(formatVersionText, RetentionCurrentFormatVersionText, StringComparison.Ordinal))
@@ -404,8 +452,8 @@ public sealed partial class SqliteSnapshotRepository
                 problems.Add("the revision floor is missing");
             else if (!TryParseStrictPositiveLong(floorText, out long floorValue))
                 problems.Add("the revision floor is invalid");
-            else if (revisionValid && floorValue < revision)
-                problems.Add("the revision floor is inconsistent with the policy revision");
+            else if (revisionValid && floorValue != revision)
+                problems.Add("the revision floor does not match the policy revision");
         }
 
         if (problems.Count > 0)
@@ -434,6 +482,10 @@ public sealed partial class SqliteSnapshotRepository
         policy.Validate();
         using var connection = Open();
         using var transaction = BeginImmediate(connection);
+        if (ReadSetting(connection, transaction, DatabaseMinRetentionFormatKey) is { } minFormatText &&
+            TryParseStrictInt(minFormatText, 1, int.MaxValue, out int existingMinFormat) &&
+            existingMinFormat > CurrentRetentionFormatVersion)
+            throw new InvalidOperationException("This database requires a newer retention policy format. Update StorageChronicle before changing retention settings.");
         long existingRevision = ReadSetting(connection, transaction, RetentionRevisionKey) is { } revText &&
             TryParseStrictPositiveLong(revText, out long parsedRevision) ? parsedRevision : 0;
         long existingFloor = ReadSetting(connection, transaction, RetentionRevisionFloorKey) is { } floorText &&
@@ -443,6 +495,7 @@ public sealed partial class SqliteSnapshotRepository
         long revision = highestValid == long.MaxValue ? 1 : highestValid + 1;
         string token = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
         Execute(connection, transaction, "DELETE FROM maintenance_settings WHERE key LIKE 'retention.%' AND key <> 'retention.lastAppliedUtc';");
+        WriteSetting(connection, transaction, DatabaseMinRetentionFormatKey, RetentionCurrentFormatVersionText);
         foreach (var (key, value) in new[] { (RetentionFormatVersionKey, RetentionCurrentFormatVersionText),
                      (RetentionEnabledKey, policy.Enabled ? "1" : "0"),
                      (RetentionMaxAgeKey, policy.MaxAgeDays.ToString(CultureInfo.InvariantCulture)),

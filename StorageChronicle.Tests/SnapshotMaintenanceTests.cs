@@ -599,12 +599,14 @@ public sealed class SnapshotMaintenanceTests : IDisposable
         { "missing-revision-floor", "DELETE FROM maintenance_settings WHERE key='retention.revisionFloor';" },
         { "bad-revision-floor", "UPDATE maintenance_settings SET value='bad' WHERE key='retention.revisionFloor';" },
         { "inconsistent-revision-floor", "UPDATE maintenance_settings SET value='1' WHERE key='retention.revisionFloor'; UPDATE maintenance_settings SET value='5' WHERE key='retention.revision';" },
+        { "higher-revision-floor", "UPDATE maintenance_settings SET value='1' WHERE key='retention.revision'; UPDATE maintenance_settings SET value='2' WHERE key='retention.revisionFloor';" },
         { "empty-format-version", "UPDATE maintenance_settings SET value='' WHERE key='retention.formatVersion';" },
         { "unknown-format-version", "UPDATE maintenance_settings SET value='99' WHERE key='retention.formatVersion';" },
         { "legacy-number-format-version", "UPDATE maintenance_settings SET value='1' WHERE key='retention.formatVersion';" },
         { "bad-format-version", "UPDATE maintenance_settings SET value='v2' WHERE key='retention.formatVersion';" },
         { "missing-token-and-floor-keeps-v2", "DELETE FROM maintenance_settings WHERE key IN ('retention.token', 'retention.revisionFloor');" },
         { "missing-version-and-token-keeps-floor", "DELETE FROM maintenance_settings WHERE key IN ('retention.formatVersion', 'retention.token');" },
+        { "delete-all-modern-markers", "DELETE FROM maintenance_settings WHERE key IN ('retention.formatVersion', 'retention.token', 'retention.revisionFloor');" },
         { "unknown-retention-key", "INSERT INTO maintenance_settings (key, value) VALUES ('retention.futureFlag', '1');" },
     };
 
@@ -663,6 +665,8 @@ public sealed class SnapshotMaintenanceTests : IDisposable
         { "delete-revision-floor", "DELETE FROM maintenance_settings WHERE key='retention.revisionFloor';" },
         { "corrupt-format-version", "UPDATE maintenance_settings SET value='99' WHERE key='retention.formatVersion';" },
         { "delete-token-and-floor", "DELETE FROM maintenance_settings WHERE key IN ('retention.token', 'retention.revisionFloor');" },
+        { "delete-all-modern-markers", "DELETE FROM maintenance_settings WHERE key IN ('retention.formatVersion', 'retention.token', 'retention.revisionFloor');" },
+        { "higher-revision-floor", "UPDATE maintenance_settings SET value='2' WHERE key='retention.revisionFloor';" },
     };
 
     [Theory]
@@ -898,6 +902,203 @@ public sealed class SnapshotMaintenanceTests : IDisposable
         var uncheckedPreviewReq = coordinator.BeginPreview(disabledDraft);
         Assert.True(coordinator.TryComplete(uncheckedPreviewReq, deletePlan, disabledDraft));
         Assert.False(coordinator.TryAuthorizeSave(strictDraft, "db-a|v2", out _));
+    }
+
+    /// <summary>
+    /// v0.2.2 T01 follow-up (P1): removing retention.formatVersion, retention.token and retention.revisionFloor
+    /// together from a modern policy must never silently downgrade the database back to legacy authorization.
+    /// </summary>
+    [Fact]
+    public void ModernPolicyCannotDowngradeWhenAllMarkersDisappear()
+    {
+        string dbPath = Path.Combine(_root, "downgrade-guard.db");
+        string scanRoot = Path.Combine(_root, "downgrade-root");
+        var store = new SqliteSnapshotRepository(dbPath);
+        long oldId = store.Save(new DiskSnapshot(0, scanRoot, Path.GetPathRoot(scanRoot)!,
+            Base.AddYears(-6), Base.AddYears(-6).AddMinutes(1), 1_000_000_000, 500_000_000, 500_000_000,
+            [new FileRecord(Path.Combine(scanRoot, "a.bin"), 10, 10, "A", 1, Base.AddYears(-6))], []));
+        long recentId = store.Save(new DiskSnapshot(0, scanRoot, Path.GetPathRoot(scanRoot)!,
+            Base, Base.AddMinutes(1), 1_000_000_000, 499_000_000, 499_000_000,
+            [new FileRecord(Path.Combine(scanRoot, "a.bin"), 10, 10, "A", 1, Base),
+             new FileRecord(Path.Combine(scanRoot, "b.bin"), 20, 20, "B", 1, Base)], []));
+        long comparisonId = store.CompareAndStore(oldId, recentId).Id;
+
+        store.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+
+        // Second connection removes all three modern metadata fields while leaving enabled, age, minimum and revision intact.
+        ExecuteRawSql(
+            "DELETE FROM maintenance_settings WHERE key IN ('retention.formatVersion', 'retention.token', 'retention.revisionFloor');",
+            dbPath);
+
+        // Reopen the database before testing the next scan.
+        SqliteConnection.ClearAllPools();
+        var reopened = new SqliteSnapshotRepository(dbPath);
+
+        var auth = reopened.ReadRetentionAuthorization();
+        Assert.Equal(RetentionAuthorizationState.Invalid, auth.State);
+        Assert.False(auth.IsAuthorized);
+        Assert.False(auth.Policy.Enabled);
+        Assert.False(string.IsNullOrWhiteSpace(auth.Reason));
+
+        long thirdId = reopened.Save(new DiskSnapshot(0, scanRoot, Path.GetPathRoot(scanRoot)!,
+            Base.AddMinutes(5), Base.AddMinutes(6), 1_000_000_000, 498_000_000, 498_000_000,
+            [new FileRecord(Path.Combine(scanRoot, "c.bin"), 30, 30, "C", 1, Base.AddMinutes(5))], []));
+        var report = reopened.ApplyRetentionAfterSave(Base.AddMinutes(6));
+        Assert.Null(report);
+        Assert.Equal(new[] { oldId, recentId, thirdId }, Ids(reopened));
+        Assert.Equal(new[] { comparisonId }, ReportIds(reopened));
+        Assert.Null(ReadMaintenanceSetting("retention.lastAppliedUtc", dbPath));
+        AssertHealthy(reopened);
+
+        // Explicit recovery via SaveRetentionPolicy restores valid v2 authorization with matching revision/floor.
+        var recoveredSave = reopened.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        Assert.Equal("2", ReadMaintenanceSetting("database.minRetentionFormatVersion", dbPath));
+        Assert.Equal("2", ReadMaintenanceSetting("retention.formatVersion", dbPath));
+        Assert.Equal(recoveredSave.Revision.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            ReadMaintenanceSetting("retention.revisionFloor", dbPath));
+        var applied = reopened.ApplyRetentionAfterSave(Base.AddMinutes(6));
+        Assert.True(applied!.Committed, applied.Message);
+        Assert.Equal(new[] { recentId, thirdId }, Ids(reopened));
+        AssertHealthy(reopened);
+    }
+
+    [Fact]
+    public void DatabaseRetentionFormatFloorMigrationReopenInterruptedWritesAndRevisionFloorRecovery()
+    {
+        // 1. Pre-migration unversioned T01 database (token + revisionFloor, no formatVersion, no database floor)
+        //    migrates atomically and idempotently without modifying policy rows, then blocks silent downgrade.
+        string t01Path = Path.Combine(_root, "migrate-t01.db");
+        string t01Root = Path.Combine(_root, "migrate-t01-root");
+        var initialT01 = new SqliteSnapshotRepository(t01Path);
+        long t1 = initialT01.Save(Snap(t01Root, 1, ("a", 10, "A")));
+        long t2 = initialT01.Save(Snap(t01Root, 2, ("b", 20, "B")));
+        initialT01.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        // Simulate pre-migration state: remove formatVersion and database floor, leaving unversioned T01 rows.
+        ExecuteRawSql("DELETE FROM maintenance_settings WHERE key IN ('retention.formatVersion', 'database.minRetentionFormatVersion');", t01Path);
+        SqliteConnection.ClearAllPools();
+
+        var migrated1 = new SqliteSnapshotRepository(t01Path);
+        Assert.Equal("2", ReadMaintenanceSetting("database.minRetentionFormatVersion", t01Path));
+        Assert.Null(ReadMaintenanceSetting("retention.formatVersion", t01Path)); // migration did not rewrite policy rows
+        Assert.Equal(RetentionAuthorizationState.Enabled, migrated1.ReadRetentionAuthorization().State);
+
+        // Repeated migration / reopen is idempotent.
+        SqliteConnection.ClearAllPools();
+        var migrated2 = new SqliteSnapshotRepository(t01Path);
+        Assert.Equal("2", ReadMaintenanceSetting("database.minRetentionFormatVersion", t01Path));
+        Assert.Equal(RetentionAuthorizationState.Enabled, migrated2.ReadRetentionAuthorization().State);
+
+        // Removing all remaining modern markers after migration cannot downgrade the DB to legacy.
+        ExecuteRawSql("DELETE FROM maintenance_settings WHERE key IN ('retention.token', 'retention.revisionFloor');", t01Path);
+        SqliteConnection.ClearAllPools();
+        var afterWipe = new SqliteSnapshotRepository(t01Path);
+        Assert.Equal(RetentionAuthorizationState.Invalid, afterWipe.ReadRetentionAuthorization().State);
+        Assert.Null(afterWipe.ApplyRetentionAfterSave(Base.AddYears(2)));
+        Assert.Equal(new[] { t1, t2 }, Ids(afterWipe));
+
+        // Disabling never lowers database.minRetentionFormatVersion.
+        afterWipe.SaveRetentionPolicy(new RetentionPolicy(false, 30, 2));
+        Assert.Equal("2", ReadMaintenanceSetting("database.minRetentionFormatVersion", t01Path));
+        Assert.Equal(RetentionAuthorizationState.Disabled, afterWipe.ReadRetentionAuthorization().State);
+
+        // 2. Pre-migration damaged T01 database gets the floor recorded without auto-repairing or enabling.
+        string damagedT01Path = Path.Combine(_root, "migrate-damaged-t01.db");
+        var damagedInit = new SqliteSnapshotRepository(damagedT01Path);
+        damagedInit.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        ExecuteRawSql("""
+            DELETE FROM maintenance_settings WHERE key IN ('retention.formatVersion', 'database.minRetentionFormatVersion');
+            UPDATE maintenance_settings SET value='a' WHERE key='retention.token';
+            """, damagedT01Path);
+        SqliteConnection.ClearAllPools();
+        var damagedMigrated = new SqliteSnapshotRepository(damagedT01Path);
+        Assert.Equal("2", ReadMaintenanceSetting("database.minRetentionFormatVersion", damagedT01Path));
+        Assert.Equal("a", ReadMaintenanceSetting("retention.token", damagedT01Path)); // not repaired
+        Assert.Equal(RetentionAuthorizationState.Invalid, damagedMigrated.ReadRetentionAuthorization().State);
+
+        // 3. Genuine pre-migration legacy v0.2.1 database remains valid across repeated reopens.
+        string legacyPath = Path.Combine(_root, "genuine-legacy.db");
+        string legacyRoot = Path.Combine(_root, "genuine-legacy-root");
+        var legacyInit = new SqliteSnapshotRepository(legacyPath);
+        long l1 = legacyInit.Save(Snap(legacyRoot, 1, ("x", 10, "X")));
+        long l2 = legacyInit.Save(Snap(legacyRoot, 2, ("y", 20, "Y")));
+        ExecuteRawSql("""
+            INSERT INTO maintenance_settings (key, value) VALUES ('retention.enabled', '1');
+            INSERT INTO maintenance_settings (key, value) VALUES ('retention.maxAgeDays', '1');
+            INSERT INTO maintenance_settings (key, value) VALUES ('retention.minimumPerRoot', '1');
+            INSERT INTO maintenance_settings (key, value) VALUES ('retention.revision', '2');
+            """, legacyPath);
+        SqliteConnection.ClearAllPools();
+        var legacyReopen1 = new SqliteSnapshotRepository(legacyPath);
+        SqliteConnection.ClearAllPools();
+        var legacyReopen2 = new SqliteSnapshotRepository(legacyPath);
+        Assert.Null(ReadMaintenanceSetting("database.minRetentionFormatVersion", legacyPath));
+        var legacyAuth = legacyReopen2.ReadRetentionAuthorization();
+        Assert.Equal(RetentionAuthorizationState.Enabled, legacyAuth.State);
+        Assert.Equal(SqliteSnapshotRepository.LegacyRevisionRetentionFormatVersion, legacyAuth.FormatVersion);
+        Assert.True(legacyReopen2.ApplyRetentionAfterSave(Base.AddYears(2))!.Committed);
+        Assert.Equal([l2], Ids(legacyReopen2));
+
+        // 4. Interrupted write (rolled-back SQLite transaction) leaves no partial authorization behind.
+        string interruptedPath = Path.Combine(_root, "interrupted-write.db");
+        var interruptedStore = new SqliteSnapshotRepository(interruptedPath);
+        using (var conn = new SqliteConnection($"Data Source={interruptedPath};Pooling=False"))
+        {
+            conn.Open();
+            using var tx = conn.BeginTransaction(deferred: false);
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO maintenance_settings (key, value) VALUES ('database.minRetentionFormatVersion', '2');
+                    INSERT INTO maintenance_settings (key, value) VALUES ('retention.enabled', '1');
+                    INSERT INTO maintenance_settings (key, value) VALUES ('retention.maxAgeDays', '1');
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+            tx.Rollback();
+        }
+        Assert.Equal(RetentionAuthorizationState.Unconfigured, interruptedStore.ReadRetentionAuthorization().State);
+        Assert.Null(ReadMaintenanceSetting("database.minRetentionFormatVersion", interruptedPath));
+
+        // 5. Corrupt or future database.minRetentionFormatVersion pauses retention and refuses lowering a future floor.
+        string floorGuardPath = Path.Combine(_root, "floor-guard.db");
+        var floorGuardStore = new SqliteSnapshotRepository(floorGuardPath);
+        floorGuardStore.SaveRetentionPolicy(new RetentionPolicy(true, 30, 2));
+        ExecuteRawSql("UPDATE maintenance_settings SET value='bad' WHERE key='database.minRetentionFormatVersion';", floorGuardPath);
+        Assert.Equal(RetentionAuthorizationState.Invalid, floorGuardStore.ReadRetentionAuthorization().State);
+        ExecuteRawSql("UPDATE maintenance_settings SET value='3' WHERE key='database.minRetentionFormatVersion';", floorGuardPath);
+        Assert.Equal(RetentionAuthorizationState.Invalid, floorGuardStore.ReadRetentionAuthorization().State);
+        Assert.Throws<InvalidOperationException>(() => floorGuardStore.SaveRetentionPolicy(new RetentionPolicy(false, 30, 2)));
+        Assert.Equal("3", ReadMaintenanceSetting("database.minRetentionFormatVersion", floorGuardPath));
+
+        // 6. Revision-floor mismatch in BOTH directions is rejected, and recovery advances monotonically with equality.
+        string mismatchPath = Path.Combine(_root, "floor-mismatch.db");
+        var mismatchStore = new SqliteSnapshotRepository(mismatchPath);
+        mismatchStore.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        ExecuteRawSql("UPDATE maintenance_settings SET value='1' WHERE key='retention.revision'; UPDATE maintenance_settings SET value='2' WHERE key='retention.revisionFloor';", mismatchPath);
+        Assert.Equal(RetentionAuthorizationState.Invalid, mismatchStore.ReadRetentionAuthorization().State);
+        var recoveredHigher = mismatchStore.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        Assert.Equal(3, recoveredHigher.Revision);
+        Assert.Equal("3", ReadMaintenanceSetting("retention.revisionFloor", mismatchPath));
+        Assert.Equal(RetentionAuthorizationState.Enabled, mismatchStore.ReadRetentionAuthorization().State);
+
+        ExecuteRawSql("UPDATE maintenance_settings SET value='5' WHERE key='retention.revision'; UPDATE maintenance_settings SET value='2' WHERE key='retention.revisionFloor';", mismatchPath);
+        Assert.Equal(RetentionAuthorizationState.Invalid, mismatchStore.ReadRetentionAuthorization().State);
+        var recoveredLower = mismatchStore.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        Assert.Equal(6, recoveredLower.Revision);
+        Assert.Equal("6", ReadMaintenanceSetting("retention.revisionFloor", mismatchPath));
+        Assert.Equal(RetentionAuthorizationState.Enabled, mismatchStore.ReadRetentionAuthorization().State);
+
+        // Overflow recovery wraps both revision and floor equally to 1 with a fresh 32-char token.
+        ExecuteRawSql($"UPDATE maintenance_settings SET value='{long.MaxValue}' WHERE key IN ('retention.revision', 'retention.revisionFloor');", mismatchPath);
+        string? beforeOverflowToken = ReadMaintenanceSetting("retention.token", mismatchPath);
+        var wrapped = mismatchStore.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        Assert.Equal(1, wrapped.Revision);
+        Assert.Equal("1", ReadMaintenanceSetting("retention.revisionFloor", mismatchPath));
+        string? afterOverflowToken = ReadMaintenanceSetting("retention.token", mismatchPath);
+        Assert.True(SqliteSnapshotRepository.IsValidRetentionToken(afterOverflowToken));
+        Assert.NotEqual(beforeOverflowToken, afterOverflowToken);
+        AssertHealthy(mismatchStore);
     }
 
     private void ExecuteRawSql(string sql, string? database = null)

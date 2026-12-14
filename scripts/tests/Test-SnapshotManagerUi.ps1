@@ -424,6 +424,130 @@ c.close()
         if ($staleProcess -and -not $staleProcess.HasExited) { $staleProcess.CloseMainWindow() | Out-Null; if (-not $staleProcess.WaitForExit(5000)) { $staleProcess.Kill() } }
         if ([IO.Directory]::Exists($staleSandbox)) { Remove-Item -LiteralPath $staleSandbox -Recurse -Force -ErrorAction SilentlyContinue }
     }
+
+    # v0.2.2 T01 follow-up (P1): removing retention.formatVersion, retention.token and retention.revisionFloor
+    # together from a valid modern policy must keep retention paused after reopening the app, perform no automatic
+    # repair, preserve snapshots 1, 2 and 3, the original comparison and lastAppliedUtc across a third scan, and
+    # allow explicit recovery via fresh preview and save.
+    $downgradeSandbox = & (Join-Path $PSScriptRoot 'New-JanitorSandbox.ps1')
+    $downgradeFixture = Join-Path $downgradeSandbox 'downgrade-scan-fixture'
+    $downgradeDb = Join-Path $downgradeSandbox 'snapshots.db'
+    $downgradeProcess = $null
+    try {
+        $null = [IO.Directory]::CreateDirectory($downgradeFixture)
+        1..3 | ForEach-Object { [IO.File]::WriteAllBytes((Join-Path $downgradeFixture "dg$_.bin"), [byte[]]::new(1024 * $_)) }
+        $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+        if (-not $pyCmd) { throw 'python is required for the legacy-downgrade UI regression.' }
+
+        $start3 = [Diagnostics.ProcessStartInfo]::new($AppPath)
+        $start3.UseShellExecute = $false
+        $start3.EnvironmentVariables['STORAGECHRONICLE_JANITOR_SANDBOX'] = $downgradeSandbox
+        $start3.EnvironmentVariables['STORAGECHRONICLE_DB'] = $downgradeDb
+        $downgradeProcess = [Diagnostics.Process]::Start($start3)
+        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        while ($downgradeProcess.MainWindowHandle -eq [IntPtr]::Zero -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 250; $downgradeProcess.Refresh() }
+        $w3 = $A::FromHandle($downgradeProcess.MainWindowHandle)
+        $s3 = Find $w3 'StatusText'
+        Check 'downgrade-guard fixture app opens' (Wait-Text $s3 '^Ready' 30) $s3.Current.Name
+
+        (FindName $w3 'File changes').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Start-Sleep -Milliseconds 300
+        (Find $w3 'RootPathInput').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($downgradeFixture)
+        Invoke-Element (Find $w3 'ScanButton')
+        Check 'downgrade-guard scan #1 saved' (Wait-Text $s3 'Saved snapshot #1') $s3.Current.Name
+        [IO.File]::WriteAllBytes((Join-Path $downgradeFixture 'dg4.bin'), [byte[]]::new(2048))
+        Start-Sleep -Milliseconds 400
+        Invoke-Element (Find $w3 'ScanButton')
+        Check 'downgrade-guard scan #2 saved' (Wait-Text $s3 'Saved snapshot #2') $s3.Current.Name
+        Start-Sleep -Milliseconds 400
+        Invoke-Element (Find $w3 'CompareButton')
+        Check 'downgrade-guard comparison #1 stored' (Wait-Text $s3 'Comparison #1') $s3.Current.Name
+
+        & $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute(sys.argv[2], (sys.argv[3], sys.argv[4])); c.commit(); c.close()' $downgradeDb 'UPDATE snapshots SET started_utc=?, finished_utc=? WHERE id=1' '2020-01-01T00:00:00.0000000+00:00' '2020-01-01T00:01:00.0000000+00:00'
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to backdate snapshot #1 in downgrade-guard database.' }
+
+        # Save an enabled modern policy (1 day / keep 1) through Preview + Save.
+        (FindName $w3 'Snapshot manager').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Start-Sleep -Milliseconds 800
+        $dEn = Find $w3 'RetentionEnabled'
+        $dDays = Find $w3 'RetentionDays'
+        $dKeep = Find $w3 'RetentionKeep'
+        $dPrev = Find $w3 'PreviewRetentionButton'
+        $dSave = Find $w3 'SaveRetentionButton'
+        $dText = Find $w3 'RetentionText'
+        $dEn.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+        $dDays.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('1')
+        $dKeep.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('1')
+        Start-Sleep -Milliseconds 200
+        Invoke-Element $dPrev
+        Check 'downgrade-guard initial preview sees snapshot #1' (Wait-Text $dText 'remove 1 snapshot.*#1' 15) $dText.Current.Name
+        Start-Sleep -Milliseconds 300
+        Invoke-Element $dSave
+        Check 'downgrade-guard modern policy saved' (Wait-Text (Find $w3 'ManagerStatusText') 'Automatic retention is on' 15)
+        Start-Sleep -Milliseconds 500
+
+        # Close the app, remove all three modern metadata fields together, and reopen the app.
+        $downgradeProcess.CloseMainWindow() | Out-Null
+        if (-not $downgradeProcess.WaitForExit(5000)) { $downgradeProcess.Kill() }
+        $downgradeProcess = $null
+
+        & $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute(sys.argv[2]); c.commit(); c.close()' $downgradeDb "DELETE FROM maintenance_settings WHERE key IN ('retention.formatVersion', 'retention.token', 'retention.revisionFloor');"
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to remove modern retention metadata fields.' }
+
+        $downgradeProcess = [Diagnostics.Process]::Start($start3)
+        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        while ($downgradeProcess.MainWindowHandle -eq [IntPtr]::Zero -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 250; $downgradeProcess.Refresh() }
+        $w3 = $A::FromHandle($downgradeProcess.MainWindowHandle)
+        $s3 = Find $w3 'StatusText'
+        Check 'downgrade-guard app reopens' (Wait-Text $s3 '^Ready' 30) $s3.Current.Name
+
+        (FindName $w3 'Snapshot manager').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Start-Sleep -Milliseconds 800
+        $dEn = Find $w3 'RetentionEnabled'
+        $dPrev = Find $w3 'PreviewRetentionButton'
+        $dSave = Find $w3 'SaveRetentionButton'
+        $dText = Find $w3 'RetentionText'
+        Check 'all-three-markers-deleted policy displays as paused after reopen' (Wait-Text $dText 'paused' 15) $dText.Current.Name
+        $dState = $dEn.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState
+        Check 'all-three-markers-deleted policy leaves enabled box unchecked' ($dState -eq [Windows.Automation.ToggleState]::Off) "state=$dState"
+        $missingCount = (& $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); n = c.execute(sys.argv[2]).fetchone()[0]; c.close(); print(n)' $downgradeDb "SELECT count(*) FROM maintenance_settings WHERE key IN ('retention.formatVersion', 'retention.token', 'retention.revisionFloor');").Trim()
+        Check 'reopen did not auto-repair deleted modern retention markers' ($missingCount -eq '0') "present=$missingCount"
+
+        # Take a third scan: all 3 snapshots, comparison #1, and absent lastAppliedUtc must remain intact.
+        (FindName $w3 'File changes').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Start-Sleep -Milliseconds 300
+        (Find $w3 'RootPathInput').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($downgradeFixture)
+        [IO.File]::WriteAllBytes((Join-Path $downgradeFixture 'dg5.bin'), [byte[]]::new(3072))
+        Invoke-Element (Find $w3 'ScanButton')
+        Check 'downgrade-guard scan #3 saved' (Wait-Text $s3 'Saved snapshot #3') $s3.Current.Name
+        Start-Sleep -Milliseconds 600
+
+        $dgIds = (& $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); rows = [str(r[0]) for r in c.execute(sys.argv[2]).fetchall()]; c.close(); print(sys.argv[3].join(rows))' $downgradeDb "SELECT id FROM snapshots ORDER BY id;" ',').Trim()
+        $dgReports = (& $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); n = c.execute(sys.argv[2]).fetchone()[0]; c.close(); print(n)' $downgradeDb "SELECT count(*) FROM comparisons WHERE id=1;").Trim()
+        $dgApplied = (& $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); row = c.execute(sys.argv[2]).fetchone(); c.close(); print(row[0] if row else sys.argv[3])' $downgradeDb "SELECT value FROM maintenance_settings WHERE key='retention.lastAppliedUtc';" 'NONE').Trim()
+        Check 'all three snapshots survived after 3-marker deletion and third scan' ($dgIds -eq '1,2,3') "ids=$dgIds"
+        Check 'original comparison #1 survived after 3-marker deletion and third scan' ($dgReports -eq '1') "comparisons=$dgReports"
+        Check 'lastAppliedUtc remained unchanged after paused third scan' ($dgApplied -eq 'NONE') "applied=$dgApplied"
+
+        # Explicit recovery via fresh preview and save restores valid modern retention.
+        (FindName $w3 'Snapshot manager').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Start-Sleep -Milliseconds 600
+        $dEn = Find $w3 'RetentionEnabled'
+        $dPrev = Find $w3 'PreviewRetentionButton'
+        $dSave = Find $w3 'SaveRetentionButton'
+        $dText = Find $w3 'RetentionText'
+        $dEn.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+        Start-Sleep -Milliseconds 200
+        Check 'recovery after 3-marker deletion requires preview before save' (-not $dSave.Current.IsEnabled)
+        Invoke-Element $dPrev
+        Check 'recovery preview after 3-marker deletion sees snapshot #1' (Wait-Text $dText 'remove 1 snapshot.*#1' 15) $dText.Current.Name
+        Start-Sleep -Milliseconds 300
+        Invoke-Element $dSave
+        Check 'explicit recovery after 3-marker deletion saves valid policy' (Wait-Text (Find $w3 'ManagerStatusText') 'Automatic retention is on' 15)
+    } finally {
+        if ($downgradeProcess -and -not $downgradeProcess.HasExited) { $downgradeProcess.CloseMainWindow() | Out-Null; if (-not $downgradeProcess.WaitForExit(5000)) { $downgradeProcess.Kill() } }
+        if ([IO.Directory]::Exists($downgradeSandbox)) { Remove-Item -LiteralPath $downgradeSandbox -Recurse -Force -ErrorAction SilentlyContinue }
+    }
 } catch {
     $failures++
     Write-Host "FAIL harness :: $($_.Exception.Message)"
