@@ -41,7 +41,7 @@ git diff --cached --check
 
 | ID | Assignment | Priority | Minutes | Requires | Status | Implementation SHA | Review |
 |---|---|---|---:|---|---|---|---|
-| [T01](#t01) | Retention authorization | P0 | 20–30 | — | Done | `7fb0cf7` | Pending |
+| [T01](#t01) | Retention authorization | P0 | 20–30 | — | Done | `7fb0cf7` | Passed |
 | [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Ready | — | Pending |
 | [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Ready | — | Pending |
 | [T04](#t04) | Readable chart and overlapping points | P1 | 60 | T03 | Ready | — | Pending |
@@ -89,9 +89,9 @@ Each linked section supplies the detailed design and fixtures. The board above i
 - **Boundary** — Leave scheduler behavior and manual removal semantics unchanged.
 - **Accept when** — Reproduce both five-snapshot fixtures. Missing minimum and malformed age must preserve all five snapshots and every report. Test corruption after planning, valid recovery and protection.
 
-#### Resume T01 — Independent review of `d04537e`
+#### Completed T01 follow-up — Independent review of `d04537e`
 
-**Remaining budget: 20–30 minutes.** Keep the passing corruption, stale-preview and token checks below. Address only the open items in this section. If more time is needed, leave T01 partial and record the next step.
+**Passed on `7fb0cf7`.** Preserve the downgrade, revision consistency, corruption, stale-preview and token regressions. The next assignment is [T02](#t02).
 
 **P1 — Prevent modern policies from silently reverting to legacy authorization**
 
@@ -106,7 +106,7 @@ Each linked section supplies the detailed design and fixtures. The board above i
 
 - [x] The writer saves matching revision and floor values. The reader rejects a lower floor but accepted revision 1 with floor 2 in the sandbox. No independent unauthorized removal was established for this mismatch. Check supported writers and migrations. If no valid case requires a higher floor, enforce equality. Otherwise document and test the exact supported exception. Cover both mismatch directions, normal saves and overflow recovery.
 
-**Completion gate** — Demonstrate the downgrade regression on the reviewed build, then rerun the Release build, full .NET suite, isolated Snapshot Manager UI, Janitor layout checks and diff checks. Append results and the new implementation SHA to the handoff log. Only after passing, mark T01 `Done` with review `Pending` and stop before T02.
+**Completion gate passed** — See the final independent review in the session handoff log for results and the pre-migration limitation.
 
 #### Completed T01 follow-up — Independent review of `1b4bba5`
 
@@ -445,6 +445,14 @@ Limits/risks: Unavoidable pre-migration ambiguity — a database whose retention
 Next step: Awaiting fresh independent review of T01 (7fb0cf7) before proceeding to T02.
 Independent review: Pending
 ```
+
+#### 2026-12-15 · T01 final independent review · Codex
+
+- **Done / Passed** — Reviewed implementation `7fb0cf7` at checkout `814d710`. Both remaining findings are resolved. This supersedes the pending review and earlier requests for changes.
+- **Verification** — Release build with warnings treated as errors passed with zero warnings and errors. NuGet vulnerability auditing was disabled for this build. All 320 .NET tests and 74 isolated Snapshot Manager UI checks passed. Janitor layout and Git diff checks passed.
+- **Independent sandbox** — Removing the three modern policy fields paused retention. The third scan preserved snapshots 1, 2 and 3, the comparison and the unchanged last-applied state. Both revision mismatch directions paused retention. Stale previews and malformed or missing tokens remained blocked.
+- **Known limitation** — If all modern indicators disappeared before the database first migrated, the remaining policy can be indistinguishable from a genuine legacy policy. The database-level marker protects migrated records against the tested three-field loss.
+- **Next assignment** — [T02 — Retry and sign-in safety](#t02). No further T01 work is pending.
 
 [repair]: docs/superpowers/plans/2026-12-12-storagechronicle-v0.2.2-repairs.md
 [chart]: docs/superpowers/plans/2026-12-15-free-space-history.md
