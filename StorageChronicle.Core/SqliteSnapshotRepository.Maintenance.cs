@@ -50,8 +50,8 @@ public enum RetentionAuthorizationState
 }
 
 /// <summary>
-/// The saved retention policy together with its validated state, revision, per-save token and any pause reason.
-/// Only <see cref="RetentionAuthorizationState.Enabled"/> authorizes automatic snapshot removal.
+/// The saved retention policy together with its validated state, revision, per-save token, format version
+/// and any pause reason. Only <see cref="RetentionAuthorizationState.Enabled"/> authorizes automatic snapshot removal.
 /// </summary>
 public sealed record RetentionAuthorization(
     RetentionAuthorizationState State,
@@ -60,9 +60,28 @@ public sealed record RetentionAuthorization(
     string? Reason = null,
     string? Token = null,
     string? SavedMaxAgeDaysText = null,
-    string? SavedMinimumPerRootText = null)
+    string? SavedMinimumPerRootText = null,
+    int FormatVersion = 0)
 {
-    public bool IsAuthorized => State == RetentionAuthorizationState.Enabled && Policy.Enabled && Revision > 0;
+    public bool IsAuthorized =>
+        State == RetentionAuthorizationState.Enabled &&
+        Policy.Enabled &&
+        Revision > 0 &&
+        (FormatVersion == SqliteSnapshotRepository.CurrentRetentionFormatVersion
+            ? SqliteSnapshotRepository.IsValidRetentionToken(Token)
+            : FormatVersion == SqliteSnapshotRepository.LegacyRevisionRetentionFormatVersion && Token is null);
+
+    // Keep raw authorization tokens out of formatted strings and diagnostic logs.
+    private bool PrintMembers(StringBuilder builder)
+    {
+        builder.Append("State = ").Append(State)
+            .Append(", Policy = ").Append(Policy)
+            .Append(", Revision = ").Append(Revision)
+            .Append(", FormatVersion = ").Append(FormatVersion)
+            .Append(", Reason = ").Append(Reason)
+            .Append(", Token = ").Append(Token is null ? "null" : "[redacted]");
+        return true;
+    }
 }
 
 /// <summary>The outcome of saving retention settings, including when automatic retention last committed.</summary>
@@ -259,6 +278,11 @@ public sealed partial class SqliteSnapshotRepository
         return ReadRetentionAuthorization(connection, null);
     }
 
+    public const int LegacyRevisionRetentionFormatVersion = 1;
+    public const int CurrentRetentionFormatVersion = 2;
+    private const string RetentionFormatVersionKey = "retention.formatVersion";
+    private const string RetentionCurrentFormatVersionText = "2";
+    private const int RetentionTokenHexLength = 32;
     private const string RetentionEnabledKey = "retention.enabled";
     private const string RetentionMaxAgeKey = "retention.maxAgeDays";
     private const string RetentionMinimumPerRootKey = "retention.minimumPerRoot";
@@ -266,6 +290,9 @@ public sealed partial class SqliteSnapshotRepository
     private const string RetentionRevisionFloorKey = "retention.revisionFloor";
     private const string RetentionTokenKey = "retention.token";
     private const string RetentionAppliedKey = "retention.lastAppliedUtc";
+
+    internal static bool IsValidRetentionToken(string? text) =>
+        text is not null && text.Length == RetentionTokenHexLength && text.All(char.IsAsciiHexDigit);
 
     private static bool TryParseStrictInt(string text, int min, int max, out int value)
     {
@@ -294,13 +321,30 @@ public sealed partial class SqliteSnapshotRepository
             values[reader.GetString(0)] = reader.GetString(1);
 
         var fallback = RetentionPolicy.ConservativeDefault;
-        bool hasPolicyKeys = values.Keys.Any(key =>
-            key is RetentionEnabledKey or RetentionMaxAgeKey or RetentionMinimumPerRootKey
-                or RetentionRevisionKey or RetentionTokenKey or RetentionRevisionFloorKey);
+        bool hasPolicyKeys = values.Keys.Any(key => key != RetentionAppliedKey);
         if (!hasPolicyKeys)
             return new(RetentionAuthorizationState.Unconfigured, fallback, 0);
 
         var problems = new List<string>();
+
+        bool hasUnknownKeys = values.Keys.Any(key =>
+            key is not (RetentionFormatVersionKey or RetentionEnabledKey or RetentionMaxAgeKey
+                or RetentionMinimumPerRootKey or RetentionRevisionKey or RetentionRevisionFloorKey
+                or RetentionTokenKey or RetentionAppliedKey));
+        if (hasUnknownKeys)
+            problems.Add("unrecognized retention setting keys are present");
+
+        bool hasFormatVersion = values.TryGetValue(RetentionFormatVersionKey, out var formatVersionText);
+        bool hasTokenKey = values.TryGetValue(RetentionTokenKey, out var tokenText);
+        bool hasFloorKey = values.TryGetValue(RetentionRevisionFloorKey, out var floorText);
+
+        // Recognize explicit modern records and existing unversioned T01 records (via token or revision-floor metadata).
+        // Never downgrade a damaged modern record to legacy because a field disappeared.
+        bool isModernRecord = hasFormatVersion || hasTokenKey || hasFloorKey;
+        int formatVersion = isModernRecord ? CurrentRetentionFormatVersion : LegacyRevisionRetentionFormatVersion;
+
+        if (hasFormatVersion && !string.Equals(formatVersionText, RetentionCurrentFormatVersionText, StringComparison.Ordinal))
+            problems.Add("the policy format version is unsupported or invalid");
 
         bool enabled = false;
         if (!values.TryGetValue(RetentionEnabledKey, out var enabledText) || enabledText.Length == 0)
@@ -333,6 +377,7 @@ public sealed partial class SqliteSnapshotRepository
         }
 
         long revision = -1;
+        bool revisionValid = false;
         if (!values.TryGetValue(RetentionRevisionKey, out var revisionText) || revisionText.Length == 0)
             problems.Add("the policy revision is missing");
         else if (!TryParseStrictPositiveLong(revisionText, out revision))
@@ -340,14 +385,27 @@ public sealed partial class SqliteSnapshotRepository
             revision = -1;
             problems.Add("the policy revision is invalid");
         }
+        else
+        {
+            revisionValid = true;
+        }
 
         string? token = null;
-        if (values.TryGetValue(RetentionTokenKey, out var tokenText))
+        if (isModernRecord)
         {
-            if (tokenText.Length == 0 || !tokenText.All(char.IsAsciiHexDigit))
+            if (!hasTokenKey || string.IsNullOrEmpty(tokenText))
+                problems.Add("the authorization token is missing");
+            else if (!IsValidRetentionToken(tokenText))
                 problems.Add("the authorization token is invalid");
             else
                 token = tokenText;
+
+            if (!hasFloorKey || string.IsNullOrEmpty(floorText))
+                problems.Add("the revision floor is missing");
+            else if (!TryParseStrictPositiveLong(floorText, out long floorValue))
+                problems.Add("the revision floor is invalid");
+            else if (revisionValid && floorValue < revision)
+                problems.Add("the revision floor is inconsistent with the policy revision");
         }
 
         if (problems.Count > 0)
@@ -355,21 +413,21 @@ public sealed partial class SqliteSnapshotRepository
             // Preserve valid saved numeric limits for UI review, using display defaults only for missing/invalid fields.
             var displayPolicy = new RetentionPolicy(false, maxAgeDays, minimumPerRoot);
             string reason = "saved retention settings are incomplete or invalid (" + string.Join("; ", problems) + ")";
-            return new(RetentionAuthorizationState.Invalid, displayPolicy, -1, reason, null, maxAgeText, minimumText);
+            return new(RetentionAuthorizationState.Invalid, displayPolicy, -1, reason, null, maxAgeText, minimumText, 0);
         }
 
         var policy = new RetentionPolicy(enabled, maxAgeDays, minimumPerRoot);
         policy.Validate();
         var state = enabled ? RetentionAuthorizationState.Enabled : RetentionAuthorizationState.Disabled;
-        return new(state, policy, revision, null, token, maxAgeText, minimumText);
+        return new(state, policy, revision, null, token, maxAgeText, minimumText, formatVersion);
     }
 
     /// <summary>
-    /// Saves the complete validated policy with a fresh revision and unique authorization token in one
-    /// write transaction, so every save — even with the same values or after revision overflow or
-    /// corruption — invalidates every earlier automatic plan. A save that commits before automatic
-    /// retention starts its removal wins; one that waits for a removal already committing reports when that
-    /// removal committed, which this save does not undo.
+    /// Saves the complete validated policy with an explicit format version, fresh revision and unique
+    /// 32-character hexadecimal authorization token in one write transaction, so every save — even with
+    /// the same values or after revision overflow or corruption — invalidates every earlier automatic plan.
+    /// A save that commits before automatic retention starts its removal wins; one that waits for a removal
+    /// already committing reports when that removal committed, which this save does not undo.
     /// </summary>
     public RetentionSaveResult SaveRetentionPolicy(RetentionPolicy policy)
     {
@@ -384,7 +442,9 @@ public sealed partial class SqliteSnapshotRepository
         // Handle long.MaxValue overflow cleanly without wrapping negative; the fresh random token prevents reviving any earlier revision.
         long revision = highestValid == long.MaxValue ? 1 : highestValid + 1;
         string token = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
-        foreach (var (key, value) in new[] { (RetentionEnabledKey, policy.Enabled ? "1" : "0"),
+        Execute(connection, transaction, "DELETE FROM maintenance_settings WHERE key LIKE 'retention.%' AND key <> 'retention.lastAppliedUtc';");
+        foreach (var (key, value) in new[] { (RetentionFormatVersionKey, RetentionCurrentFormatVersionText),
+                     (RetentionEnabledKey, policy.Enabled ? "1" : "0"),
                      (RetentionMaxAgeKey, policy.MaxAgeDays.ToString(CultureInfo.InvariantCulture)),
                      (RetentionMinimumPerRootKey, policy.MinimumPerRoot.ToString(CultureInfo.InvariantCulture)),
                      (RetentionRevisionKey, revision.ToString(CultureInfo.InvariantCulture)),
@@ -475,7 +535,8 @@ public sealed partial class SqliteSnapshotRepository
                 return Skip($"the saved retention settings became invalid ({current.Reason}). Review and save retention settings in Snapshot manager.");
             if (!current.IsAuthorized)
                 return Skip("it was turned off before removal started.");
-            if (current.Revision != authorization.Revision ||
+            if (current.FormatVersion != authorization.FormatVersion ||
+                current.Revision != authorization.Revision ||
                 !string.Equals(current.Token, authorization.Token, StringComparison.Ordinal) ||
                 current.Policy != authorization.Policy)
                 return Skip("the retention settings changed after it planned. It runs again after the next scan.");

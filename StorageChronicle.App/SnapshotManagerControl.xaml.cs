@@ -17,7 +17,7 @@ public partial class SnapshotManagerControl : UserControl
     private bool _busy;
     private bool _externalBusy;
     private int _loadVersion;
-    private SnapshotRemovalPlan? _retentionPreview;
+    private readonly RetentionPreviewCoordinator _retentionPreviews = new();
     private RetentionAuthorization? _savedRetention;
     private bool _loadingRetention;
     private int? _savedBackupKeep;
@@ -35,6 +35,7 @@ public partial class SnapshotManagerControl : UserControl
     internal async Task AttachAsync(SqliteSnapshotRepository repository)
     {
         _repository = repository;
+        _retentionPreviews.Invalidate();
         await RefreshAsync();
     }
 
@@ -61,8 +62,9 @@ public partial class SnapshotManagerControl : UserControl
         RemoveButton.IsEnabled = ready && snapshots.Count > 0;
         ClearSelectedReportsButton.IsEnabled = ready && ReportsGrid.SelectedItems.Count > 0;
         ClearOldReportsButton.IsEnabled = CompactButton.IsEnabled = PreviewRetentionButton.IsEnabled = ready;
+        string? contextKey = _repository is { } currentStore ? RetentionContextKey(currentStore, _loadVersion) : null;
         SaveRetentionButton.IsEnabled = ready && ReadRetentionDraft(out _) is { } draft &&
-            (!draft.Enabled || _retentionPreview is not null);
+            _retentionPreviews.TryAuthorizeSave(draft, contextKey, out _);
         SaveBackupKeepButton.IsEnabled = ready && ReadBackupKeepDraft(out _, out _);
         ReviewBackupsButton.IsEnabled = ready && _savedBackupKeep is not null;
     }
@@ -73,14 +75,15 @@ public partial class SnapshotManagerControl : UserControl
         if (store is null)
             return;
         int version = ++_loadVersion;
+        _retentionPreviews.SetContext(RetentionContextKey(store, version));
         try
         {
             string backupFolder = BackupFolder(store);
             var (snapshots, reports, storage, retention, backups, keep) = await Task.Run(() =>
                 (store.ListForManager(), store.ListComparisonsForManager(), store.MeasureStorage(), store.ReadRetentionAuthorization(),
                  store.ListManagedBackups(backupFolder), store.ReadBackupKeepCount()));
-            if (version != _loadVersion)
-                return; // a newer refresh is in flight
+            if (version != _loadVersion || !ReferenceEquals(_repository, store))
+                return; // a newer refresh or repository attach is in flight
             SnapshotsGrid.ItemsSource = snapshots.Select(row => new SnapshotRow(row.Id,
                 row.StartedUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture), row.RootPath,
                 row.FileCount.ToString("N0", CultureInfo.CurrentCulture),
@@ -91,7 +94,7 @@ public partial class SnapshotManagerControl : UserControl
                 row.HasFolderSummary ? "Included" : "—")).ToList();
             ShowStorage(store, storage);
             _savedRetention = retention;
-            _retentionPreview = null;
+            _retentionPreviews.SetContext(RetentionContextKey(store, version));
             _loadingRetention = true;
             try
             {
@@ -335,11 +338,14 @@ public partial class SnapshotManagerControl : UserControl
             "Off by default. Protected snapshots are always kept. Retention runs only after a successful scan and never from DiskJanitor or a scheduled task."
     };
 
+    private static string RetentionContextKey(SqliteSnapshotRepository store, int loadVersion) =>
+        $"{store.DatabaseId}|{store.DatabasePath}|{loadVersion}";
+
     private void Retention_Changed(object sender, RoutedEventArgs e)
     {
         if (_loadingRetention)
             return;
-        _retentionPreview = null;
+        _retentionPreviews.Invalidate();
         if (RetentionText is not null)
         {
             if (RetentionEnabled.IsChecked == true)
@@ -355,20 +361,34 @@ public partial class SnapshotManagerControl : UserControl
         if (_repository is not { } store) return;
         if (ReadRetentionDraft(out string? error) is not { } draft)
         {
-            RetentionText.Text = error;
+            _retentionPreviews.Invalidate();
+            RetentionText.Text = error ?? "";
+            UpdateButtons();
             return;
         }
+        var request = _retentionPreviews.BeginPreview(draft);
+        RetentionText.Text = "Previewing retention impact…";
+        UpdateButtons();
         try
         {
-            var plan = await Task.Run(() => store.PlanRetention(draft with { Enabled = true }, DateTimeOffset.UtcNow));
-            _retentionPreview = plan;
+            var plan = await Task.Run(() => store.PlanRetention(request.Draft with { Enabled = true }, DateTimeOffset.UtcNow));
+            if (!ReferenceEquals(_repository, store))
+                return;
+            var currentDraft = ReadRetentionDraft(out _);
+            if (!_retentionPreviews.TryComplete(request, plan, currentDraft))
+                return;
             RetentionText.Text = plan.SnapshotIds.Count == 0
                 ? "With these settings, retention would remove nothing now. Protected snapshots are always kept."
                 : $"With these settings, retention would now remove {plan.SnapshotIds.Count:N0} snapshot(s) " +
                   $"(#{string.Join(", #", plan.SnapshotIds.Take(20))}{(plan.SnapshotIds.Count > 20 ? ", …" : "")}) and " +
                   $"{plan.DependentComparisonIds.Count:N0} dependent report(s) after the next successful scan.";
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { RetentionText.Text = ex.Message; }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException or Microsoft.Data.Sqlite.SqliteException)
+        {
+            if (!ReferenceEquals(_repository, store) || !_retentionPreviews.TryFail(request))
+                return;
+            RetentionText.Text = "Could not preview retention: " + ex.Message;
+        }
         UpdateButtons();
     }
 
@@ -378,15 +398,24 @@ public partial class SnapshotManagerControl : UserControl
             return;
         if (ReadRetentionDraft(out string? error) is not { } draft)
         {
+            _retentionPreviews.Invalidate();
             RetentionText.Text = error ?? "";
+            UpdateButtons();
+            return;
+        }
+        string contextKey = RetentionContextKey(store, _loadVersion);
+        if (!_retentionPreviews.TryAuthorizeSave(draft, contextKey, out var policyToSave) || policyToSave is null)
+        {
+            RetentionText.Text = "Preview the impact of the current settings before saving automatic retention.";
+            UpdateButtons();
             return;
         }
         RetentionSaveResult? saved = null;
-        await RunAsync(() => { saved = store.SaveRetentionPolicy(draft); return null; },
-            draft.Enabled ? "Automatic retention is on. It runs after each successful scan." : "Automatic retention is off from now on.",
+        await RunAsync(() => { saved = store.SaveRetentionPolicy(policyToSave); return null; },
+            policyToSave.Enabled ? "Automatic retention is on. It runs after each successful scan." : "Automatic retention is off from now on.",
             changesHistory: false);
         // Report the real commit order: a removal that committed before this save is not undone by it.
-        if (!draft.Enabled && saved?.LastAutomaticRemovalUtc is { } last && DateTimeOffset.UtcNow - last < TimeSpan.FromMinutes(10))
+        if (!policyToSave.Enabled && saved?.LastAutomaticRemovalUtc is { } last && DateTimeOffset.UtcNow - last < TimeSpan.FromMinutes(10))
             ManagerStatusText.Text += $" An automatic removal had already committed at {last.ToLocalTime():T}, before this change; it is not undone.";
     }
 

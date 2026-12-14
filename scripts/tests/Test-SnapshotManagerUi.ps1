@@ -201,6 +201,21 @@ try {
         Start-Sleep -Milliseconds 500
         $repaired = & $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); row = c.execute(sys.argv[2]).fetchone(); c.close(); print(row[0] if row else sys.argv[3])' $sandboxDb "SELECT value FROM maintenance_settings WHERE key='retention.minimumPerRoot';" 'MISSING'
         Check 'explicit recovery restored minimumPerRoot in database' ($repaired.Trim() -eq '2') "row=$repaired"
+
+        # v0.2.2 T01 follow-up (P1): a 1-character or deleted token on a newly saved modern policy pauses retention in the UI without auto-repair.
+        & $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute(sys.argv[2]); c.commit(); c.close()' $sandboxDb "UPDATE maintenance_settings SET value='a' WHERE key='retention.token';"
+        Invoke-Element (FindName $window 'Refresh')
+        Check 'one-char token displays as paused' (Wait-Text $retentionText 'paused.*authorization token is invalid' 15) $retentionText.Current.Name
+        Start-Sleep -Milliseconds 300
+        Check 'one-char token leaves enabled box unchecked' ($retentionEnabled.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -eq [Windows.Automation.ToggleState]::Off)
+        $badTokenStill = & $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); row = c.execute(sys.argv[2]).fetchone(); c.close(); print(row[0] if row else sys.argv[3])' $sandboxDb "SELECT value FROM maintenance_settings WHERE key='retention.token';" 'MISSING'
+        Check 'refresh did not auto-repair one-char token' ($badTokenStill.Trim() -eq 'a') "token=$badTokenStill"
+
+        & $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute(sys.argv[2]); c.commit(); c.close()' $sandboxDb "DELETE FROM maintenance_settings WHERE key='retention.token';"
+        Invoke-Element (FindName $window 'Refresh')
+        Check 'deleted token displays as paused' (Wait-Text $retentionText 'paused.*authorization token is missing' 15) $retentionText.Current.Name
+        Start-Sleep -Milliseconds 300
+        Check 'deleted token leaves enabled box unchecked' ($retentionEnabled.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -eq [Windows.Automation.ToggleState]::Off)
     } else {
         throw 'python is required for the damaged-retention UI check.'
     }
@@ -222,6 +237,192 @@ try {
         $null = [IO.Directory]::CreateDirectory($ScreenshotDirectory)
         $bitmap.Save((Join-Path $ScreenshotDirectory 'snapshot-manager.png'))
         $graphics.Dispose(); $bitmap.Dispose()
+    }
+
+    # Close the first sandbox app cleanly before running the dedicated stale-preview regression on a fresh disposable DB.
+    if ($process -and -not $process.HasExited) {
+        $process.CloseMainWindow() | Out-Null
+        if (-not $process.WaitForExit(5000)) { $process.Kill() }
+        $process = $null
+    }
+
+    # v0.2.2 T01 follow-up (P0): a stale asynchronous retention preview for 30 days / keep 10 must never
+    # enable saving a modified 1 day / keep 1 policy or allow the next scan to delete snapshot #1.
+    $staleSandbox = & (Join-Path $PSScriptRoot 'New-JanitorSandbox.ps1')
+    $staleFixture = Join-Path $staleSandbox 'stale-scan-fixture'
+    $staleDb = Join-Path $staleSandbox 'snapshots.db'
+    $lockProcess = $null
+    $staleProcess = $null
+    try {
+        $null = [IO.Directory]::CreateDirectory($staleFixture)
+        1..3 | ForEach-Object { [IO.File]::WriteAllBytes((Join-Path $staleFixture "stale$_.bin"), [byte[]]::new(1024 * $_)) }
+        $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+        if (-not $pyCmd) { throw 'python is required for the stale-preview UI regression.' }
+
+        $start2 = [Diagnostics.ProcessStartInfo]::new($AppPath)
+        $start2.UseShellExecute = $false
+        $start2.EnvironmentVariables['STORAGECHRONICLE_JANITOR_SANDBOX'] = $staleSandbox
+        $start2.EnvironmentVariables['STORAGECHRONICLE_DB'] = $staleDb
+        $staleProcess = [Diagnostics.Process]::Start($start2)
+        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        while ($staleProcess.MainWindowHandle -eq [IntPtr]::Zero -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 250; $staleProcess.Refresh() }
+        $w2 = $A::FromHandle($staleProcess.MainWindowHandle)
+        $s2 = Find $w2 'StatusText'
+        Check 'stale-preview fixture app opens' (Wait-Text $s2 '^Ready' 30) $s2.Current.Name
+
+        # Create two unprotected snapshots of the same root and a comparison, then backdate snapshot #1 by several years.
+        (FindName $w2 'File changes').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Start-Sleep -Milliseconds 300
+        (Find $w2 'RootPathInput').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($staleFixture)
+        Invoke-Element (Find $w2 'ScanButton')
+        Check 'stale-preview scan #1 saved' (Wait-Text $s2 'Saved snapshot #1') $s2.Current.Name
+        [IO.File]::WriteAllBytes((Join-Path $staleFixture 'stale4.bin'), [byte[]]::new(2048))
+        Start-Sleep -Milliseconds 400
+        Invoke-Element (Find $w2 'ScanButton')
+        Check 'stale-preview scan #2 saved' (Wait-Text $s2 'Saved snapshot #2') $s2.Current.Name
+        Start-Sleep -Milliseconds 400
+        Invoke-Element (Find $w2 'CompareButton')
+        Check 'stale-preview comparison #1 stored' (Wait-Text $s2 'Comparison #1') $s2.Current.Name
+
+        & $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute(sys.argv[2], (sys.argv[3], sys.argv[4])); c.commit(); c.close()' $staleDb 'UPDATE snapshots SET started_utc=?, finished_utc=? WHERE id=1' '2020-01-01T00:00:00.0000000+00:00' '2020-01-01T00:01:00.0000000+00:00'
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to backdate snapshot #1 in disposable database.' }
+
+        (FindName $w2 'Snapshot manager').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Start-Sleep -Milliseconds 800
+        $rEn = Find $w2 'RetentionEnabled'
+        $rDays = Find $w2 'RetentionDays'
+        $rKeep = Find $w2 'RetentionKeep'
+        $rPrev = Find $w2 'PreviewRetentionButton'
+        $rSave = Find $w2 'SaveRetentionButton'
+        $rText = Find $w2 'RetentionText'
+
+        # Start with retention off; check Enable and enter 30 days / keep 10.
+        $rToggle = $rEn.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+        Check 'stale-preview fixture starts with retention off' ($rToggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::Off)
+        $rToggle.Toggle()
+        $rDays.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('30')
+        $rKeep.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('10')
+        Start-Sleep -Milliseconds 300
+        Check 'save disabled before preview' (-not $rSave.Current.IsEnabled)
+
+        # Hold SQLite with BEGIN EXCLUSIVE (bounded 15s timeout, always released) while starting Preview for 30 / 10.
+        $lockScriptFile = Join-Path $staleSandbox 'lock-barrier.py'
+        [IO.File]::WriteAllText($lockScriptFile, @"
+import os, sqlite3, sys, time
+db, ready, rel = sys.argv[1], sys.argv[2], sys.argv[3]
+c = sqlite3.connect(db, isolation_level=None, timeout=10)
+c.execute("BEGIN EXCLUSIVE")
+with open(ready, "w", encoding="utf-8") as f:
+    f.write("1")
+end = time.time() + 15.0
+while not os.path.exists(rel) and time.time() < end:
+    time.sleep(0.05)
+c.execute("ROLLBACK")
+c.close()
+"@)
+        $readyFile = Join-Path $staleSandbox 'lock-ready.txt'
+        $releaseFile = Join-Path $staleSandbox 'lock-release.txt'
+        $lpInfo = [Diagnostics.ProcessStartInfo]::new($pyCmd.Source)
+        $lpInfo.Arguments = "`"$lockScriptFile`" `"$staleDb`" `"$readyFile`" `"$releaseFile`""
+        $lpInfo.UseShellExecute = $false
+        $lpInfo.CreateNoWindow = $true
+        $lockProcess = [Diagnostics.Process]::Start($lpInfo)
+        $lockDeadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (-not (Test-Path -LiteralPath $readyFile) -and [DateTime]::UtcNow -lt $lockDeadline) { Start-Sleep -Milliseconds 50 }
+        if (-not (Test-Path -LiteralPath $readyFile)) { throw 'SQLite lock barrier did not engage.' }
+
+        try {
+            # Kick off async preview for 30 days / keep 10 while blocked on the SQLite lock.
+            Invoke-Element $rPrev
+            Start-Sleep -Milliseconds 600
+            # Change both limits to 1 while the 30 / 10 preview is still pending.
+            $rDays.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('1')
+            $rKeep.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('1')
+            Start-Sleep -Milliseconds 300
+        } finally {
+            [IO.File]::WriteAllText($releaseFile, '1')
+            if ($lockProcess -and -not $lockProcess.HasExited) { $null = $lockProcess.WaitForExit(5000) }
+        }
+        # Allow the released stale 30 / 10 query to complete on the UI thread.
+        Start-Sleep -Seconds 2
+
+        Check 'stale preview leaves Save disabled for modified 1/1 draft' (-not $rSave.Current.IsEnabled) "text=$($rText.Current.Name)"
+        Check 'stale preview does not overwrite feedback with remove-nothing' ($rText.Current.Name -notmatch 'would remove nothing') "text=$($rText.Current.Name)"
+        if ($rSave.Current.IsEnabled) {
+            # On vulnerable code, prove the stale preview actually allows saving 1/1 and deleting snapshot #1 on the next scan.
+            Invoke-Element $rSave
+            Start-Sleep -Seconds 1
+        }
+
+        $savedEnabled = & $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); row = c.execute(sys.argv[2]).fetchone(); c.close(); print(row[0] if row else sys.argv[3])' $staleDb "SELECT value FROM maintenance_settings WHERE key='retention.enabled';" 'NONE'
+        Check 'stale preview did not save retention policy' ($savedEnabled.Trim() -eq 'NONE') "savedEnabled=$savedEnabled"
+
+        # Take a third scan: all 3 snapshots and comparison #1 must survive.
+        (FindName $w2 'File changes').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Start-Sleep -Milliseconds 300
+        [IO.File]::WriteAllBytes((Join-Path $staleFixture 'stale5.bin'), [byte[]]::new(3072))
+        Invoke-Element (Find $w2 'ScanButton')
+        Check 'stale-preview scan #3 saved' (Wait-Text $s2 'Saved snapshot #3') $s2.Current.Name
+        Start-Sleep -Milliseconds 600
+
+        $survivingIds = (& $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); rows = [str(r[0]) for r in c.execute(sys.argv[2]).fetchall()]; c.close(); print(sys.argv[3].join(rows))' $staleDb "SELECT id FROM snapshots ORDER BY id;" ',').Trim()
+        $survivingReports = (& $pyCmd.Source -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); n = c.execute(sys.argv[2]).fetchone()[0]; c.close(); print(n)' $staleDb "SELECT count(*) FROM comparisons WHERE id=1;").Trim()
+        Check 'all three snapshots survived after stale preview and third scan' ($survivingIds -eq '1,2,3') "ids=$survivingIds"
+        Check 'original comparison #1 survived after stale preview and third scan' ($survivingReports -eq '1') "comparisons=$survivingReports"
+
+        # Editing back to original 30/10 values while a 30/10 preview is pending must also keep Save disabled.
+        (FindName $w2 'Snapshot manager').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Start-Sleep -Milliseconds 600
+        $rToggle = $rEn.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+        if ($rToggle.Current.ToggleState -ne [Windows.Automation.ToggleState]::On) { $rToggle.Toggle() }
+        $rDays.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('30')
+        $rKeep.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('10')
+        Start-Sleep -Milliseconds 200
+        $readyFile2 = Join-Path $staleSandbox 'lock-ready-2.txt'
+        $releaseFile2 = Join-Path $staleSandbox 'lock-release-2.txt'
+        $lpInfo2 = [Diagnostics.ProcessStartInfo]::new($pyCmd.Source)
+        $lpInfo2.Arguments = "`"$lockScriptFile`" `"$staleDb`" `"$readyFile2`" `"$releaseFile2`""
+        $lpInfo2.UseShellExecute = $false
+        $lpInfo2.CreateNoWindow = $true
+        $lockProcess = [Diagnostics.Process]::Start($lpInfo2)
+        $lockDeadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (-not (Test-Path -LiteralPath $readyFile2) -and [DateTime]::UtcNow -lt $lockDeadline) { Start-Sleep -Milliseconds 50 }
+        try {
+            Invoke-Element $rPrev
+            Start-Sleep -Milliseconds 500
+            $rDays.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('1')
+            Start-Sleep -Milliseconds 150
+            $rDays.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('30')
+            Start-Sleep -Milliseconds 200
+        } finally {
+            [IO.File]::WriteAllText($releaseFile2, '1')
+            if ($lockProcess -and -not $lockProcess.HasExited) { $null = $lockProcess.WaitForExit(5000) }
+        }
+        Start-Sleep -Seconds 2
+        Check 'editing away and back to 30/10 invalidates pending preview' (-not $rSave.Current.IsEnabled) "text=$($rText.Current.Name)"
+
+        # Positive control: a fresh preview of 1 day / keep 1 shows its actual impact (#1) and allows explicit save.
+        $rDays.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('1')
+        $rKeep.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('1')
+        Start-Sleep -Milliseconds 200
+        Invoke-Element $rPrev
+        Check 'fresh preview of 1/1 reports removal of snapshot #1' (Wait-Text $rText 'remove 1 snapshot.*#1' 15) $rText.Current.Name
+        Start-Sleep -Milliseconds 300
+        Check 'fresh matching preview enables Save' $rSave.Current.IsEnabled
+        Invoke-Element $rSave
+        Check 'explicit save of reviewed 1/1 succeeds' (Wait-Text (Find $w2 'ManagerStatusText') 'Automatic retention is on' 15)
+
+        # Disabling retention works without requiring a preview.
+        Start-Sleep -Milliseconds 500
+        $rEn.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+        Start-Sleep -Milliseconds 300
+        Check 'disabling retention remains available without a preview' $rSave.Current.IsEnabled
+        Invoke-Element $rSave
+        Check 'explicit disable saves cleanly' (Wait-Text (Find $w2 'ManagerStatusText') 'Automatic retention is off' 15)
+    } finally {
+        if ($lockProcess -and -not $lockProcess.HasExited) { try { $lockProcess.Kill() } catch { } }
+        if ($staleProcess -and -not $staleProcess.HasExited) { $staleProcess.CloseMainWindow() | Out-Null; if (-not $staleProcess.WaitForExit(5000)) { $staleProcess.Kill() } }
+        if ([IO.Directory]::Exists($staleSandbox)) { Remove-Item -LiteralPath $staleSandbox -Recurse -Force -ErrorAction SilentlyContinue }
     }
 } catch {
     $failures++

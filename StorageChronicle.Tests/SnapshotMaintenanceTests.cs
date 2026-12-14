@@ -591,6 +591,21 @@ public sealed class SnapshotMaintenanceTests : IDisposable
         { "overflow-revision", "UPDATE maintenance_settings SET value='9223372036854775808' WHERE key='retention.revision';" },
         { "empty-token", "UPDATE maintenance_settings SET value='' WHERE key='retention.token';" },
         { "bad-token", "UPDATE maintenance_settings SET value='not-a-hex-token!' WHERE key='retention.token';" },
+        { "missing-token", "DELETE FROM maintenance_settings WHERE key='retention.token';" },
+        { "one-char-token", "UPDATE maintenance_settings SET value='a' WHERE key='retention.token';" },
+        { "31-char-token", "UPDATE maintenance_settings SET value='0123456789abcdef0123456789abcde' WHERE key='retention.token';" },
+        { "33-char-token", "UPDATE maintenance_settings SET value='0123456789abcdef0123456789abcdef0' WHERE key='retention.token';" },
+        { "non-hex-32-token", "UPDATE maintenance_settings SET value='zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' WHERE key='retention.token';" },
+        { "missing-revision-floor", "DELETE FROM maintenance_settings WHERE key='retention.revisionFloor';" },
+        { "bad-revision-floor", "UPDATE maintenance_settings SET value='bad' WHERE key='retention.revisionFloor';" },
+        { "inconsistent-revision-floor", "UPDATE maintenance_settings SET value='1' WHERE key='retention.revisionFloor'; UPDATE maintenance_settings SET value='5' WHERE key='retention.revision';" },
+        { "empty-format-version", "UPDATE maintenance_settings SET value='' WHERE key='retention.formatVersion';" },
+        { "unknown-format-version", "UPDATE maintenance_settings SET value='99' WHERE key='retention.formatVersion';" },
+        { "legacy-number-format-version", "UPDATE maintenance_settings SET value='1' WHERE key='retention.formatVersion';" },
+        { "bad-format-version", "UPDATE maintenance_settings SET value='v2' WHERE key='retention.formatVersion';" },
+        { "missing-token-and-floor-keeps-v2", "DELETE FROM maintenance_settings WHERE key IN ('retention.token', 'retention.revisionFloor');" },
+        { "missing-version-and-token-keeps-floor", "DELETE FROM maintenance_settings WHERE key IN ('retention.formatVersion', 'retention.token');" },
+        { "unknown-retention-key", "INSERT INTO maintenance_settings (key, value) VALUES ('retention.futureFlag', '1');" },
     };
 
     [Theory]
@@ -639,6 +654,15 @@ public sealed class SnapshotMaintenanceTests : IDisposable
         { "corrupt-enabled", "UPDATE maintenance_settings SET value='true' WHERE key='retention.enabled';" },
         { "corrupt-revision", "UPDATE maintenance_settings SET value='9223372036854775808' WHERE key='retention.revision';" },
         { "delete-revision", "DELETE FROM maintenance_settings WHERE key='retention.revision';" },
+        { "delete-token", "DELETE FROM maintenance_settings WHERE key='retention.token';" },
+        { "empty-token", "UPDATE maintenance_settings SET value='' WHERE key='retention.token';" },
+        { "non-hex-token", "UPDATE maintenance_settings SET value='zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' WHERE key='retention.token';" },
+        { "one-char-token", "UPDATE maintenance_settings SET value='a' WHERE key='retention.token';" },
+        { "31-char-token", "UPDATE maintenance_settings SET value='0123456789abcdef0123456789abcde' WHERE key='retention.token';" },
+        { "33-char-token", "UPDATE maintenance_settings SET value='0123456789abcdef0123456789abcdef0' WHERE key='retention.token';" },
+        { "delete-revision-floor", "DELETE FROM maintenance_settings WHERE key='retention.revisionFloor';" },
+        { "corrupt-format-version", "UPDATE maintenance_settings SET value='99' WHERE key='retention.formatVersion';" },
+        { "delete-token-and-floor", "DELETE FROM maintenance_settings WHERE key IN ('retention.token', 'retention.revisionFloor');" },
     };
 
     [Theory]
@@ -742,6 +766,138 @@ public sealed class SnapshotMaintenanceTests : IDisposable
         Assert.Equal(new[] { a[0], a[2], b[1] }.Order(), Ids(store));
         Assert.NotNull(ReadMaintenanceSetting("retention.lastAppliedUtc"));
         AssertHealthy(store);
+    }
+
+    [Fact]
+    public void ModernSavesWriteFormatVersion2ValidLegacyAndT01RecordsWorkAndTokensStayRedacted()
+    {
+        // 1. Valid legacy v0.2.1 record (4 keys, no formatVersion/token/revisionFloor) is preserved and authorizes valid retention.
+        var (legacyStore, la, lb, _) = Fixture();
+        ExecuteRawSql("""
+            INSERT INTO maintenance_settings (key, value) VALUES ('retention.enabled', '1');
+            INSERT INTO maintenance_settings (key, value) VALUES ('retention.maxAgeDays', '1');
+            INSERT INTO maintenance_settings (key, value) VALUES ('retention.minimumPerRoot', '1');
+            INSERT INTO maintenance_settings (key, value) VALUES ('retention.revision', '2');
+            """);
+        var legacyAuth = legacyStore.ReadRetentionAuthorization();
+        Assert.Equal(RetentionAuthorizationState.Enabled, legacyAuth.State);
+        Assert.True(legacyAuth.IsAuthorized);
+        Assert.Equal(SqliteSnapshotRepository.LegacyRevisionRetentionFormatVersion, legacyAuth.FormatVersion);
+        Assert.Null(legacyAuth.Token);
+        var legacyApplied = legacyStore.ApplyRetentionAfterSave(Base.AddYears(2));
+        Assert.True(legacyApplied!.Committed, legacyApplied.Message);
+        Assert.Equal(new[] { la[0], la[2], lb[1] }.Order(), Ids(legacyStore));
+        AssertHealthy(legacyStore);
+
+        // Explicit save upgrades legacy record to explicit formatVersion=2 with 32-char hex token.
+        legacyStore.SaveRetentionPolicy(new RetentionPolicy(true, 30, 2));
+        Assert.Equal("2", ReadMaintenanceSetting("retention.formatVersion"));
+        string? savedToken = ReadMaintenanceSetting("retention.token");
+        Assert.NotNull(savedToken);
+        Assert.Equal(32, savedToken.Length);
+        Assert.True(SqliteSnapshotRepository.IsValidRetentionToken(savedToken));
+
+        // Token values must not appear in RetentionAuthorization.ToString(), Reason, or skip messages.
+        var modernAuth = legacyStore.ReadRetentionAuthorization();
+        Assert.Equal(SqliteSnapshotRepository.CurrentRetentionFormatVersion, modernAuth.FormatVersion);
+        Assert.DoesNotContain(savedToken, modernAuth.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        // 2. Existing unversioned T01 record (token + revisionFloor, no formatVersion) is recognized and valid.
+        string t01Db = Path.Combine(_root, "t01-unversioned.db");
+        var t01Store = new SqliteSnapshotRepository(t01Db);
+        string rootA = Path.Combine(_root, "t01-a");
+        long s1 = t01Store.Save(Snap(rootA, 1, ("a", 10, "A")));
+        long s2 = t01Store.Save(Snap(rootA, 2, ("b", 20, "B")));
+        t01Store.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        string? t01Token = ReadMaintenanceSetting("retention.token", t01Db);
+        Assert.NotNull(t01Token);
+        ExecuteRawSql("DELETE FROM maintenance_settings WHERE key='retention.formatVersion';", t01Db);
+        var unversionedAuth = t01Store.ReadRetentionAuthorization();
+        Assert.Equal(RetentionAuthorizationState.Enabled, unversionedAuth.State);
+        Assert.True(unversionedAuth.IsAuthorized);
+        Assert.Equal(SqliteSnapshotRepository.CurrentRetentionFormatVersion, unversionedAuth.FormatVersion);
+
+        // Damaging an unversioned T01 record by deleting its token pauses it instead of downgrading to legacy.
+        ExecuteRawSql("DELETE FROM maintenance_settings WHERE key='retention.token';", t01Db);
+        var damagedUnversioned = t01Store.ReadRetentionAuthorization();
+        Assert.Equal(RetentionAuthorizationState.Invalid, damagedUnversioned.State);
+        Assert.False(damagedUnversioned.IsAuthorized);
+        Assert.DoesNotContain(t01Token, damagedUnversioned.Reason ?? "", StringComparison.OrdinalIgnoreCase);
+        Assert.Null(t01Store.ApplyRetentionAfterSave(Base.AddYears(2)));
+        Assert.Equal(new[] { s1, s2 }, Ids(t01Store));
+
+        // Explicit recovery cleans up unknown/damaged keys and restores valid formatVersion=2 authorization.
+        ExecuteRawSql("INSERT INTO maintenance_settings (key, value) VALUES ('retention.unknownKey', 'x');", t01Db);
+        t01Store.SaveRetentionPolicy(new RetentionPolicy(true, 1, 1));
+        Assert.Null(ReadMaintenanceSetting("retention.unknownKey", t01Db));
+        Assert.Equal("2", ReadMaintenanceSetting("retention.formatVersion", t01Db));
+        var recovered = t01Store.ApplyRetentionAfterSave(Base.AddYears(2));
+        Assert.True(recovered!.Committed, recovered.Message);
+        Assert.Equal([s2], Ids(t01Store));
+        AssertHealthy(t01Store);
+    }
+
+    [Fact]
+    public void RetentionPreviewCoordinatorRejectsStaleOutOfOrderRevertedAndCrossContextPreviews()
+    {
+        var coordinator = new RetentionPreviewCoordinator();
+        coordinator.SetContext("db-a|v1");
+
+        var safeDraft = new RetentionPolicy(true, 30, 10);
+        var strictDraft = new RetentionPolicy(true, 1, 1);
+        var disabledDraft = new RetentionPolicy(false, 1, 1);
+        var emptyPlan = new SnapshotRemovalPlan([], [], [], 0, 0, "rev-empty");
+        var deletePlan = new SnapshotRemovalPlan([1], [], [1], 2, 0, "rev-delete");
+
+        // Disabling retention never requires a preview.
+        Assert.True(coordinator.TryAuthorizeSave(disabledDraft, "db-a|v1", out var disablePolicy));
+        Assert.Equal(disabledDraft, disablePolicy);
+
+        // 1. Reviewer scenario: preview 30/10 starts, draft changes to 1/1, stale 30/10 finishes -> rejected.
+        var reqSafe = coordinator.BeginPreview(safeDraft);
+        coordinator.Invalidate(); // user edits to 1/1
+        Assert.False(coordinator.TryComplete(reqSafe, emptyPlan, strictDraft));
+        Assert.Null(coordinator.CompletedPreview);
+        Assert.False(coordinator.TryAuthorizeSave(strictDraft, "db-a|v1", out _));
+
+        // 2. Editing away and back to the original 30/10 values still invalidates the pending request.
+        var reqReverted = coordinator.BeginPreview(safeDraft);
+        coordinator.Invalidate(); // edited to 1/1
+        coordinator.Invalidate(); // edited back to 30/10
+        Assert.False(coordinator.TryComplete(reqReverted, emptyPlan, safeDraft));
+        Assert.False(coordinator.TryAuthorizeSave(safeDraft, "db-a|v1", out _));
+
+        // 3. Concurrent previews completing out of order: newer 1/1 finishes first, older 30/10 finishes later and is ignored.
+        var olderReq = coordinator.BeginPreview(safeDraft);
+        coordinator.Invalidate(); // user edits to 1/1
+        var newerReq = coordinator.BeginPreview(strictDraft);
+        Assert.True(coordinator.TryComplete(newerReq, deletePlan, strictDraft));
+        Assert.False(coordinator.TryComplete(olderReq, emptyPlan, strictDraft)); // late completion ignored
+        Assert.False(coordinator.TryFail(olderReq)); // late error ignored and does not clear newer valid preview
+        Assert.Equal(deletePlan, coordinator.CompletedPreview!.Plan);
+        Assert.True(coordinator.TryAuthorizeSave(strictDraft, "db-a|v1", out var authorizedStrict));
+        Assert.Equal(strictDraft, authorizedStrict);
+        // Revalidation before saving refuses a mismatched draft.
+        Assert.False(coordinator.TryAuthorizeSave(safeDraft, "db-a|v1", out _));
+
+        // 4. Current preview failure clears authorization.
+        var failingReq = coordinator.BeginPreview(strictDraft);
+        Assert.True(coordinator.TryFail(failingReq));
+        Assert.Null(coordinator.CompletedPreview);
+        Assert.False(coordinator.TryAuthorizeSave(strictDraft, "db-a|v1", out _));
+
+        // 5. Refresh or repository switch invalidates both pending and completed previews.
+        var preRefreshReq = coordinator.BeginPreview(strictDraft);
+        coordinator.SetContext("db-a|v2");
+        Assert.False(coordinator.TryComplete(preRefreshReq, deletePlan, strictDraft));
+        var v2Req = coordinator.BeginPreview(strictDraft);
+        Assert.True(coordinator.TryComplete(v2Req, deletePlan, strictDraft));
+        Assert.False(coordinator.TryAuthorizeSave(strictDraft, "db-b|v1", out _));
+
+        // 6. Preview taken while checkbox is unchecked cannot authorize saving an enabled policy.
+        var uncheckedPreviewReq = coordinator.BeginPreview(disabledDraft);
+        Assert.True(coordinator.TryComplete(uncheckedPreviewReq, deletePlan, disabledDraft));
+        Assert.False(coordinator.TryAuthorizeSave(strictDraft, "db-a|v2", out _));
     }
 
     private void ExecuteRawSql(string sql, string? database = null)
