@@ -41,7 +41,7 @@ git diff --cached --check
 
 | ID | Assignment | Priority | Minutes | Requires | Status | Implementation SHA | Review |
 |---|---|---|---:|---|---|---|---|
-| [T01](#t01) | Retention authorization | P0 | 30–45 | — | Done | `d04537e` | Pending |
+| [T01](#t01) | Retention authorization | P0 | 20–30 | — | Partial | `d04537e` | Changes requested |
 | [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Ready | — | Pending |
 | [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Ready | — | Pending |
 | [T04](#t04) | Readable chart and overlapping points | P1 | 60 | T03 | Ready | — | Pending |
@@ -89,9 +89,28 @@ Each linked section supplies the detailed design and fixtures. The board above i
 - **Boundary** — Leave scheduler behavior and manual removal semantics unchanged.
 - **Accept when** — Reproduce both five-snapshot fixtures. Missing minimum and malformed age must preserve all five snapshots and every report. Test corruption after planning, valid recovery and protection.
 
-#### T01 follow-up — Independent review of `1b4bba5`
+#### Resume T01 — Independent review of `d04537e`
 
-**Resume T01 first.** Keep the original fixes and tests. Both five-snapshot regressions passed. Budget another 30–45 minutes for the two findings below. Add failing tests before fixing each issue. Keep the same ID if more time is needed.
+**Remaining budget: 20–30 minutes.** Keep the passing corruption, stale-preview and token checks below. Address only the open items in this section. If more time is needed, leave T01 partial and record the next step.
+
+**P1 — Prevent modern policies from silently reverting to legacy authorization**
+
+`ReadRetentionAuthorization` in `StorageChronicle.Core/SqliteSnapshotRepository.Maintenance.cs` treats the absence of all three modern fields as evidence of a legacy policy. In a disposable database, removing those fields from a valid modern policy left automatic retention on. The next scan removed snapshot #1. This required deliberate fixture corruption. The review found no evidence of ordinary use removing these fields.
+
+- [ ] Add a failing regression, e.g. `ModernPolicyCannotDowngradeWhenAllMarkersDisappear`, in `StorageChronicle.Tests/SnapshotMaintenanceTests.cs`. Create two unprotected snapshots of the same root, one several years old and one recent, plus a dependent comparison. Save an enabled modern policy of 1 day and keep 1. In a second fixture connection remove `retention.formatVersion`, `retention.token` and `retention.revisionFloor` together. Leave the enabled flag, age, minimum and revision intact. Reopen the database before testing the next scan.
+- [ ] Persist a database-level minimum policy format independently of those three rows and outside the `retention.*` cleanup performed by `SaveRetentionPolicy`. Update it atomically with modern saves. During upgrade recognize existing modern and unversioned T01 metadata before it can be lost. Never lower the marker when disabling, reopening or saving. Do not enable or silently repair a policy during migration.
+- [ ] Check the marker before planning and under the immediate write lock. Once modern authorization is required, incomplete or contradictory records must pause retention. Preserve genuine pre-migration v0.2.1 policies. Document the limit that a database already missing every modern indicator before the first migration may be indistinguishable from a genuine legacy database.
+- [ ] Extend `scripts/tests/Test-SnapshotManagerUi.ps1` to verify Paused, an unchecked box and no automatic repair. After the third scan, require IDs 1, 2 and 3, the original comparison and an unchanged last-applied marker. Repeat corruption between planning and application in the repository suite. Test reopen, repeated migration, legitimate legacy behavior, explicit disable and recovery by fresh preview and save.
+
+**P2 — Resolve revision-floor consistency**
+
+- [ ] The writer saves matching revision and floor values. The reader rejects a lower floor but accepted revision 1 with floor 2 in the sandbox. No independent unauthorized removal was established for this mismatch. Check supported writers and migrations. If no valid case requires a higher floor, enforce equality. Otherwise document and test the exact supported exception. Cover both mismatch directions, normal saves and overflow recovery.
+
+**Completion gate** — Demonstrate the downgrade regression on the reviewed build, then rerun the Release build, full .NET suite, isolated Snapshot Manager UI, Janitor layout checks and diff checks. Append results and the new implementation SHA to the handoff log. Only after passing, mark T01 `Done` with review `Pending` and stop before T02.
+
+#### Completed T01 follow-up — Independent review of `1b4bba5`
+
+Both five-snapshot regressions and both earlier follow-up findings passed review on `d04537e`. Preserve these checks.
 
 **P0 — A stale preview can enable a different retention policy**
 
@@ -110,8 +129,6 @@ In `StorageChronicle.Core/SqliteSnapshotRepository.Maintenance.cs`, `SaveRetenti
 - [x] In `StorageChronicle.Tests/SnapshotMaintenanceTests.cs`, start each case with a newly saved enabled policy and eligible history. Remove `retention.token` or replace it with empty, non-hex, one-character, 31-character and 33-character values. Repeat damage between planning and removal using `AfterRetentionPlanned`.
 - [x] Write an explicit policy format version atomically with new saves. Require exactly 32 ASCII hexadecimal characters for token-bearing formats before planning and under the write lock. Recognize existing unversioned T01 records using their token or revision-floor metadata. Never downgrade a damaged modern record to legacy because a field disappeared. Preserve proven valid legacy policies and pause unknown, inconsistent or ambiguous formats for explicit review.
 - [x] Verify invalid policies show Paused, never auto-repair on load and leave snapshots, dependent reports and the last-applied marker unchanged. Test valid legacy and existing T01 records, valid new saves, revision overflow and recovery through a fresh preview and explicit save. Keep token values out of logs.
-
-**Completion gate** — Rerun the original regressions, Release build, full .NET suite, isolated Snapshot Manager UI and Janitor layout checks. Record the new regression names and actual results below. After both fixes pass, update the implementation SHA, set review to `Pending` for a fresh independent review and stop before T02.
 
 ### T02
 
@@ -411,6 +428,13 @@ Limits/risks: Offline NuGet audit disabled (-p:NuGetAudit=false) for clean -warn
 Next step: Awaiting fresh independent review of T01 (d04537e) before proceeding to T02.
 Independent review: Pending
 ```
+
+#### 2026-12-15 · T01 follow-up review · Codex
+
+- **Changes requested** on `d04537e`, reviewed with tracker commit `29eec0d` on local main. This supersedes the pending review above.
+- **Passed** — Release build with warnings as errors and NuGet audit disabled, 314/314 .NET tests, isolated Snapshot Manager UI and Janitor layout suites with zero failures, and `git diff --check`. The delayed preview could no longer authorize edited limits. One-character and missing tokens paused retention.
+- **Additional probes** — Removing all three modern metadata rows together left retention enabled and only IDs 2 and 3 survived the next synthetic scan. A higher revision floor was also accepted. The probes used disposable databases only.
+- **Next step** — Resume [T01](#t01) with the three-field regression and resolve the revision-floor rule before requesting another independent review.
 
 [repair]: docs/superpowers/plans/2026-12-12-storagechronicle-v0.2.2-repairs.md
 [chart]: docs/superpowers/plans/2026-12-15-free-space-history.md
