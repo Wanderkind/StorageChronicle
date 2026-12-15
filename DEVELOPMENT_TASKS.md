@@ -42,7 +42,7 @@ git diff --cached --check
 | ID | Assignment | Priority | Minutes | Requires | Status | Implementation SHA | Review |
 |---|---|---|---:|---|---|---|---|
 | [T01](#t01) | Retention authorization | P0 | 20–30 | — | Done | `7fb0cf7` | Passed |
-| [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Done | `c09a56b` | Pending |
+| [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Done | `86a0428` | Pending |
 | [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Ready | — | Pending |
 | [T04](#t04) | Readable chart and overlapping points | P1 | 60 | T03 | Ready | — | Pending |
 | [T05](#t05) | Range and navigation controls | P1 | 60 | T04 | Ready | — | Pending |
@@ -138,9 +138,29 @@ In `StorageChronicle.Core/SqliteSnapshotRepository.Maintenance.cs`, `SaveRetenti
 - **Boundary** — No new recording service, interval changes or extra retries.
 - **Accept when** — Simulate interruption after deletion, a stale retry 30 seconds after sign-in, an interval change during work and disable/re-enable with identical settings. No early replay. Valid retries still work. UI and dispatcher agree.
 
-#### T02 follow-up — Review of `714f94a`
+#### T02 follow-up — Review of `c09a56b`
 
-**Implemented in `c09a56b`.** Independent review is pending. Use the fixtures below to verify the fixes.
+**Implemented in `86a0428`.** The three original objectives and R1–R12 passed independent review on `9dcc959`. R13–R15 require fresh independent review before T03. Preserve all prior regressions.
+
+**R13 · Medium — Never persist a schedule record the readers reject**
+
+- [x] Enable System at 480 minutes and fail at T with a `TimeoutException` whose message is 299 × `x`, then U+1F600, then ` tail`. `Protect-DispatchText` in `scripts/diskjanitor/DiskJanitorSchedule.ps1` cuts at 300 UTF-16 code units and stores a lone high surrogate in `attempt.reasonText` and `lastOutcome`. Both strict readers then reject the record. The drive shows Paused and the T + 5 minute retry never runs. A control with the character away from the cut retries normally.
+- [x] Truncate on whole characters and replace unpaired surrogates before persisting any outcome text. An exception message that already contains an unpaired surrogate (NTFS allows them in file names) must not pause the drive either. Consider checking that each record the dispatcher writes parses with its own reader before writing it.
+- [x] Require that the record stays valid in both readers, the retry runs once at T + 5 minutes and the visible reason keeps a valid supplementary character. Keep rejecting damaged records written by others.
+
+**R14 · Low — Align the two parsers' limits**
+
+- [x] Add an unknown root field nested 32 arrays deep to an otherwise valid due retry. Windows PowerShell dispatched it while .NET reported Paused, because the PowerShell depth check allows one more level than .NET's `MaxDepth = 32`. With `1e400` or `-1e400` in an unknown field, PowerShell paused the drive while .NET reported a due retry.
+- [x] Use the same depth limit and the same handling of out-of-range numbers in both readers. Add both vectors to the shared parity test. Require identical decisions, no early callback and agreement with the Dashboard and schedule tab.
+
+**R15 · Low — Prevent an older app's saves from keeping a retry**
+
+- [x] App 0.2.1 accepts this engine (still 2.1.0 with `cleanup-plan-v1`) and saves only `<Drive>Schedule` and `<Drive>LastAutomaticCheck`. With a legacy schedule, fail at T. An identical re-save, or a disable and re-enable with no poll between, kept the unbound retry because the derived `legacy:<Drive>:<0|1>:<M>` generation did not change. The retry still ran at T + 5 minutes.
+- [x] Reject an unbound retry when `<Drive>LastAutomaticCheck` is newer than its issuing attempt's start, or make the engine refuse apps that cannot rotate the generation. At minimum, document that app and engine must be upgraded together. Require zero callbacks at T + 5 minutes after either old-app save, and keep valid retries working.
+
+#### Earlier T02 follow-up — Independent review of `714f94a`
+
+**Passed on `9dcc959`.** The R10–R12 fixtures below passed independent review. Preserve them alongside R1–R9.
 
 **R10 · High — Keep legacy schedules working on the first poll**
 
@@ -603,6 +623,25 @@ Independent review: Pending
 - **R12** — Status and dispatch require a representable regular deadline before authorizing a retry. With a maximum FILETIME anchor the affected drive stayed idle, its stored record was unchanged, and its due peer ran once in each isolated dispatch mode. Both UI surfaces withheld the retry. An additional PowerShell/.NET comparison matched 256 deadlines, including 121 unavailable cases.
 - **Verification** — Restored with NuGet auditing disabled. Release build with warnings as errors passed with zero warnings and errors. `dotnet test StorageChronicle.slnx -c Release --no-build` passed 336/336, with zero skipped. Windows PowerShell harnesses passed 218 scheduling, 25 lifecycle, 13 end-to-end, 29 Dashboard UI, 8 enrolled-drive UI and 42 layout checks. The prior intermittent layout failure did not recur. Git whitespace checks passed.
 - **Limits and next step** — Used synthetic workers, registry fixtures and sandboxed UI. Physical sign-in, hard shutdown and live Task Scheduler recovery remain unverified. No deployment or live schedule changes. Request a fresh independent review of `c09a56b`. The next eligible assignment is [T03](#t03).
+
+#### 2026-12-16 · T02 follow-up review · Claude
+
+- **Partial / Changes requested** — Reviewed implementation `c09a56b` at tracker commit `9dcc959` on local `main`. This supersedes the pending review. Resume [T02](#t02) with R13 before selecting another task.
+- **Passed** — Release build with warnings as errors and NuGet auditing disabled. 336/336 .NET tests with 0 skipped; TRX counters confirm 336 executed. 218 scheduling, 25 lifecycle, 13 end-to-end, 29 Dashboard UI and 8 enrolled-drive UI checks passed. Layout passed 42/42 on three runs; the earlier intermittent failure did not recur. Git whitespace checks passed.
+- **Independent evidence** — A worker lost after deleting during its retry caused no callback until the regular check at T + 485 minutes. A new sign-in waited the full 480 minutes. A save during work prevented the old retry. Fresh Windows PowerShell 5.1 processes confirmed R10 in six cases. Windows PowerShell and .NET agreed on 28 of 31 raw-record Unicode and JSON mutations and on all 400 randomized timing vectors, including 38 unavailable deadlines.
+- **Findings** — The dispatcher can store a lone surrogate from an ordinary long failure message and pause the drive (R13). Two deliberately damaged records still produce different decisions in the two readers (R14). App 0.2.1 saving against this engine keeps an unbound retry (R15). None can cause an unauthorized deletion. See the T02 card for fixtures.
+- **Limits and next step** — No live registry, task, installed application or personal data was touched. Physical sign-in, power loss and live Task Scheduler recovery remain unverified. Fix R13, then R14 and R15, and request a fresh independent review. Do not start T03 until T02 passes.
+
+#### 2026-12-16 · T02 follow-up 4 · Codex
+
+- **Done / Pending independent review** — Started on local `main` at `9dcc959`. The independent review was already in the working copy and is preserved in this tracker commit. The implementation matched `c09a56b`. Tested the changes committed as `86a0428`.
+- **Before the fixes** — All four focused tests failed (exit 1). `WindowsDispatcherAndAppAgreeOnPersistedRetries` reproduced paused retries for the split emoji and unpaired input (R13), parser disagreements at depth 33 and both overflow signs (R14), and callbacks at T + 5 minutes after both older-app saves (R15). `DotNetAndPowerShellAgreeOnWhenADriveIsDue` also failed on depth 33. Additional interrupted and completed worker probes found that recovery could overwrite an older app's newer save timestamp.
+- **R13** — `scripts/diskjanitor/DiskJanitorSchedule.ps1` repairs isolated surrogates in outgoing text, truncates at a text-element boundary and validates the serialized record before writing it. Both readers kept the supplementary character visible, retried once at T + 5 minutes and rejected externally damaged records.
+- **R14** — The dispatcher and `StorageChronicle.Core/DiskJanitorSchedule.cs` now count the root toward 32 containers and reject nonfinite numbers even in unknown fields. Depth 32 and `1e308` stayed valid. Depth 33 and both signs of `1e400` paused without dispatch. The Dashboard and schedule tab agreed.
+- **R15** — A newer legacy timer invalidates a retry for an unbound schedule. Completion and recovery preserve that timer. Identical saves and off/on saves gave zero early callbacks, and an untouched control retried exactly once. `README.md` documents matching app and engine upgrades.
+- **Regression files** — `StorageChronicle.Tests/SchedulingPolicyTests.cs`, `scripts/tests/JanitorRetryCases.ps1`, `scripts/tests/Test-JanitorScheduling.ps1` and `scripts/tests/Test-DashboardUi.ps1`. Fresh Windows PowerShell 5.1 processes produced 12 shared records, transferred as raw UTF-16 code units via Base64. Previous assertions were retained. An initial standalone scheduling run stopped after 15 checks because a dot-sourced parameter broke closure creation. Moved its validation onto the helper function and repeated the entire verification sequence.
+- **Final verification** — Restore with NuGet auditing disabled, Release build with warnings as errors (zero warnings or errors), solution tests and all Windows harnesses exited 0. TRX confirmed 339/339 .NET tests executed. Scheduling passed 232/232, lifecycle 25/25, Dashboard UI 41/41, enrolled-drive UI 8/8 and layout 42/42. `dotnet build-server shutdown` exited 0 before the final end-to-end run, which passed 13/13. Zero failures or skips across all 700 checks. Both Git whitespace checks exited 0.
+- **Limits and next step** — Synthetic registries, workers, clocks and sandboxed UI only. No live scheduling, installation, deployment or push. Physical sign-in, power loss and Task Scheduler recovery remain unverified. Obtain a fresh independent review of `86a0428` before starting T03.
 
 [repair]: docs/superpowers/plans/2026-12-12-storagechronicle-v0.2.2-repairs.md
 [chart]: docs/superpowers/plans/2026-12-15-free-space-history.md
