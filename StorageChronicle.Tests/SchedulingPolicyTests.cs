@@ -811,6 +811,55 @@ public sealed class SchedulingPolicyTests
     }
 
     [Fact]
+    public void R11UnicodeInScheduleRecordsIsValidatedBeforeAuthorization()
+    {
+        var schedule = new DiskJanitorSchedule(true, 480);
+        var start = SignIn.AddDays(1);
+        var due = start.AddMinutes(5);
+        string json = DiskJanitorCheckState.WithBoundRetry(schedule, SignIn, start, due,
+            "Failed: timeout", generation: "gen-r11").SerializeStateJson(true, schedule, "gen-r11");
+        (string From, string To, bool Pause)[] cases =
+        [
+            ("System", @"Syst\u0000em", true),
+            ("Completed", @"Com\u0000pleted", true),
+            ("\"issuingAttemptId\":\"", "\"issuingAttemptId\":\"\\u0000", false),
+            ("\"reasonText\":\"", "\"reasonText\":\"\\ud800", true),
+            ("\"ordinal\":1", "\"\\udc00\":1,\"ordinal\":1", true),
+            ("\"reasonText\":\"", "\"reasonText\":\"\\udc00\\ud800", true),
+        ];
+        foreach (var (from, to, pause) in cases)
+        {
+            string damaged = json.Replace(from, to, StringComparison.Ordinal);
+            Assert.NotEqual(json, damaged);
+            var stored = DiskJanitorScheduleStore.ReadDrive("System",
+                key => key == "SystemSchedule" ? "1:480" : key == "SystemScheduleState" ? damaged : null);
+            Assert.Equal(pause, stored.Schedule.IsPaused);
+            Assert.False(stored.State.IsDue(stored.Schedule.Schedule, SignIn, due));
+            Assert.Null(stored.State.ValidRetryFor(stored.Schedule.Schedule, SignIn));
+            Assert.Equal(!pause, stored.State.IsDue(stored.Schedule.Schedule, SignIn, start.AddMinutes(480)));
+        }
+        var valid = DiskJanitorCheckState.ParseStateJson(json.Replace("timeout", @"\ud83d\udcc1"));
+        Assert.False(valid.StateRecordInvalid);
+        Assert.True(valid.IsDue(schedule, SignIn, due));
+    }
+
+    [Fact]
+    public void R12AnUnrepresentableRegularDeadlineBlocksEvenAnOtherwiseValidRetry()
+    {
+        var schedule = new DiskJanitorSchedule(true, 480);
+        var start = SignIn.AddDays(1);
+        var due = start.AddMinutes(5);
+        var valid = DiskJanitorCheckState.WithBoundRetry(schedule, SignIn, start, due, "Failed: timeout");
+        Assert.True(valid.IsDue(schedule, SignIn, due));
+        var invalid = valid with { AnchorUtc = DateTime.FromFileTimeUtc(2650467743999999999L) };
+        Assert.Null(invalid.NextCheckUtc(schedule, SignIn));
+        Assert.False(invalid.IsDue(schedule, SignIn, due));
+        Assert.DoesNotContain("Retry about", DashboardSummary.DescribeLastCheck(invalid, schedule, SignIn));
+        Assert.Equal(AutomaticCheckState.Unavailable,
+            DashboardSummary.DescribeAutomaticCheck("System", schedule, SignIn, invalid, true, due).State);
+    }
+
+    [Fact]
     public void R9ExtremeTimestampsHandleOverflowBoundariesSafelyWithoutThrowing()
     {
         const long maxFt = 2650467743999999999L;

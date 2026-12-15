@@ -301,6 +301,29 @@ public sealed record DiskJanitorCheckState(
         return false;
     }
 
+    // JsonDocument defers decoding escaped strings. Validate names and values here,
+    // including unknown fields, so an unpaired surrogate never reaches the UI.
+    private static void ValidateStrings(JsonElement element)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (var property in element.EnumerateObject())
+                {
+                    _ = property.Name;
+                    ValidateStrings(property.Value);
+                }
+                break;
+            case JsonValueKind.Array:
+                foreach (var item in element.EnumerateArray())
+                    ValidateStrings(item);
+                break;
+            case JsonValueKind.String:
+                _ = element.GetString();
+                break;
+        }
+    }
+
     internal static DiskJanitorCheckState ParseStateJson(string json)
     {
         if (string.IsNullOrWhiteSpace(json))
@@ -309,6 +332,8 @@ public sealed record DiskJanitorCheckState(
         {
             using var doc = JsonDocument.Parse(json, StrictJsonOptions);
             var root = doc.RootElement;
+            try { ValidateStrings(root); }
+            catch (InvalidOperationException) { return InvalidState("The saved schedule state contains invalid Unicode."); }
             if (root.ValueKind != JsonValueKind.Object)
                 return InvalidState("The saved schedule state is malformed.");
             if (HasDuplicateProperty(root))
@@ -416,7 +441,7 @@ public sealed record DiskJanitorCheckState(
                 DriveKey: stateDrive,
                 StateDrive: stateDrive);
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or ArgumentException)
         {
             return InvalidState("The saved schedule state is malformed.");
         }
@@ -695,19 +720,13 @@ public sealed record DiskJanitorCheckState(
         return ValidRetryFor(schedule, validSignIn) is { } retry && retry.DueUtc < regular ? retry.DueUtc : regular;
     }
 
-    /// <summary>Mirrors Get-DiskJanitorDispatchReason: regular due, or a valid bound retry has come.</summary>
+    /// <summary>A retry can advance a representable regular deadline. Unavailable timing never grants permission.</summary>
     public bool IsDue(DiskJanitorSchedule schedule, DateTime signInUtc, DateTime nowUtc) => IsDue(schedule, (DateTime?)signInUtc, nowUtc);
 
     public bool IsDue(DiskJanitorSchedule schedule, DateTime? signInUtc, DateTime nowUtc)
     {
-        if (!schedule.Enabled || StateRecordInvalid || signInUtc is not { } rawSignIn ||
-            !TryNormalizeUtc(rawSignIn, out var validSignIn) || !TryNormalizeUtc(nowUtc, out var validNow))
-            return false;
-        if (schedule.IsDue(validSignIn, validNow, TimingAnchorFor(schedule)))
-            return true;
-        if (validNow < validSignIn)
-            return false;
-        return ValidRetryFor(schedule, validSignIn) is { } retry && validNow >= retry.DueUtc;
+        return TryNormalizeUtc(nowUtc, out var validNow) &&
+            NextCheckUtc(schedule, signInUtc) is { } next && validNow >= next;
     }
 
     /// <summary>The recorded outcome name, such as NoAction, Cleaned, Deferred, Partial, Failed, Interrupted or Unknown.</summary>

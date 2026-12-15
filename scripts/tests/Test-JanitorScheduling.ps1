@@ -84,6 +84,36 @@ function New-FakeRegistry([hashtable]$Values) {
     return $registry
 }
 
+# R10 must run first in this fresh powershell.exe, before any versioned JSON is parsed.
+function Test-LegacyFirstPoll {
+    $coldTime = [datetime]::new(2026, 12, 12, 10, 0, 0, [DateTimeKind]::Utc)
+    $coldSign = $coldTime.AddDays(-1)
+    $coldKey = New-FakeRegistry @{
+        SystemSchedule = '1:480'; DataSchedule = '0:480'
+        SystemLastAutomaticCheck = $coldTime.AddMinutes(-480).ToFileTimeUtc()
+        SystemLastAttempt = $coldTime.AddMinutes(-480).ToFileTimeUtc()
+        SystemLastSuccessfulCheck = $coldTime.AddMinutes(-480).ToFileTimeUtc()
+        SystemLastOutcome = 'NoAction'
+    }
+    $calls = [Collections.Generic.List[string]]::new()
+    $worker = { param($d,$result) $calls.Add($d); $result.outcome = 'NoAction' }
+    $coldError = ''
+    try {
+        $coldSnapshot = Get-DiskJanitorStatusSnapshot $coldKey $coldSign $coldTime
+    } catch { $coldError = $_.Exception.Message }
+    Check 'R10 legacy timestamp readable before any JSON' (
+        -not $coldError -and $coldSnapshot.Due -eq 'System' -and $coldKey.Writes.Count -eq 0
+    ) $coldError
+    Check 'R10 launcher precheck finds legacy work' (Test-DiskJanitorAnyPollWork $coldKey $coldTime @('System','Data'))
+    foreach ($poll in 1,2) {
+        $null = Invoke-DiskJanitorDispatch $coldKey { $coldTime } { $coldSign } $worker -Quick -WriteLog {}
+    }
+    Check 'R10 due legacy poll runs once then reads its new record' (
+        ($calls -join ',') -eq 'System' -and $coldKey.Store.ContainsKey('SystemScheduleState')
+    )
+}
+Test-LegacyFirstPoll
+
 $signIn = [datetime]::new(2026, 12, 12, 5, 53, 0, [DateTimeKind]::Utc)
 $extra = 'Volume0123456789abcdef'
 foreach ($systemOn in $false, $true) {
@@ -1244,7 +1274,18 @@ try {
     }.GetNewClosure()) 2>$null
     Check 'R8 control: unmodified valid retry runs once at T+5m' ($r8CtrlRuns.Count -eq 1) "count=$($r8CtrlRuns.Count)"
 
+    $unicodeControl = New-FakeRegistry (Copy-FakeRegistryStore $r8BaseReg)
+    $unicodeControl.Store.SystemScheduleState = $r8ValidJson.Replace('"reasonText":"','"reasonText":"\ud83d\udcc1')
+    $unicodeStatus = Get-DiskJanitorStatusSnapshot $unicodeControl $r7SignIn $r7T.AddMinutes(5)
+    Check 'R11 a valid escaped surrogate pair preserves a due retry' ($unicodeStatus.Due -eq 'System')
+
     $r8Cases = @(
+        @{ Name = 'R11 null in drive'; ExpectPaused = $true; Mutate = { param($J) $J.Replace('System','Syst\u0000em') } },
+        @{ Name = 'R11 null in state'; ExpectPaused = $true; Mutate = { param($J) $J.Replace('Completed','Com\u0000pleted') } },
+        @{ Name = 'R11 null in attempt ID'; ExpectPaused = $false; Mutate = { param($J) $J.Replace('"issuingAttemptId":"','"issuingAttemptId":"\u0000') } },
+        @{ Name = 'R11 null in retry generation'; ExpectPaused = $false; Mutate = { param($J) $J -replace '("retry":\{[^}]*"generation":")', '$1\u0000' } },
+        @{ Name = 'R11 lone surrogate in reason'; ExpectPaused = $true; Mutate = { param($J) $J.Replace('"reasonText":"','"reasonText":"\ud800') } },
+        @{ Name = 'R11 lone surrogate in key'; ExpectPaused = $true; Mutate = { param($J) $J.Replace('"ordinal":1','"\udc00":1,"ordinal":1') } },
         @{ Name = 'duplicate retry ordinal (2 then 1)'; ExpectPaused = $false; Mutate = { param($J) $J -replace '"ordinal":1', '"ordinal":2,"ordinal":1' } },
         @{ Name = 'duplicate retry ordinal (1 then 2)'; ExpectPaused = $false; Mutate = { param($J) $J -replace '"ordinal":1', '"ordinal":1,"ordinal":2' } },
         @{ Name = 'unicode-escaped duplicate retry ordinal'; ExpectPaused = $false; Mutate = { param($J) $J -replace '"ordinal":1', '"\u006frdinal":2,"ordinal":1' } },
@@ -1297,6 +1338,22 @@ try {
 
     # --- R9: Handle timestamps that overflow deadline calculations ---
     $maxFt = 2650467743999999999L
+    # R12: a valid retry cannot override an unrepresentable regular deadline.
+    $badAnchor = $r8ValidJson -replace '"anchorFileTimeUtc":\d+', ('"anchorFileTimeUtc":' + $maxFt)
+    foreach ($fastPoll in $false, $true) {
+        $both = New-FakeRegistry @{ SystemSchedule = '1:480'; SystemScheduleState = $badAnchor; DataSchedule = '1:480' }
+        $pending = Get-DiskJanitorStatusSnapshot $both $r7SignIn $r7T.AddMinutes(5)
+        $r12Calls = [Collections.Generic.List[string]]::new()
+        foreach ($poll in 1,2) {
+            $null = Invoke-DiskJanitorDispatch $both { $r7T.AddMinutes(5) } { $r7SignIn } {
+                param($d,$result) $r12Calls.Add($d); $result.outcome = 'NoAction'
+            } -Quick:$fastPoll -WriteLog {}
+        }
+        Check "R12 invalid anchor blocks retry, peer runs once (quick=$fastPoll)" (
+            $pending.Due -eq 'Data' -and $pending.System.State -eq 'Unavailable' -and
+            ($r12Calls -join ',') -eq 'Data' -and $both.Store.SystemScheduleState.Equals($badAnchor)
+        ) "due=$($pending.Due) calls=$($r12Calls -join ',')"
+    }
     $r9RetryObj = $r8ValidJson | ConvertFrom-Json
     $r9RetryObj.attempt.startedFileTimeUtc = $maxFt
     $r9RetryObj.attempt.completedFileTimeUtc = $maxFt

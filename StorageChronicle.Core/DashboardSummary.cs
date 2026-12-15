@@ -150,15 +150,10 @@ public static class DashboardSummary
             text = FormatTerminalOutcome(histOutcome, detail, state.LastOutcome!, histAttempt);
         }
 
-        DateTime? retryUtc = schedule is not null && signInUtc is not null
-            ? state.ValidRetryFor(schedule, signInUtc)?.DueUtc
-            : state.Retry is { } bound && state.Attempt is { State: "Completed", Outcome: "Failed", RetryEligible: true, CompletedUtc: { } comp } issuing &&
-              comp >= issuing.StartedUtc && issuing.Id == bound.IssuingAttemptId
-                ? bound.DueUtc
-                : null;
-        if (retryUtc is { } retry &&
-            (schedule is null || signInUtc is null || state.NextCheckUtc(schedule, signInUtc) is not { } next || retry <= next))
-            text += $" Retry about {retry.ToLocalTime():t}.";
+        if (schedule is not null && state.Retry is { } retry &&
+            state.NextCheckUtc(schedule, signInUtc) == retry.DueUtc &&
+            state.ValidRetryFor(schedule, signInUtc) is not null)
+            text += $" Retry about {retry.DueUtc.ToLocalTime():t}.";
         return text;
     }
 
