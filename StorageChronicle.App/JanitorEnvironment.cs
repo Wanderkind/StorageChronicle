@@ -142,6 +142,42 @@ internal sealed class JanitorEnvironment
         }
     }
 
+    /// <summary>
+    /// Serializes short per-drive schedule saves, claims and commits across processes without holding
+    /// the long-running cleanup execution mutex or blocking the UI for an active cleanup run.
+    /// </summary>
+    public T WithSettingsLock<T>(Func<T> action)
+    {
+        string mutexName;
+        if (IsSandbox)
+        {
+            byte[] hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(SandboxRoot!.ToUpperInvariant()));
+            mutexName = @"Local\DiskJanitor-Settings-" + Convert.ToHexStringLower(hash)[..16];
+        }
+        else
+        {
+            string sid = WindowsIdentity.GetCurrent().User?.Value
+                ?? throw new InvalidOperationException("Cannot resolve the current Windows user for settings synchronization.");
+            mutexName = @"Global\DiskJanitor-Settings-" + sid;
+        }
+        using var mutex = new Mutex(false, mutexName);
+        bool entered = false;
+        try
+        {
+            try { entered = mutex.WaitOne(TimeSpan.FromSeconds(5)); }
+            catch (AbandonedMutexException) { entered = true; }
+            if (!entered)
+                throw new IOException("Another schedule update is in progress. Try saving again.");
+            return action();
+        }
+        finally
+        {
+            if (entered) mutex.ReleaseMutex();
+        }
+    }
+
+    public void WithSettingsLock(Action action) => WithSettingsLock(() => { action(); return true; });
+
     private JsonObject ReadSandboxValues() =>
         File.Exists(_registryFile) ? JsonNode.Parse(File.ReadAllText(_registryFile!)) as JsonObject ?? [] : [];
 

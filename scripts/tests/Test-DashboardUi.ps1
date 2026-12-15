@@ -100,6 +100,84 @@ try {
     Select-Tab $window 'DiskJanitor'
     Start-Sleep -Seconds 2
     Check 'opening DiskJanitor from the dashboard does not preview' ((FindId $window 'RunButton').Current.IsEnabled -eq $false)
+
+    # T02 UI regression: a previous-session overdue retry must not show as overdue or upcoming retry on
+    # either Dashboard or DiskJanitor NextRunText, and saving a schedule must write version-2 ScheduleState
+    # with a fresh generation while leaving Data untouched.
+    if ($process -and -not $process.HasExited) { $process.CloseMainWindow() | Out-Null; if (-not $process.WaitForExit(5000)) { $process.Kill() } }
+    $process = $null
+    $sandbox2 = & (Join-Path $PSScriptRoot 'New-JanitorSandbox.ps1')
+    try {
+        $regPath = Join-Path $sandbox2 'registry.json'
+        $regData = Get-Content -LiteralPath $regPath -Raw | ConvertFrom-Json
+        $nowUtc = [DateTime]::UtcNow
+        $oldSessionFt = [DateTime]::new(2024, 1, 1, 8, 0, 0, [DateTimeKind]::Utc).ToFileTimeUtc()
+        $anchorFt = $nowUtc.AddMinutes(-10).ToFileTimeUtc()
+        $staleAttemptFt = $nowUtc.AddMinutes(-20).ToFileTimeUtc()
+        $staleRetryFt = $nowUtc.AddMinutes(-5).ToFileTimeUtc()
+        $staleState = [ordered]@{
+            version = 2; scheduleBound = $true; enabled = $true; minutes = 480; generation = 'ui-prev-gen-1'
+            anchorFileTimeUtc = $anchorFt; lastSuccessFileTimeUtc = $null; lastOutcome = 'Failed: transient timeout'
+            attempt = [ordered]@{
+                id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; reason = 'Regular'; startedFileTimeUtc = $staleAttemptFt
+                completedFileTimeUtc = $staleAttemptFt; generation = 'ui-prev-gen-1'; sessionFileTimeUtc = $oldSessionFt
+                state = 'Completed'; retryOrdinal = 0; outcome = 'Failed'; reasonText = 'transient timeout'; retryEligible = $true
+            }
+            retry = [ordered]@{
+                dueFileTimeUtc = $staleRetryFt; ordinal = 1; issuingAttemptId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+                generation = 'ui-prev-gen-1'; sessionFileTimeUtc = $oldSessionFt
+            }
+        }
+        $regMap = [ordered]@{}
+        foreach ($p in $regData.PSObject.Properties) { $regMap[$p.Name] = $p.Value }
+        $regMap['SystemSchedule'] = @{ kind = 'String'; value = '1:480' }
+        $regMap['SystemScheduleState'] = @{ kind = 'String'; value = ($staleState | ConvertTo-Json -Compress -Depth 6) }
+        $regMap['SystemLastAutomaticCheck'] = @{ kind = 'QWord'; value = $anchorFt }
+        $regMap['SystemNextRetry'] = @{ kind = 'QWord'; value = $staleRetryFt }
+        $regMap['SystemRetryCount'] = @{ kind = 'DWord'; value = 1 }
+        [IO.File]::WriteAllText($regPath, ($regMap | ConvertTo-Json -Depth 4))
+
+        $start2 = [Diagnostics.ProcessStartInfo]::new($AppPath)
+        $start2.UseShellExecute = $false
+        $start2.EnvironmentVariables['STORAGECHRONICLE_JANITOR_SANDBOX'] = $sandbox2
+        $start2.EnvironmentVariables['STORAGECHRONICLE_DB'] = Join-Path $sandbox2 'snapshots.db'
+        $process = [Diagnostics.Process]::Start($start2)
+        $watch2 = [Diagnostics.Stopwatch]::StartNew()
+        while ($process.MainWindowHandle -eq [IntPtr]::Zero -and $watch2.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100; $process.Refresh() }
+        $window2 = $A::FromHandle($process.MainWindowHandle)
+        $dash2 = FindId $window2 'DashboardStatusText'
+        $null = Wait-Text $dash2 'Nothing was scanned or cleaned' 30
+        Start-Sleep -Milliseconds 500
+        $dashText2 = Texts $window2
+        Check 'T02 UI: Dashboard ignores previous-session overdue retry (not Overdue and no Retry about)' ($dashText2 -notmatch 'Overdue:' -and $dashText2 -notmatch 'Retry about') $dashText2
+
+        Select-Tab $window2 'DiskJanitor'
+        Start-Sleep -Seconds 2
+        $nextRun = FindId $window2 'NextRunText'
+        Check 'T02 UI: Schedule tab NextRunText ignores previous-session retry and shows ~8 h wait' ($nextRun.Current.Name -match 'Next automatic check: about .*in [78] h' -and $nextRun.Current.Name -notmatch 'due now|due since|Retry about') $nextRun.Current.Name
+
+        # Save a new interval (720 min) from the UI and verify coherent v2 state record + fresh generation.
+        (FindId $window2 'CheckMinutes').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('720')
+        Start-Sleep -Milliseconds 300
+        (FindId $window2 'SaveSchedule').GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+        $null = Wait-Text $nextRun 'in 1[12] h' 15
+        Check 'T02 UI: saving 720 min updates NextRunText to ~12 h wait' ($nextRun.Current.Name -match 'Next automatic check: about .*in 1[12] h') $nextRun.Current.Name
+
+        $savedReg = Get-Content -LiteralPath $regPath -Raw | ConvertFrom-Json
+        $savedState = $savedReg.SystemScheduleState.value | ConvertFrom-Json
+        Check 'T02 UI: saving writes version-2 ScheduleState with rotated generation, clears retry, keeps Data untouched' (
+            $savedReg.SystemSchedule.value -eq '1:720' -and
+            $savedState.version -eq 2 -and $savedState.scheduleBound -eq $true -and
+            $savedState.enabled -eq $true -and $savedState.minutes -eq 720 -and
+            $savedState.generation -cne 'ui-prev-gen-1' -and $null -eq $savedState.retry -and
+            $null -eq $savedReg.PSObject.Properties['SystemNextRetry'] -and
+            $savedReg.DataSchedule.value -eq '0:480'
+        )
+    } finally {
+        if ($process -and -not $process.HasExited) { $process.CloseMainWindow() | Out-Null; if (-not $process.WaitForExit(5000)) { $process.Kill() } }
+        $process = $null
+        if ([IO.Directory]::Exists($sandbox2)) { Remove-Item -LiteralPath $sandbox2 -Recurse -Force -ErrorAction SilentlyContinue }
+    }
 } catch {
     $failures++
     Write-Host "FAIL harness :: $($_.Exception.Message)"

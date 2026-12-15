@@ -10,9 +10,20 @@ namespace StorageChronicle.App;
 /// </summary>
 internal static class WindowsSession
 {
-    private static readonly Lazy<DateTime> SignIn = new(ReadSignInUtc, LazyThreadSafetyMode.ExecutionAndPublication);
+    private static readonly object Gate = new();
+    private static DateTime? _cachedSignInUtc;
 
-    public static DateTime SignInUtc => SignIn.Value;
+    public static DateTime SignInUtc
+    {
+        get
+        {
+            lock (Gate)
+            {
+                _cachedSignInUtc ??= ReadSignInUtc();
+                return _cachedSignInUtc.Value;
+            }
+        }
+    }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct WtsInfo

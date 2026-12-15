@@ -12,9 +12,7 @@ public partial class DiskJanitorScheduleControl : UserControl
     public string Drive { get; set; } = "System";
 
     private DiskJanitorSchedule? _saved;
-    // System and Data use their existing value names; enrolled drives use their profile key.
-    private string ValueName => Drive + "Schedule";
-    private string CheckpointName => Drive + "LastAutomaticCheck";
+    private string? _savedGeneration;
 
     /// <summary>Raised after a schedule is saved, so the next check can be shown at once.</summary>
     public event EventHandler? ScheduleSaved;
@@ -26,12 +24,13 @@ public partial class DiskJanitorScheduleControl : UserControl
     internal void Reload()
     {
         _saved = null;
+        _savedGeneration = null;
         AutomaticChecks.IsEnabled = CheckMinutes.IsEnabled = false;
         try
         {
             EnsureAvailable();
-            try { _saved = ReadSchedule(); }
-            catch (ArgumentException)
+            var driveState = DiskJanitorScheduleStore.ReadDrive(Drive, Janitor.GetValue);
+            if (driveState.Schedule.IsPaused)
             {
                 AutomaticChecks.IsChecked = false;
                 CheckMinutes.Text = DiskJanitorSchedule.Default.Minutes.ToString(CultureInfo.InvariantCulture);
@@ -42,6 +41,8 @@ public partial class DiskJanitorScheduleControl : UserControl
                 return;
             }
 
+            _saved = driveState.Schedule.Schedule;
+            _savedGeneration = driveState.Generation;
             AutomaticChecks.IsChecked = _saved.Enabled;
             CheckMinutes.Text = _saved.Minutes.ToString(CultureInfo.InvariantCulture);
             AutomaticChecks.IsEnabled = CheckMinutes.IsEnabled = true;
@@ -62,13 +63,6 @@ public partial class DiskJanitorScheduleControl : UserControl
             Janitor.GetValue("InstallDirectory") is not string directory ||
             !File.Exists(Path.Combine(directory, "DiskJanitorSchedule.ps1")))
             throw new IOException("Install the matching DiskJanitor engine to manage automatic checks.");
-    }
-
-    // Missing means off; an invalid or unreadable value is paused and shown, never silently replaced.
-    private DiskJanitorSchedule ReadSchedule()
-    {
-        var stored = DiskJanitorSchedule.ReadStored(() => Janitor.GetValue(ValueName));
-        return stored.IsPaused ? throw new ArgumentException(stored.Problem) : stored.Schedule;
     }
 
     private DiskJanitorSchedule? ReadDraft() =>
@@ -100,27 +94,45 @@ public partial class DiskJanitorScheduleControl : UserControl
         try
         {
             EnsureAvailable();
-            DiskJanitorSchedule? actual = null;
-            try { actual = ReadSchedule(); }
-            catch (ArgumentException) when (_saved is null) { }
-            if (actual != _saved)
+            SavedDriveSchedule? saved = null;
+            bool conflict = false;
+            Janitor.WithSettingsLock(() =>
+            {
+                var current = DiskJanitorScheduleStore.ReadDrive(Drive, Janitor.GetValue);
+                bool sameSchedule = !current.Schedule.IsPaused && current.Schedule.Schedule == _saved;
+                bool sameGeneration = string.Equals(current.Generation, _savedGeneration, StringComparison.Ordinal);
+                if (_saved is not null && (!sameSchedule || !sameGeneration))
+                {
+                    conflict = true;
+                    return;
+                }
+                if (_saved is null && !current.Schedule.IsPaused)
+                {
+                    conflict = true;
+                    return;
+                }
+                saved = DiskJanitorScheduleStore.Save(
+                    Drive,
+                    draft,
+                    DateTime.UtcNow,
+                    Janitor.GetValue,
+                    (name, value, kind) => Janitor.SetValue(name, value, Enum.Parse<RegistryValueKind>(kind)),
+                    Janitor.DeleteValue,
+                    expectedGeneration: _saved is null ? null : _savedGeneration);
+            });
+            if (conflict || saved is null)
             {
                 Reload();
                 ScheduleStatus.Text = "The saved schedule changed. The latest settings are shown.";
                 return;
             }
-            // Only this drive's values change; the other drive's schedule and timer are untouched. The anchor
-            // written here times the next check; it is not a successful check. A saved change never inherits a retry.
-            if (draft.Enabled)
-                Janitor.SetValue(CheckpointName, DateTime.UtcNow.ToFileTimeUtc(), RegistryValueKind.QWord);
-            foreach (string name in DiskJanitorCheckState.RetryValueNames(Drive))
-                Janitor.DeleteValue(name);
-            Janitor.SetValue(ValueName, draft.Serialize(), RegistryValueKind.String);
-            _saved = draft;
+            _saved = saved.Schedule;
+            _savedGeneration = saved.Generation;
             UpdateSave();
             ScheduleSaved?.Invoke(this, EventArgs.Empty);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or System.Security.SecurityException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+            or InvalidOperationException or System.Security.SecurityException)
         {
             ScheduleStatus.Text = ex.Message;
         }
@@ -128,29 +140,33 @@ public partial class DiskJanitorScheduleControl : UserControl
 
     /// <summary>
     /// Describes when the scheduled task will next check this drive, from the saved
-    /// schedule, the last automatic check and the Windows sign-in time.
+    /// schedule, the authoritative state record and the Windows sign-in time.
     /// </summary>
     internal string DescribeNextCheck(DateTime nowUtc)
     {
-        DiskJanitorSchedule schedule;
+        StoredDriveSchedule driveState;
         DateTime signIn;
         try
         {
             EnsureAvailable();
-            schedule = ReadSchedule();
+            driveState = DiskJanitorScheduleStore.ReadDrive(Drive, Janitor.GetValue);
+            if (driveState.Schedule.IsPaused)
+                return "Next automatic check: paused, because the saved schedule is invalid.";
             signIn = WindowsSession.SignInUtc;
         }
-        catch (ArgumentException) { return "Next automatic check: paused, because the saved schedule is invalid."; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException
             or InvalidOperationException or System.ComponentModel.Win32Exception)
         {
             return "Next automatic check: unavailable. " + ex.Message;
         }
 
-        var state = DiskJanitorCheckState.Read(Drive, Janitor.GetValue);
-        string lastCheck = DashboardSummary.DescribeLastCheck(state);
-        if (state.NextCheckUtc(schedule, signIn) is not { } next)
+        var schedule = driveState.Schedule.Schedule;
+        var state = driveState.State;
+        string lastCheck = DashboardSummary.DescribeLastCheck(state, schedule, signIn);
+        if (!schedule.Enabled)
             return "Next automatic check: off. Turn on automatic checks to schedule one.";
+        if (state.NextCheckUtc(schedule, signIn) is not { } next)
+            return "Next automatic check: unavailable. The sign-in time is unavailable.";
 
         // The task polls once a minute, so show the minute the check should start in.
         const long minute = TimeSpan.TicksPerMinute;

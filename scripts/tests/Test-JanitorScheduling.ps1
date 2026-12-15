@@ -119,6 +119,7 @@ foreach ($systemOn in $false, $true) {
         if ($dataOn) { $dueCounts['Data'] = 2 }
         $dueCounts[$extra] = 4
         $expectedWrites = foreach ($due in $dueCounts.Keys) {
+            "${due}ScheduleState=$($dueCounts[$due] * 2)"
             foreach ($value in 'LastAttempt', 'LastAttemptId', 'LastAutomaticCheck', 'LastOutcome') { "$due$value=$($dueCounts[$due])" }
         }
         Check "$name writes only each due drive's own checkpoint" ((($writes | Sort-Object) -join ';') -eq (($expectedWrites | Sort-Object) -join ';')) ($writes -join ';')
@@ -336,6 +337,507 @@ try {
     $log = [IO.File]::ReadAllText((Join-Path $logDirectory 'dispatcher.log'))
     Check 'the persisted log redacts the profile path' ($log -match '%USERPROFILE%' -and $log.IndexOf($profileDirectory, [StringComparison]::OrdinalIgnoreCase) -lt 0)
     Check 'the persisted log names the retry' ($log -match 'System: Regular attempt [0-9a-f]{32} Failed: .* Retry at ')
+
+    # Helper: clone a fake registry store by value (for crash-in-callback simulations).
+    function Copy-FakeRegistryStore($Registry) {
+        $copy = @{}
+        foreach ($k in @($Registry.Store.Keys)) { $copy[$k] = $Registry.Store[$k] }
+        return $copy
+    }
+
+    # --- v0.2.2 task 2 (Objective 1): InterruptedRetryCannotReplay ---
+    $t0 = [datetime]::new(2026, 12, 14, 10, 0, 0, [DateTimeKind]::Utc)
+    $signInDayBefore = $t0.AddDays(-1)
+    $reg1 = New-FakeRegistry @{ SystemSchedule = '1:480'; DataSchedule = '0:480' }
+    $null = Invoke-DiskJanitorDispatch $reg1 ({ $t0 }.GetNewClosure()) ({ $signInDayBefore }.GetNewClosure()) {
+        param($Drive, $Result)
+        throw [TimeoutException]::new('transient timeout before deletion (fake)')
+    } 2>$null
+    Check 'InterruptedRetryCannotReplay: initial transient timeout schedules retry at T+5m' ($reg1.Store['SystemNextRetry'] -eq $t0.AddMinutes(5).ToFileTimeUtc()) "$($reg1.Store['SystemNextRetry'])"
+
+    $crashState = @{ Entered = 0; Clone = $null }
+    $null = Invoke-DiskJanitorDispatch $reg1 ({ $t0.AddMinutes(5) }.GetNewClosure()) ({ $signInDayBefore }.GetNewClosure()) ({
+        param($Drive, $Result)
+        $crashState.Entered++
+        $Result['deleted'] = $true
+        $crashState.Clone = Copy-FakeRegistryStore $reg1
+        throw [TimeoutException]::new('later writes discarded by crash simulation')
+    }.GetNewClosure()) 2>$null
+    Check 'InterruptedRetryCannotReplay: retry callback ran at T+5m and captured pre-completion snapshot' ($crashState.Entered -eq 1 -and $null -ne $crashState.Clone)
+
+    # Restore the in-callback clone into a fresh dispatcher (simulating sudden process loss after deletion).
+    $freshReg = New-FakeRegistry $crashState.Clone
+    $afterCrashCalls = [Collections.Generic.List[string]]::new()
+    foreach ($offsetMin in 6, 7, 10, 20, 100, 484) {
+        $pollTime = $t0.AddMinutes($offsetMin)
+        $null = Invoke-DiskJanitorDispatch $freshReg ({ $pollTime }.GetNewClosure()) ({ $signInDayBefore }.GetNewClosure()) ({
+            param($Drive, $Result)
+            $afterCrashCalls.Add($pollTime.ToString('HH:mm'))
+            @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+        }.GetNewClosure()) 2>$null
+    }
+    Check 'InterruptedRetryCannotReplay: zero callbacks at T+6m and repeated polls before regular deadline' ($afterCrashCalls.Count -eq 0) ($afterCrashCalls -join ',')
+    Check 'InterruptedRetryCannotReplay: no pending retry authorization remains' (-not $freshReg.Store.ContainsKey('SystemNextRetry'))
+    Check 'InterruptedRetryCannotReplay: no false success recorded' (-not $freshReg.Store.ContainsKey('SystemLastSuccessfulCheck'))
+    Check 'InterruptedRetryCannotReplay: recovered outcome is Interrupted without inventing removals' ([string]$freshReg.Store['SystemLastOutcome'] -match '^Interrupted:' -and [string]$freshReg.Store['SystemLastOutcome'] -notmatch 'Cleaned|removed \d+') "$($freshReg.Store['SystemLastOutcome'])"
+    $recoveredJson = ConvertFrom-DiskJanitorScheduleStateJson ([string]$freshReg.Store['SystemScheduleState'])
+    Check 'InterruptedRetryCannotReplay: attempt state persisted as Interrupted with retryEligible=false' ($recoveredJson.Valid -and $recoveredJson.Record.attempt.state -ceq 'Interrupted' -and -not $recoveredJson.Record.attempt.retryEligible -and $null -eq $recoveredJson.Record.retry)
+    # At the next valid regular deadline (sign-in was 10:00 yesterday -> slots at 10:00, 18:00; attempt at 10:05 + 480m = 18:05), permit exactly one normal check.
+    $regularTime = $t0.AddMinutes(485)
+    $null = Invoke-DiskJanitorDispatch $freshReg ({ $regularTime }.GetNewClosure()) ({ $signInDayBefore }.GetNewClosure()) ({
+        param($Drive, $Result)
+        $afterCrashCalls.Add($regularTime.ToString('HH:mm'))
+        @{ outcome = 'NoAction'; reason = 'regular ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'InterruptedRetryCannotReplay: permits exactly one normal check at next regular deadline' ($afterCrashCalls.Count -eq 1 -and $afterCrashCalls[0] -eq '18:05') ($afterCrashCalls -join ',')
+
+    # Objective 1 edge cases: claim write failure, 2nd retry crash, commit write failure, concurrent poller lock,
+    # unaffected second drive, coincident regular deadline, and long sleep after interruption.
+    $regClaimFail = New-FakeRegistry @{ SystemSchedule = '1:480'; DataSchedule = '0:480' }
+    $regClaimFail | Add-Member ScriptMethod SetValue {
+        param($name, $value, $kind)
+        if ($name -eq 'SystemScheduleState') { throw [IO.IOException]::new('simulated claim write failure') }
+        $this.Store[$name] = switch ([string]$kind) { 'QWord' { [long]$value } 'DWord' { [int]$value } default { [string]$value } }
+        $this.Writes.Add($name)
+    } -Force
+    $claimFailCalls = @{ Count = 0 }
+    $null = Invoke-DiskJanitorDispatch $regClaimFail ({ $t0 }.GetNewClosure()) ({ $signInDayBefore }.GetNewClosure()) ({
+        param($Drive, $Result) $claimFailCalls.Count++; @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'Objective1: claim write failure aborts before invoking worker' ($claimFailCalls.Count -eq 0) "calls=$($claimFailCalls.Count)"
+
+    # Crash on 2nd retry (ordinal 2, T+20m) after deletion.
+    $regRetry2 = New-FakeRegistry @{ SystemSchedule = '1:480'; DataSchedule = '1:60' }
+    $null = Invoke-DiskJanitorDispatch $regRetry2 ({ $t0 }.GetNewClosure()) ({ $signInDayBefore }.GetNewClosure()) {
+        param($Drive, $Result)
+        if ($Drive -eq 'System') { throw [TimeoutException]::new('transient 1 (fake)') }
+        @{ outcome = 'NoAction'; reason = 'data ok'; deleted = $false }
+    } 2>$null
+    $null = Invoke-DiskJanitorDispatch $regRetry2 ({ $t0.AddMinutes(5) }.GetNewClosure()) ({ $signInDayBefore }.GetNewClosure()) {
+        param($Drive, $Result) throw [TimeoutException]::new('transient 2 (fake)')
+    } 2>$null
+    Check 'Objective1: 2nd retry scheduled at T+20m with ordinal 2' ($regRetry2.Store['SystemNextRetry'] -eq $t0.AddMinutes(20).ToFileTimeUtc() -and $regRetry2.Store['SystemRetryCount'] -eq 2)
+    $crash2 = @{ Clone = $null; Entered = 0 }
+    $null = Invoke-DiskJanitorDispatch $regRetry2 ({ $t0.AddMinutes(20) }.GetNewClosure()) ({ $signInDayBefore }.GetNewClosure()) ({
+        param($Drive, $Result)
+        $crash2.Entered++
+        $Result['deleted'] = $true
+        $crash2.Clone = Copy-FakeRegistryStore $regRetry2
+        throw [TimeoutException]::new('crashed on 2nd retry')
+    }.GetNewClosure()) 2>$null
+    $freshReg2 = New-FakeRegistry $crash2.Clone
+    $calls2 = @{ System = 0; Data = 0 }
+    foreach ($offsetMin in 21, 35, 60, 120, 499) {
+        $pt = $t0.AddMinutes($offsetMin)
+        $null = Invoke-DiskJanitorDispatch $freshReg2 ({ $pt }.GetNewClosure()) ({ $signInDayBefore }.GetNewClosure()) ({
+            param($Drive, $Result) $calls2[$Drive]++; @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+        }.GetNewClosure()) 2>$null
+    }
+    Check 'Objective1: 2nd retry crash never replays early while unaffected Data keeps running' ($calls2.System -eq 0 -and $calls2.Data -ge 2) "System=$($calls2.System) Data=$($calls2.Data)"
+    $null = Invoke-DiskJanitorDispatch $freshReg2 ({ $t0.AddMinutes(500) }.GetNewClosure()) ({ $signInDayBefore }.GetNewClosure()) ({
+        param($Drive, $Result) $calls2[$Drive]++; @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'Objective1: 2nd retry crash permits one normal check at T+500m' ($calls2.System -eq 1) "System=$($calls2.System)"
+
+    # Long sleep after interruption: one check on resume, no catch-up storm.
+    $freshSleep = New-FakeRegistry $crash2.Clone
+    $sleepRuns = [Collections.Generic.List[int]]::new()
+    foreach ($offsetMin in 21, 1500, 1501, 1505) {
+        $pt = $t0.AddMinutes($offsetMin)
+        $m = $offsetMin
+        $null = Invoke-DiskJanitorDispatch $freshSleep ({ $pt }.GetNewClosure()) ({ $signInDayBefore }.GetNewClosure()) ({
+            param($Drive, $Result)
+            if ($Drive -eq 'System') { $sleepRuns.Add($m) }
+            @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+        }.GetNewClosure()) 2>$null
+    }
+    Check 'Objective1: long sleep after interruption runs once on resume without storm' (($sleepRuns -join ',') -eq '1500') ($sleepRuns -join ',')
+
+    # Commit write failure on System does not block Data and leaves System to recover as Interrupted without replaying.
+    $regCommitFail = New-FakeRegistry @{ SystemSchedule = '1:480'; DataSchedule = '1:480' }
+    $commitFailCounter = @{ SysWrites = 0 }
+    $regCommitFail | Add-Member ScriptMethod SetValue {
+        param($name, $value, $kind)
+        if ($name -eq 'SystemScheduleState') {
+            $commitFailCounter.SysWrites++
+            if ($commitFailCounter.SysWrites -eq 2) { throw [IO.IOException]::new('simulated commit write failure') }
+        }
+        $this.Store[$name] = switch ([string]$kind) { 'QWord' { [long]$value } 'DWord' { [int]$value } default { [string]$value } }
+        $this.Writes.Add($name)
+    } -Force
+    $cfRuns = [Collections.Generic.List[string]]::new()
+    $null = Invoke-DiskJanitorDispatch $regCommitFail ({ $t0 }.GetNewClosure()) ({ $signInDayBefore }.GetNewClosure()) ({
+        param($Drive, $Result) $cfRuns.Add($Drive); @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'Objective1: commit write failure on System still runs Data' (($cfRuns -join ',') -eq 'System,Data') ($cfRuns -join ',')
+    $cfRuns.Clear()
+    $null = Invoke-DiskJanitorDispatch $regCommitFail ({ $t0.AddMinutes(2) }.GetNewClosure()) ({ $signInDayBefore }.GetNewClosure()) ({
+        param($Drive, $Result) $cfRuns.Add($Drive); @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'Objective1: commit write failure recovers as Interrupted on next poll without replaying' ($cfRuns.Count -eq 0 -and [string]$regCommitFail.Store['SystemLastOutcome'] -match '^Interrupted:') "$($cfRuns -join ',') $($regCommitFail.Store['SystemLastOutcome'])"
+
+    # Concurrent poller skips when execution lock is already held and never disturbs live InProgress attempt.
+    $regConcurrent = New-FakeRegistry @{ SystemSchedule = '1:480'; DataSchedule = '0:480' }
+    $fakeExecLock = [pscustomobject]@{ Held = $false }
+    $fakeExecLock | Add-Member ScriptMethod TryEnter { if ($this.Held) { return $false }; $this.Held = $true; return $true }
+    $fakeExecLock | Add-Member ScriptMethod Exit { $this.Held = $false }
+    $concurrentCalls = @{ Poller1 = 0; Poller2 = 0 }
+    $null = Invoke-DiskJanitorDispatch $regConcurrent ({ $t0 }.GetNewClosure()) ({ $signInDayBefore }.GetNewClosure()) ({
+        param($Drive, $Result)
+        $concurrentCalls.Poller1++
+        $null = Invoke-DiskJanitorDispatch $regConcurrent ({ $t0.AddSeconds(10) }.GetNewClosure()) ({ $signInDayBefore }.GetNewClosure()) ({
+            param($D2, $R2) $concurrentCalls.Poller2++; @{ outcome = 'NoAction'; reason = 'p2'; deleted = $false }
+        }.GetNewClosure()) -ExecutionLock $fakeExecLock 2>$null
+        @{ outcome = 'NoAction'; reason = 'p1 ok'; deleted = $false }
+    }.GetNewClosure()) -ExecutionLock $fakeExecLock 2>$null
+    Check 'Objective1: concurrent poller skips while execution lock is held and preserves Poller1 completion' ($concurrentCalls.Poller1 -eq 1 -and $concurrentCalls.Poller2 -eq 0 -and [string]$regConcurrent.Store['SystemLastOutcome'] -match '^NoAction: p1 ok') "p1=$($concurrentCalls.Poller1) p2=$($concurrentCalls.Poller2) out=$($regConcurrent.Store['SystemLastOutcome'])"
+
+    # Coincident regular deadline supersedes a pending due retry and runs as Regular.
+    $regCoincide = New-FakeRegistry @{ SystemSchedule = '1:5'; DataSchedule = '0:60' }
+    $null = Invoke-DiskJanitorDispatch $regCoincide ({ $signIn.AddMinutes(5) }.GetNewClosure()) ({ $signIn }.GetNewClosure()) {
+        param($Drive, $Result) throw [TimeoutException]::new('transient (fake)')
+    } 2>$null
+    $coincideRes = Invoke-DiskJanitorDispatch $regCoincide ({ $signIn.AddMinutes(10) }.GetNewClosure()) ({ $signIn }.GetNewClosure()) {
+        param($Drive, $Result) throw [TimeoutException]::new('transient again (fake)')
+    } 2>$null
+    $coincideParsed = ConvertFrom-DiskJanitorScheduleStateJson ([string]$regCoincide.Store['SystemScheduleState'])
+    Check 'Objective1: coincident regular deadline supersedes due retry and resets ordinal' ($coincideParsed.Valid -and $coincideParsed.Record.attempt.reason -ceq 'Regular' -and $coincideParsed.Record.attempt.retryOrdinal -eq 0 -and $coincideParsed.Record.retry.ordinal -eq 1)
+
+    # --- v0.2.2 task 3 (Objective 2): PreviousSessionRetryCannotBypassSignIn ---
+    $sessionA = [datetime]::new(2026, 12, 13, 8, 0, 0, [DateTimeKind]::Utc)
+    $failTimeA = $sessionA.AddMinutes(480) # 16:00
+    $reg2 = New-FakeRegistry @{ SystemSchedule = '1:480'; DataSchedule = '0:480' }
+    $null = Invoke-DiskJanitorDispatch $reg2 ({ $failTimeA }.GetNewClosure()) ({ $sessionA }.GetNewClosure()) {
+        param($Drive, $Result)
+        throw [TimeoutException]::new('transient in session A (fake)')
+    } 2>$null
+    Check 'PreviousSessionRetryCannotBypassSignIn: retry scheduled in session A' ($reg2.Store['SystemNextRetry'] -eq $failTimeA.AddMinutes(5).ToFileTimeUtc())
+
+    $sessionB = [datetime]::new(2026, 12, 14, 9, 0, 0, [DateTimeKind]::Utc)
+    $snapStale = Get-DiskJanitorStatusSnapshot $reg2 $sessionB $sessionB.AddSeconds(30)
+    Check 'PreviousSessionRetryCannotBypassSignIn: status snapshot agrees stale session retry is not due' ($snapStale.Due -eq '' -and -not $snapStale.Unavailable)
+    $sessionBCalls = [Collections.Generic.List[string]]::new()
+    $null = Invoke-DiskJanitorDispatch $reg2 ({ $sessionB.AddSeconds(30) }.GetNewClosure()) ({ $sessionB }.GetNewClosure()) ({
+        param($Drive, $Result)
+        $sessionBCalls.Add('S+30s')
+        @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    $null = Invoke-DiskJanitorDispatch $reg2 ({ $sessionB.AddMinutes(479).AddSeconds(59) }.GetNewClosure()) ({ $sessionB }.GetNewClosure()) ({
+        param($Drive, $Result)
+        $sessionBCalls.Add('S+479m59s')
+        @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'PreviousSessionRetryCannotBypassSignIn: zero dispatches at S+30s and S+479m59s' ($sessionBCalls.Count -eq 0) ($sessionBCalls -join ',')
+    $null = Invoke-DiskJanitorDispatch $reg2 ({ $sessionB.AddMinutes(480) }.GetNewClosure()) ({ $sessionB }.GetNewClosure()) ({
+        param($Drive, $Result)
+        $sessionBCalls.Add('S+480m')
+        @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'PreviousSessionRetryCannotBypassSignIn: first regular attempt runs at S+480m' (($sessionBCalls -join ',') -eq 'S+480m') ($sessionBCalls -join ',')
+
+    # Objective 2 edge cases: future-due previous-session retry, same-session sleep/resume & lock/unlock,
+    # unavailable sign-in evidence, backward clock jump, enrolled drive, unbound legacy NextRetry, 05:53 -> 06:23 -> 06:53.
+    $regFutureStale = New-FakeRegistry @{ SystemSchedule = '1:480'; DataSchedule = '0:480' }
+    $null = Invoke-DiskJanitorDispatch $regFutureStale ({ $failTimeA }.GetNewClosure()) ({ $sessionA }.GetNewClosure()) {
+        param($Drive, $Result) throw [TimeoutException]::new('transient before fast relogin (fake)')
+    } 2>$null
+    # Session B signs in 2 minutes after failure (so Session A's retry due at fail+5m is AFTER Session B sign-in S!).
+    $sessionBQuick = $failTimeA.AddMinutes(2)
+    $quickCalls = [Collections.Generic.List[string]]::new()
+    foreach ($offsetMin in 1, 3, 5, 10, 479) {
+        $pt = $sessionBQuick.AddMinutes($offsetMin)
+        $null = Invoke-DiskJanitorDispatch $regFutureStale ({ $pt }.GetNewClosure()) ({ $sessionBQuick }.GetNewClosure()) ({
+            param($Drive, $Result) $quickCalls.Add("+$offsetMin"); @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+        }.GetNewClosure()) 2>$null
+    }
+    Check 'Objective2: previous-session retry due AFTER new sign-in S is still rejected' ($quickCalls.Count -eq 0) ($quickCalls -join ',')
+    $null = Invoke-DiskJanitorDispatch $regFutureStale ({ $sessionBQuick.AddMinutes(480) }.GetNewClosure()) ({ $sessionBQuick }.GetNewClosure()) ({
+        param($Drive, $Result) $quickCalls.Add('+480'); @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'Objective2: full 480m waits after fast relogin then runs once' (($quickCalls -join ',') -eq '+480') ($quickCalls -join ',')
+
+    # Same-session sleep/resume and lock/unlock preserve a valid retry (status snapshot does not consume it).
+    $regSameSession = New-FakeRegistry @{ SystemSchedule = '1:480'; DataSchedule = '0:480' }
+    $null = Invoke-DiskJanitorDispatch $regSameSession ({ $failTimeA }.GetNewClosure()) ({ $sessionA }.GetNewClosure()) {
+        param($Drive, $Result) throw [TimeoutException]::new('transient same session (fake)')
+    } 2>$null
+    $snapValid = Get-DiskJanitorStatusSnapshot $regSameSession $sessionA $failTimeA.AddMinutes(5)
+    Check 'Objective2: status snapshot reports valid same-session retry due without consuming it' ($snapValid.Due -eq 'System' -and $regSameSession.Store.ContainsKey('SystemNextRetry'))
+    $sameSessionCalls = @{ Count = 0 }
+    # Simulate sleep from +1m to +12m in the SAME sign-in session (signIn stays $sessionA).
+    $null = Invoke-DiskJanitorDispatch $regSameSession ({ $failTimeA.AddMinutes(12) }.GetNewClosure()) ({ $sessionA }.GetNewClosure()) ({
+        param($Drive, $Result) $sameSessionCalls.Count++; @{ outcome = 'NoAction'; reason = 'resumed ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'Objective2: same-session sleep/resume preserves valid retry and runs it once' ($sameSessionCalls.Count -eq 1 -and $regSameSession.Store.ContainsKey('SystemLastSuccessfulCheck')) "count=$($sameSessionCalls.Count)"
+
+    # Unavailable / throwing sign-in evidence never dispatches and never consumes a pending retry.
+    $regUnavail = New-FakeRegistry @{ SystemSchedule = '1:480'; DataSchedule = '0:480' }
+    $null = Invoke-DiskJanitorDispatch $regUnavail ({ $failTimeA }.GetNewClosure()) ({ $sessionA }.GetNewClosure()) {
+        param($Drive, $Result) throw [TimeoutException]::new('transient before unavail signIn (fake)')
+    } 2>$null
+    $unavailCalls = @{ Count = 0 }
+    $null = Invoke-DiskJanitorDispatch $regUnavail ({ $failTimeA.AddMinutes(10) }.GetNewClosure()) { $null } ({
+        param($Drive, $Result) $unavailCalls.Count++; @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    $null = Invoke-DiskJanitorDispatch $regUnavail ({ $failTimeA.AddMinutes(10) }.GetNewClosure()) { throw [InvalidOperationException]::new('no interactive session') } ({
+        param($Drive, $Result) $unavailCalls.Count++; @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    $snapUnavail = Get-DiskJanitorStatusSnapshot $regUnavail $null $failTimeA.AddMinutes(10)
+    Check 'Objective2: unavailable sign-in skips dispatch, keeps retry untouched, and reports Unavailable' ($unavailCalls.Count -eq 0 -and $regUnavail.Store.ContainsKey('SystemNextRetry') -and $snapUnavail.Unavailable -and $snapUnavail.Due -eq '')
+
+    # Backward clock jump before sign-in never dispatches a retry.
+    $backCalls = @{ Count = 0 }
+    $null = Invoke-DiskJanitorDispatch $regUnavail ({ $sessionA.AddMinutes(-5) }.GetNewClosure()) ({ $sessionA }.GetNewClosure()) ({
+        param($Drive, $Result) $backCalls.Count++; @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'Objective2: backward clock jump before sign-in never runs a retry' ($backCalls.Count -eq 0)
+
+    # Enrolled drive session-bound retry is invalidated on new sign-in.
+    $regEnrolledSess = New-FakeRegistry @{ SystemSchedule = '0:480'; DataSchedule = '0:480'; "${extra}Schedule" = '1:480' }
+    $null = Invoke-DiskJanitorDispatch $regEnrolledSess ({ $failTimeA }.GetNewClosure()) ({ $sessionA }.GetNewClosure()) {
+        param($Drive, $Result) throw [TimeoutException]::new('enrolled transient (fake)')
+    } 2>$null
+    $enrCalls = @{ Count = 0 }
+    $null = Invoke-DiskJanitorDispatch $regEnrolledSess ({ $sessionB.AddSeconds(30) }.GetNewClosure()) ({ $sessionB }.GetNewClosure()) ({
+        param($Drive, $Result) $enrCalls.Count++; @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'Objective2: enrolled drive retry from previous session is rejected at S+30s' ($enrCalls.Count -eq 0 -and -not $regEnrolledSess.Store.ContainsKey("${extra}NextRetry"))
+
+    # Unbound legacy NextRetry (pre-v0.2.2) without ScheduleState is rejected and cleared; regular cadence preserved.
+    $regLegacyRetry = New-FakeRegistry @{
+        SystemSchedule = '1:480'; DataSchedule = '0:480'
+        SystemNextRetry = $sessionB.AddSeconds(10).ToFileTimeUtc(); SystemRetryCount = 1
+    }
+    $legacyRetryCalls = @{ Count = 0 }
+    $null = Invoke-DiskJanitorDispatch $regLegacyRetry ({ $sessionB.AddSeconds(30) }.GetNewClosure()) ({ $sessionB }.GetNewClosure()) ({
+        param($Drive, $Result) $legacyRetryCalls.Count++; @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'Objective2: unbound legacy NextRetry is rejected and cleared' ($legacyRetryCalls.Count -eq 0 -and -not $regLegacyRetry.Store.ContainsKey('SystemNextRetry') -and -not $regLegacyRetry.Store.ContainsKey('SystemRetryCount'))
+    $null = Invoke-DiskJanitorDispatch $regLegacyRetry ({ $sessionB.AddMinutes(480) }.GetNewClosure()) ({ $sessionB }.GetNewClosure()) ({
+        param($Drive, $Result) $legacyRetryCalls.Count++; @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'Objective2: legacy regular schedule still fires at S+480m' ($legacyRetryCalls.Count -eq 1)
+
+    # Explicit v2 saved schedule: 05:53 sign-in with 30m -> first regular check 06:23, next 06:53.
+    $reg0553 = New-FakeRegistry @{}
+    $null = Save-DiskJanitorSchedule $reg0553 'System' $true 30 $signIn.AddDays(-1)
+    $null = Save-DiskJanitorSchedule $reg0553 'Data' $false 30 $signIn.AddDays(-1)
+    $runs0553 = [Collections.Generic.List[string]]::new()
+    for ($m = 0; $m -le 70; $m++) {
+        $pt = $signIn.AddMinutes($m)
+        $null = Invoke-DiskJanitorDispatch $reg0553 ({ $pt }.GetNewClosure()) ({ $signIn }.GetNewClosure()) ({
+            param($Drive, $Result) $runs0553.Add($pt.ToString('HH:mm')); @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+        }.GetNewClosure()) -Quick 2>$null
+    }
+    Check 'Objective2: v2 schedule 05:53 sign-in + 30m runs at 06:23 then 06:53' (($runs0553 -join ',') -eq '06:23,06:53') ($runs0553 -join ',')
+
+    # --- v0.2.2 task 4 (Objective 3): ScheduleSaveDuringAttemptInvalidatesRetry ---
+    $tSaveBase = [datetime]::new(2026, 12, 14, 12, 0, 0, [DateTimeKind]::Utc)
+    $signInSave = $tSaveBase.AddDays(-1)
+    $reg3 = New-FakeRegistry @{ SystemSchedule = '1:480'; DataSchedule = '0:480' }
+    $clock3 = [pscustomobject]@{ Now = $tSaveBase }
+    $null = Invoke-DiskJanitorDispatch $reg3 ({ $clock3.Now }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) ({
+        param($Drive, $Result)
+        $clock3.Now = $tSaveBase.AddSeconds(30)
+        $null = Save-DiskJanitorSchedule $reg3 'System' $true 720 $clock3.Now
+        $clock3.Now = $tSaveBase.AddSeconds(40)
+        throw [TimeoutException]::new('transient failure after schedule changed (fake)')
+    }.GetNewClosure()) 2>$null
+    Check 'ScheduleSaveDuringAttemptInvalidatesRetry: no retry scheduled for T+5m' (-not $reg3.Store.ContainsKey('SystemNextRetry')) "$($reg3.Store['SystemNextRetry'])"
+    $saveCalls = [Collections.Generic.List[string]]::new()
+    foreach ($offsetMin in 5, 20, 480, 719) {
+        $pTime = $tSaveBase.AddMinutes($offsetMin)
+        $null = Invoke-DiskJanitorDispatch $reg3 ({ $pTime }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) ({
+            param($Drive, $Result)
+            $saveCalls.Add("+$offsetMin")
+            @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+        }.GetNewClosure()) 2>$null
+    }
+    Check 'ScheduleSaveDuringAttemptInvalidatesRetry: zero callbacks before full 720m from save' ($saveCalls.Count -eq 0) ($saveCalls -join ',')
+    $due720 = $tSaveBase.AddSeconds(30).AddMinutes(720)
+    $null = Invoke-DiskJanitorDispatch $reg3 ({ $due720 }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) ({
+        param($Drive, $Result)
+        $saveCalls.Add('+720m30s')
+        @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'ScheduleSaveDuringAttemptInvalidatesRetry: runs once at full 720m after save' (($saveCalls -join ',') -eq '+720m30s') ($saveCalls -join ',')
+
+    # Objective 3 edge cases:
+    # 1. Shortening interval (720 -> 30) during active attempt.
+    $regShort = New-FakeRegistry @{ SystemSchedule = '1:720'; DataSchedule = '0:480' }
+    $null = Invoke-DiskJanitorDispatch $regShort ({ $tSaveBase }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) ({
+        param($Drive, $Result)
+        $null = Save-DiskJanitorSchedule $regShort 'System' $true 30 $tSaveBase.AddSeconds(30)
+        throw [TimeoutException]::new('stale transient on shorten (fake)')
+    }.GetNewClosure()) 2>$null
+    $shortCalls = [Collections.Generic.List[string]]::new()
+    foreach ($offsetMin in 5, 20, 29) {
+        $pt = $tSaveBase.AddMinutes($offsetMin)
+        $null = Invoke-DiskJanitorDispatch $regShort ({ $pt }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) ({
+            param($Drive, $Result) $shortCalls.Add("+$offsetMin"); @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+        }.GetNewClosure()) 2>$null
+    }
+    $null = Invoke-DiskJanitorDispatch $regShort ({ $tSaveBase.AddSeconds(30).AddMinutes(30) }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) ({
+        param($Drive, $Result) $shortCalls.Add('+30m30s'); @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'Objective3: shortening 720->30 during attempt suppresses stale +5m retry and runs at save+30m' (($shortCalls -join ',') -eq '+30m30s' -and -not $regShort.Store.ContainsKey('SystemNextRetry')) ($shortCalls -join ',')
+
+    # 2. Disable then re-enable with identical values (1:480 -> 0:480 -> 1:480) during attempt.
+    $regToggle = New-FakeRegistry @{}
+    $gInit = (Save-DiskJanitorSchedule $regToggle 'System' $true 480 $tSaveBase.AddHours(-10)).Generation
+    $null = Save-DiskJanitorSchedule $regToggle 'Data' $false 480 $tSaveBase.AddHours(-10)
+    $toggleGens = @{ Off = $null; On = $null }
+    $toggleRes = Invoke-DiskJanitorDispatch $regToggle ({ $tSaveBase }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) ({
+        param($Drive, $Result)
+        $toggleGens.Off = (Save-DiskJanitorSchedule $regToggle 'System' $false 480 $tSaveBase.AddSeconds(10)).Generation
+        $toggleGens.On = (Save-DiskJanitorSchedule $regToggle 'System' $true 480 $tSaveBase.AddSeconds(20)).Generation
+        throw [TimeoutException]::new('stale after disable/re-enable (fake)')
+    }.GetNewClosure()) 2>$null
+    Check 'Objective3: disable then re-enable with identical values rotates generation and rejects stale worker' ($gInit -cne $toggleGens.Off -and $toggleGens.Off -cne $toggleGens.On -and $toggleRes[0].Stale -and -not $regToggle.Store.ContainsKey('SystemNextRetry'))
+
+    # 3. Identical-value re-save (1:480 -> 1:480) rotates generation and clears existing retry.
+    $regIdent = New-FakeRegistry @{}
+    $gA = (Save-DiskJanitorSchedule $regIdent 'System' $true 480 $tSaveBase.AddHours(-10)).Generation
+    $null = Invoke-DiskJanitorDispatch $regIdent ({ $tSaveBase }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) {
+        param($Drive, $Result) throw [TimeoutException]::new('transient before identical save (fake)')
+    } 2>$null
+    Check 'Objective3: retry exists before identical re-save' ($regIdent.Store.ContainsKey('SystemNextRetry'))
+    $gB = (Save-DiskJanitorSchedule $regIdent 'System' $true 480 $tSaveBase.AddMinutes(1)).Generation
+    Check 'Objective3: identical re-save rotates generation and clears pending retry' ($gA -cne $gB -and -not $regIdent.Store.ContainsKey('SystemNextRetry'))
+
+    # 4. Stale worker outcomes across every terminal branch never overwrite newer schedule, anchor, outcome or success.
+    $staleBranches = @(
+        @{ Name = 'NoAction'; Fn = { param($D, $R) @{ outcome = 'NoAction'; reason = 'stale noaction'; deleted = $false } } },
+        @{ Name = 'Cleaned'; Fn = { param($D, $R) @{ outcome = 'Cleaned'; reason = 'stale cleaned'; deleted = $true } } },
+        @{ Name = 'Deferred'; Fn = { param($D, $R) @{ outcome = 'Deferred'; reason = 'stale deferred'; deleted = $false } } },
+        @{ Name = 'Transient'; Fn = { param($D, $R) throw [IO.IOException]::new('stale transient') } },
+        @{ Name = 'Permanent'; Fn = { param($D, $R) throw [UnauthorizedAccessException]::new('stale denied') } },
+        @{ Name = 'Partial'; Fn = { param($D, $R) @{ outcome = 'Partial'; reason = 'stale partial'; deleted = $true } } }
+    )
+    foreach ($branch in $staleBranches) {
+        $regBr = New-FakeRegistry @{}
+        $null = Save-DiskJanitorSchedule $regBr 'System' $true 480 $tSaveBase.AddHours(-10)
+        $regBr.Store['SystemLastOutcome'] = 'NoAction: prior outcome'
+        $savedNew = @{ Gen = $null; Anchor = $tSaveBase.AddSeconds(15) }
+        $brLogs = [Collections.Generic.List[string]]::new()
+        $brRes = Invoke-DiskJanitorDispatch $regBr ({ $tSaveBase }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) ({
+            param($Drive, $Result)
+            $savedNew.Gen = (Save-DiskJanitorSchedule $regBr 'System' $true 720 $savedNew.Anchor).Generation
+            & $branch.Fn $Drive $Result
+        }.GetNewClosure()) -WriteLog ({ param($L) $brLogs.Add($L) }.GetNewClosure()) 2>$null
+        $afterBr = Read-DiskJanitorSchedule $regBr 'System'
+        $logText = $brLogs -join "`n"
+        Check "Objective3: stale $($branch.Name) leaves newer schedule/anchor/outcome/success intact and logs generation" (
+            $brRes[0].Stale -and $afterBr.Generation -ceq $savedNew.Gen -and $afterBr.Minutes -eq 720 -and
+            $afterBr.ScheduleState.anchorFileTimeUtc -eq $savedNew.Anchor.ToFileTimeUtc() -and
+            -not $regBr.Store.ContainsKey('SystemLastSuccessfulCheck') -and
+            -not $regBr.Store.ContainsKey('SystemNextRetry') -and
+            ($logText -match 'stale Regular attempt [0-9a-f]{32} \(generation [0-9a-f]{32}\)')
+        ) "stale=$($brRes[0].Stale) gen=$($afterBr.Generation) log=$logText"
+    }
+
+    # 5. Abandoned InProgress recovery from an older generation does not overwrite newer schedule/anchor/outcome.
+    $regAbandOld = New-FakeRegistry @{}
+    $null = Save-DiskJanitorSchedule $regAbandOld 'System' $true 480 $tSaveBase.AddHours(-10)
+    $abandSnap = @{ Clone = $null; NewAnchor = $tSaveBase.AddSeconds(25); NewGen = $null }
+    $null = Invoke-DiskJanitorDispatch $regAbandOld ({ $tSaveBase }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) ({
+        param($Drive, $Result)
+        $abandSnap.NewGen = (Save-DiskJanitorSchedule $regAbandOld 'System' $true 720 $abandSnap.NewAnchor).Generation
+        $abandSnap.Clone = Copy-FakeRegistryStore $regAbandOld
+        throw [TimeoutException]::new('worker crashed after G2 saved')
+    }.GetNewClosure()) 2>$null
+    $regAbandRestored = New-FakeRegistry $abandSnap.Clone
+    $null = Invoke-DiskJanitorDispatch $regAbandRestored ({ $tSaveBase.AddMinutes(2) }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) {
+        param($Drive, $Result) @{ outcome = 'NoAction'; reason = 'should not run'; deleted = $false }
+    } 2>$null
+    $abandAfter = Read-DiskJanitorSchedule $regAbandRestored 'System'
+    Check 'Objective3: abandoned old-generation InProgress never overwrites newer generation anchor or outcome' (
+        $abandAfter.Generation -ceq $abandSnap.NewGen -and
+        $abandAfter.ScheduleState.anchorFileTimeUtc -eq $abandSnap.NewAnchor.ToFileTimeUtc() -and
+        -not $regAbandRestored.Store.ContainsKey('SystemLastOutcome')
+    )
+
+    # 6. Concurrent app instances: ExpectedGeneration conflict rejects stale save without overwriting newer save.
+    $regConcSave = New-FakeRegistry @{}
+    $g1 = (Save-DiskJanitorSchedule $regConcSave 'System' $true 60 $tSaveBase).Generation
+    $g2 = (Save-DiskJanitorSchedule $regConcSave 'System' $true 120 $tSaveBase.AddSeconds(5) -ExpectedGeneration $g1).Generation
+    $conflictThrew = $false
+    try {
+        $null = Save-DiskJanitorSchedule $regConcSave 'System' $false 30 $tSaveBase.AddSeconds(10) -ExpectedGeneration $g1
+    } catch [InvalidOperationException] {
+        $conflictThrew = $true
+    }
+    $concAfter = Read-DiskJanitorSchedule $regConcSave 'System'
+    Check 'Objective3: concurrent app save with stale ExpectedGeneration fails without overwriting newer save' ($conflictThrew -and $concAfter.Generation -ceq $g2 -and $concAfter.Enabled -and $concAfter.Minutes -eq 120)
+
+    # 7. Saving Data during System attempt does not invalidate System.
+    $regTwoDrives = New-FakeRegistry @{}
+    $sysG = (Save-DiskJanitorSchedule $regTwoDrives 'System' $true 480 $tSaveBase.AddHours(-10)).Generation
+    $dataG = (Save-DiskJanitorSchedule $regTwoDrives 'Data' $true 60 $tSaveBase.AddMinutes(-10)).Generation
+    $twoRes = Invoke-DiskJanitorDispatch $regTwoDrives ({ $tSaveBase }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) ({
+        param($Drive, $Result)
+        $null = Save-DiskJanitorSchedule $regTwoDrives 'Data' $true 120 $tSaveBase.AddSeconds(10)
+        throw [TimeoutException]::new('system transient while data saved (fake)')
+    }.GetNewClosure()) 2>$null
+    Check 'Objective3: saving Data does not invalidate System attempt or its bounded retry' (-not $twoRes[0].Stale -and $regTwoDrives.Store['SystemNextRetry'] -eq $tSaveBase.AddMinutes(5).ToFileTimeUtc() -and (Read-DiskJanitorSchedule $regTwoDrives 'Data').Generation -cne $dataG -and (Read-DiskJanitorSchedule $regTwoDrives 'System').Generation -ceq $sysG)
+
+    # 8. Torn / inconsistent Schedule vs ScheduleState pauses drive and grants zero permission; explicit save recovers.
+    $regTornEnable = New-FakeRegistry @{ SystemSchedule = '0:480'; DataSchedule = '0:480' }
+    $tornStateJson = ConvertTo-DiskJanitorScheduleStateJson ([ordered]@{
+        version = 2; scheduleBound = $true; enabled = $true; minutes = 480; generation = 'torn1'
+        anchorFileTimeUtc = $tSaveBase.AddHours(-10).ToFileTimeUtc(); lastSuccessFileTimeUtc = $null; lastOutcome = $null; attempt = $null; retry = $null
+    })
+    $regTornEnable.Store['SystemScheduleState'] = $tornStateJson
+    $tornRead1 = Read-DiskJanitorSchedule $regTornEnable 'System' 3>$null
+    $tornCalls = @{ Count = 0 }
+    $null = Invoke-DiskJanitorDispatch $regTornEnable ({ $tSaveBase }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) ({
+        param($Drive, $Result) $tornCalls.Count++; @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 3>$null
+    Check 'Objective3: torn enable (Schedule=0:480 vs State=enabled) pauses drive and grants zero permission' ($tornRead1.State -eq 'Paused' -and -not $tornRead1.Enabled -and $tornCalls.Count -eq 0)
+
+    $regTornDisable = New-FakeRegistry @{ SystemSchedule = '1:480'; DataSchedule = '0:480' }
+    $regTornDisable.Store['SystemScheduleState'] = (ConvertTo-DiskJanitorScheduleStateJson ([ordered]@{
+        version = 2; scheduleBound = $true; enabled = $false; minutes = 480; generation = 'torn2'
+        anchorFileTimeUtc = $null; lastSuccessFileTimeUtc = $null; lastOutcome = $null; attempt = $null; retry = $null
+    }))
+    $tornRead2 = Read-DiskJanitorSchedule $regTornDisable 'System' 3>$null
+    $null = Invoke-DiskJanitorDispatch $regTornDisable ({ $tSaveBase }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) ({
+        param($Drive, $Result) $tornCalls.Count++; @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 3>$null
+    Check 'Objective3: torn disable (Schedule=1:480 vs State=disabled) pauses drive and grants zero permission' ($tornRead2.State -eq 'Paused' -and -not $tornRead2.Enabled -and $tornCalls.Count -eq 0)
+
+    $regCorruptState = New-FakeRegistry @{ SystemSchedule = '1:480'; SystemScheduleState = '{not-json' }
+    $corruptRead = Read-DiskJanitorSchedule $regCorruptState 'System' 3>$null
+    $null = Invoke-DiskJanitorDispatch $regCorruptState ({ $tSaveBase }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) ({
+        param($Drive, $Result) $tornCalls.Count++; @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 3>$null
+    Check 'Objective3: corrupted ScheduleState JSON pauses drive and grants zero permission' ($corruptRead.State -eq 'Paused' -and -not $corruptRead.Enabled -and $tornCalls.Count -eq 0)
+    $recoveredSave = Save-DiskJanitorSchedule $regCorruptState 'System' $true 60 $tSaveBase 3>$null
+    $afterRecover = Read-DiskJanitorSchedule $regCorruptState 'System'
+    Check 'Objective3: explicit save cleanly recovers a corrupted ScheduleState' ($afterRecover.State -eq 'On' -and $afterRecover.Minutes -eq 60 -and $afterRecover.Generation -ceq $recoveredSave.Generation)
+
+    # 9. Short settings lock is held during claim and commit, and RELEASED during worker execution so UI saves never block.
+    $lockEvents = [Collections.Generic.List[string]]::new()
+    $settingsLockObj = [pscustomobject]@{ Depth = 0; Events = $lockEvents }
+    $settingsLockObj | Add-Member ScriptMethod Enter { if ($this.Depth -ne 0) { throw 're-entrant lock' }; $this.Depth++; $this.Events.Add('Enter') }
+    $settingsLockObj | Add-Member ScriptMethod Exit { if ($this.Depth -ne 1) { throw 'unbalanced unlock' }; $this.Depth--; $this.Events.Add('Exit') }
+    $regLockTest = New-FakeRegistry @{}
+    $null = Save-DiskJanitorSchedule $regLockTest 'System' $true 480 $tSaveBase.AddHours(-10) -SettingsLock $settingsLockObj
+    $null = Save-DiskJanitorSchedule $regLockTest 'Data' $false 480 $tSaveBase.AddHours(-10) -SettingsLock $settingsLockObj
+    $lockEvents.Clear()
+    $lockDuringWorker = @{ Depth = -1; SavedOk = $false }
+    $null = Invoke-DiskJanitorDispatch $regLockTest ({ $tSaveBase }.GetNewClosure()) ({ $signInSave }.GetNewClosure()) ({
+        param($Drive, $Result)
+        $lockDuringWorker.Depth = $settingsLockObj.Depth
+        # Saving under the same settings lock while the worker runs must succeed without blocking or deadlocking.
+        $null = Save-DiskJanitorSchedule $regLockTest 'System' $true 720 $tSaveBase.AddSeconds(15) -SettingsLock $settingsLockObj
+        $lockDuringWorker.SavedOk = $true
+        throw [TimeoutException]::new('transient after unlocked save')
+    }.GetNewClosure()) -SettingsLock $settingsLockObj 2>$null
+    Check 'Objective3: settings lock is released during worker so concurrent UI save never blocks and stale commit is rejected' (
+        $lockDuringWorker.Depth -eq 0 -and $lockDuringWorker.SavedOk -and $settingsLockObj.Depth -eq 0 -and
+        -not $regLockTest.Store.ContainsKey('SystemNextRetry') -and (Read-DiskJanitorSchedule $regLockTest 'System').Minutes -eq 720
+    ) "depth=$($lockDuringWorker.Depth) saved=$($lockDuringWorker.SavedOk)"
 } finally { Remove-Item -LiteralPath $logDirectory -Recurse -Force -ErrorAction SilentlyContinue }
 
 Remove-Item -LiteralPath $output -Force -ErrorAction SilentlyContinue

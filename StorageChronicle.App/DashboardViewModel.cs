@@ -85,10 +85,9 @@ internal static class DashboardData
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { lastRun = "History unavailable: " + ex.Message; }
 
-        var stored = DiskJanitorSchedule.ReadStored(() => janitor.GetValue(profile.ScheduleValue));
-        var checkState = DiskJanitorCheckState.Empty;
-        try { checkState = DiskJanitorCheckState.Read(profile.Key, janitor.GetValue); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
+        var driveSchedule = DiskJanitorScheduleStore.ReadDrive(profile.Key, janitor.GetValue);
+        var stored = driveSchedule.Schedule;
+        var checkState = driveSchedule.State;
         DateTime? signIn = null;
         try { signIn = WindowsSession.SignInUtc; } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
         bool installed = janitor.GetValue("ScheduleVersion") is 1;
