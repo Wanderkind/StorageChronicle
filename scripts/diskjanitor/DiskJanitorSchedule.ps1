@@ -40,16 +40,25 @@ function Get-CooldownReason([string]$LastRun, [DateTimeOffset]$Now, [long]$Avail
 }
 
 function Test-DiskJanitorInterval([datetime]$Now, $Schedule, $Last) {
-    $Schedule.Enabled -and ($null -eq $Last -or ($Now - $Last).TotalSeconds -ge ($Schedule.Minutes * 60 - 5))
+    if (-not $Schedule -or -not $Schedule.Enabled) { return $false }
+    if ($null -eq $Last) { return $true }
+    $minTicks = ([long]$Schedule.Minutes * 60L - 5L) * [TimeSpan]::TicksPerSecond
+    return (($Now.Ticks - $Last.Ticks) -ge $minTicks)
 }
 
 function Test-DiskJanitorDue([datetime]$SignIn, [datetime]$Now, $Schedule, $Last) {
     # A delayed check must not cause another run moments later at the next sign-in slot.
+    # Uses exact tick arithmetic so extreme timestamps near DateTime.MaxValue never overflow.
     if (-not (Test-DiskJanitorInterval $Now $Schedule $Last)) { return $false }
-    $slot = [Math]::Floor(($Now - $SignIn).TotalMinutes / $Schedule.Minutes)
-    if ($slot -lt 1) { return $false }
-    if ($null -eq $Last -or $Last -lt $SignIn) { return $true }
-    $Last -lt $SignIn.AddMinutes($slot * $Schedule.Minutes)
+    $intervalTicks = [long]$Schedule.Minutes * [TimeSpan]::TicksPerMinute
+    if ($SignIn.Ticks -gt ([datetime]::MaxValue.Ticks - $intervalTicks)) { return $false }
+    $elapsedTicks = $Now.Ticks - $SignIn.Ticks
+    if ($elapsedTicks -lt $intervalTicks) { return $false }
+    if ($null -eq $Last -or $Last.Ticks -lt $SignIn.Ticks) { return $true }
+    [long]$rem = 0
+    $slot = [Math]::DivRem([long]$elapsedTicks, [long]$intervalTicks, [ref]$rem)
+    $boundaryTicks = $SignIn.Ticks + ($slot * $intervalTicks)
+    return ($Last.Ticks -lt $boundaryTicks)
 }
 
 # System and Data, then every enrolled drive with a schedule value, in a stable order.
@@ -103,8 +112,243 @@ function ConvertTo-ValidUtcDateTime($Value) {
     return $null
 }
 
+function Add-DiskJanitorSpanSafe([datetime]$Utc, [TimeSpan]$Span) {
+    $delta = $Span.Ticks
+    if ($delta -gt 0 -and $Utc.Ticks -gt ([datetime]::MaxValue.Ticks - $delta)) { return $null }
+    if ($delta -lt 0 -and $Utc.Ticks -lt ([datetime]::MinValue.Ticks - $delta)) { return $null }
+    return (ConvertTo-ValidUtcDateTime ([datetime]::new($Utc.Ticks + $delta, [DateTimeKind]::Utc)))
+}
+
+function Add-DiskJanitorMinutesSafe([datetime]$Utc, [int]$Minutes) {
+    return (Add-DiskJanitorSpanSafe $Utc ([TimeSpan]::FromMinutes($Minutes)))
+}
+
+function Ensure-DiskJanitorStrictJson {
+    if ('DiskJanitor.StrictJson' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
+
+namespace DiskJanitor
+{
+    public sealed class StrictJsonObject
+    {
+        public Dictionary<string, object> Properties { get; private set; }
+        public bool HasDuplicateKey { get; set; }
+        public StrictJsonObject() { Properties = new Dictionary<string, object>(StringComparer.Ordinal); }
+    }
+
+    public sealed class StrictJsonArray
+    {
+        public List<object> Items { get; private set; }
+        public StrictJsonArray() { Items = new List<object>(); }
+    }
+
+    public sealed class StrictJson
+    {
+        private readonly string _text;
+        private int _pos;
+
+        private StrictJson(string text) { _text = text; _pos = 0; }
+
+        public static object Parse(string text)
+        {
+            if (text == null) throw new FormatException("JSON is null.");
+            var parser = new StrictJson(text);
+            parser.SkipWhitespace();
+            object value = parser.ReadValue(0);
+            parser.SkipWhitespace();
+            if (parser._pos != parser._text.Length)
+                throw new FormatException("Unexpected trailing characters in JSON.");
+            return value;
+        }
+
+        private void SkipWhitespace()
+        {
+            while (_pos < _text.Length)
+            {
+                char c = _text[_pos];
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') _pos++;
+                else break;
+            }
+        }
+
+        private object ReadValue(int depth)
+        {
+            if (depth > 32) throw new FormatException("JSON nesting too deep.");
+            if (_pos >= _text.Length) throw new FormatException("Unexpected end of JSON.");
+            char c = _text[_pos];
+            switch (c)
+            {
+                case '{': return ReadObject(depth + 1);
+                case '[': return ReadArray(depth + 1);
+                case '"': return ReadString();
+                case 't': ExpectLiteral("true"); return true;
+                case 'f': ExpectLiteral("false"); return false;
+                case 'n': ExpectLiteral("null"); return null;
+                default:
+                    if (c == '-' || (c >= '0' && c <= '9')) return ReadNumber();
+                    throw new FormatException("Unexpected token in JSON.");
+            }
+        }
+
+        private StrictJsonObject ReadObject(int depth)
+        {
+            _pos++; // '{'
+            var obj = new StrictJsonObject();
+            SkipWhitespace();
+            if (_pos < _text.Length && _text[_pos] == '}') { _pos++; return obj; }
+            while (true)
+            {
+                SkipWhitespace();
+                if (_pos >= _text.Length || _text[_pos] != '"')
+                    throw new FormatException("Expected double-quoted property name.");
+                string key = ReadString();
+                SkipWhitespace();
+                if (_pos >= _text.Length || _text[_pos] != ':')
+                    throw new FormatException("Expected ':' after property name.");
+                _pos++;
+                SkipWhitespace();
+                object val = ReadValue(depth);
+                if (obj.Properties.ContainsKey(key))
+                    obj.HasDuplicateKey = true;
+                obj.Properties[key] = val;
+                SkipWhitespace();
+                if (_pos >= _text.Length) throw new FormatException("Unterminated JSON object.");
+                if (_text[_pos] == ',') { _pos++; continue; }
+                if (_text[_pos] == '}') { _pos++; return obj; }
+                throw new FormatException("Expected ',' or '}' in JSON object.");
+            }
+        }
+
+        private StrictJsonArray ReadArray(int depth)
+        {
+            _pos++; // '['
+            var arr = new StrictJsonArray();
+            SkipWhitespace();
+            if (_pos < _text.Length && _text[_pos] == ']') { _pos++; return arr; }
+            while (true)
+            {
+                SkipWhitespace();
+                arr.Items.Add(ReadValue(depth));
+                SkipWhitespace();
+                if (_pos >= _text.Length) throw new FormatException("Unterminated JSON array.");
+                if (_text[_pos] == ',') { _pos++; continue; }
+                if (_text[_pos] == ']') { _pos++; return arr; }
+                throw new FormatException("Expected ',' or ']' in JSON array.");
+            }
+        }
+
+        private string ReadString()
+        {
+            _pos++; // '"'
+            var sb = new StringBuilder();
+            while (_pos < _text.Length)
+            {
+                char c = _text[_pos++];
+                if (c == '"') return sb.ToString();
+                if (c < 0x20) throw new FormatException("Unescaped control character in JSON string.");
+                if (c == '\\')
+                {
+                    if (_pos >= _text.Length) throw new FormatException("Unterminated escape sequence.");
+                    char esc = _text[_pos++];
+                    switch (esc)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case '/': sb.Append('/'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'u':
+                            if (_pos + 4 > _text.Length) throw new FormatException("Incomplete unicode escape.");
+                            string hex = _text.Substring(_pos, 4);
+                            for (int i = 0; i < 4; i++)
+                            {
+                                char h = hex[i];
+                                bool ok = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
+                                if (!ok) throw new FormatException("Invalid unicode escape.");
+                            }
+                            _pos += 4;
+                            sb.Append((char)Convert.ToUInt16(hex, 16));
+                            break;
+                        default:
+                            throw new FormatException("Invalid escape character.");
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            throw new FormatException("Unterminated JSON string.");
+        }
+
+        private object ReadNumber()
+        {
+            int start = _pos;
+            bool isFloat = false;
+            if (_text[_pos] == '-') _pos++;
+            if (_pos >= _text.Length) throw new FormatException("Invalid number.");
+            if (_text[_pos] == '0')
+            {
+                _pos++;
+                if (_pos < _text.Length && _text[_pos] >= '0' && _text[_pos] <= '9')
+                    throw new FormatException("Leading zeros are not allowed in JSON numbers.");
+            }
+            else if (_text[_pos] >= '1' && _text[_pos] <= '9')
+            {
+                while (_pos < _text.Length && _text[_pos] >= '0' && _text[_pos] <= '9') _pos++;
+            }
+            else throw new FormatException("Invalid number.");
+
+            if (_pos < _text.Length && _text[_pos] == '.')
+            {
+                isFloat = true;
+                _pos++;
+                if (_pos >= _text.Length || _text[_pos] < '0' || _text[_pos] > '9')
+                    throw new FormatException("Invalid fraction in number.");
+                while (_pos < _text.Length && _text[_pos] >= '0' && _text[_pos] <= '9') _pos++;
+            }
+            if (_pos < _text.Length && (_text[_pos] == 'e' || _text[_pos] == 'E'))
+            {
+                isFloat = true;
+                _pos++;
+                if (_pos < _text.Length && (_text[_pos] == '+' || _text[_pos] == '-')) _pos++;
+                if (_pos >= _text.Length || _text[_pos] < '0' || _text[_pos] > '9')
+                    throw new FormatException("Invalid exponent in number.");
+                while (_pos < _text.Length && _text[_pos] >= '0' && _text[_pos] <= '9') _pos++;
+            }
+            string raw = _text.Substring(start, _pos - start);
+            if (!isFloat)
+            {
+                long l;
+                if (long.TryParse(raw, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out l))
+                    return l;
+            }
+            double d;
+            if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out d) && !double.IsNaN(d) && !double.IsInfinity(d))
+                return d;
+            throw new FormatException("Number out of range.");
+        }
+
+        private void ExpectLiteral(string literal)
+        {
+            if (_pos + literal.Length > _text.Length || string.CompareOrdinal(_text, _pos, literal, 0, literal.Length) != 0)
+                throw new FormatException("Invalid JSON literal.");
+            _pos += literal.Length;
+        }
+    }
+}
+'@
+}
+
 function ConvertTo-StrictFileTime($Value) {
-    if ($null -eq $Value -or $Value -is [bool] -or $Value -is [array]) { return $null }
+    if ($null -eq $Value -or $Value -is [bool] -or $Value -is [array] -or $Value -is [DiskJanitor.StrictJsonArray]) { return $null }
     if ($Value -is [long] -or $Value -is [int]) {
         $ft = [long]$Value
         if ($ft -gt 0 -and $ft -le $DiskJanitorMaxFileTimeUtc) { return $ft }
@@ -113,7 +357,7 @@ function ConvertTo-StrictFileTime($Value) {
 }
 
 function ConvertTo-StrictInt($Value, [int]$Min, [int]$Max) {
-    if ($null -eq $Value -or $Value -is [bool] -or $Value -is [array]) { return $null }
+    if ($null -eq $Value -or $Value -is [bool] -or $Value -is [array] -or $Value -is [DiskJanitor.StrictJsonArray]) { return $null }
     if ($Value -is [int] -or $Value -is [long]) {
         $n = [long]$Value
         if ($n -ge $Min -and $n -le $Max) { return [int]$n }
@@ -121,9 +365,15 @@ function ConvertTo-StrictInt($Value, [int]$Min, [int]$Max) {
     return $null
 }
 
-function Get-JsonEntry($Dict, [string]$Name) {
-    if ($Dict -is [Collections.IDictionary] -and ([Collections.IDictionary]$Dict).Contains($Name)) {
-        return @{ Exists = $true; Value = $Dict[$Name] }
+function Get-JsonEntry($Obj, [string]$Name) {
+    if ($Obj -is [DiskJanitor.StrictJsonObject]) {
+        if ($Obj.Properties.ContainsKey($Name)) {
+            return @{ Exists = $true; Value = $Obj.Properties[$Name] }
+        }
+        return @{ Exists = $false; Value = $null }
+    }
+    if ($Obj -is [Collections.IDictionary] -and ([Collections.IDictionary]$Obj).Contains($Name)) {
+        return @{ Exists = $true; Value = $Obj[$Name] }
     }
     return @{ Exists = $false; Value = $null }
 }
@@ -136,17 +386,17 @@ function Read-DiskJanitorFileTime($Key, [string]$Name) {
 
 function ConvertFrom-DiskJanitorScheduleStateJson([string]$Json) {
     if ([string]::IsNullOrWhiteSpace($Json)) { return @{ Valid = $false; Problem = 'The saved schedule state is empty.' } }
-    if (-not ('System.Web.Script.Serialization.JavaScriptSerializer' -as [type])) {
-        Add-Type -AssemblyName System.Web.Extensions
-    }
+    Ensure-DiskJanitorStrictJson
     try {
-        $serializer = [Web.Script.Serialization.JavaScriptSerializer]::new()
-        $raw = $serializer.DeserializeObject($Json)
+        $raw = [DiskJanitor.StrictJson]::Parse($Json)
     } catch {
         return @{ Valid = $false; Problem = 'The saved schedule state is malformed.' }
     }
-    if ($raw -isnot [Collections.IDictionary]) {
+    if ($raw -isnot [DiskJanitor.StrictJsonObject]) {
         return @{ Valid = $false; Problem = 'The saved schedule state is malformed.' }
+    }
+    if ($raw.HasDuplicateKey) {
+        return @{ Valid = $false; Problem = 'The saved schedule state contains duplicate properties.' }
     }
 
     $version = ConvertTo-StrictInt (Get-JsonEntry $raw 'version').Value 1 100
@@ -212,8 +462,11 @@ function ConvertFrom-DiskJanitorScheduleStateJson([string]$Json) {
     $attemptEntry = Get-JsonEntry $raw 'attempt'
     if ($attemptEntry.Exists -and $null -ne $attemptEntry.Value) {
         $attemptRaw = $attemptEntry.Value
-        if ($attemptRaw -isnot [Collections.IDictionary]) {
+        if ($attemptRaw -isnot [DiskJanitor.StrictJsonObject]) {
             return @{ Valid = $false; Problem = 'The saved attempt record is malformed.' }
+        }
+        if ($attemptRaw.HasDuplicateKey) {
+            return @{ Valid = $false; Problem = 'The saved attempt record contains duplicate properties.' }
         }
         $aId = (Get-JsonEntry $attemptRaw 'id').Value
         $aDriveEntry = Get-JsonEntry $attemptRaw 'drive'
@@ -238,12 +491,12 @@ function ConvertFrom-DiskJanitorScheduleStateJson([string]$Json) {
         $aReasonText = $aReasonTextEntry.Value
         $aRetryEligEntry = Get-JsonEntry $attemptRaw 'retryEligible'
         if ($aId -isnot [string] -or [string]::IsNullOrWhiteSpace($aId) -or
-            ($aReason -cne 'Regular' -and $aReason -cne 'Retry') -or
+            $aReason -isnot [string] -or ($aReason -cne 'Regular' -and $aReason -cne 'Retry') -or
             $null -eq $aStart -or
             ($aCompEntry.Exists -and $null -ne $aCompEntry.Value -and $null -eq $aComp) -or
             $aGen -isnot [string] -or [string]::IsNullOrWhiteSpace($aGen) -or
             $null -eq $aSession -or
-            ($aState -cne 'InProgress' -and $aState -cne 'Completed' -and $aState -cne 'Interrupted') -or
+            $aState -isnot [string] -or ($aState -cne 'InProgress' -and $aState -cne 'Completed' -and $aState -cne 'Interrupted') -or
             $null -eq $aOrd -or
             ($aOutcomeEntry.Exists -and $null -ne $aOutcome -and $aOutcome -isnot [string]) -or
             ($aReasonTextEntry.Exists -and $null -ne $aReasonText -and $aReasonText -isnot [string]) -or
@@ -270,9 +523,9 @@ function ConvertFrom-DiskJanitorScheduleStateJson([string]$Json) {
     $retryEntry = Get-JsonEntry $raw 'retry'
     if ($retryEntry.Exists -and $null -ne $retryEntry.Value) {
         $retryRaw = $retryEntry.Value
-        if ($retryRaw -is [Collections.IDictionary]) {
+        if ($retryRaw -is [DiskJanitor.StrictJsonObject] -and (-not $retryRaw.HasDuplicateKey)) {
             $keysValid = $true
-            foreach ($rk in $retryRaw.Keys) {
+            foreach ($rk in $retryRaw.Properties.Keys) {
                 if ($DiskJanitorRetryAllowedKeys -cnotcontains [string]$rk) { $keysValid = $false; break }
             }
             if ($keysValid) {
@@ -299,7 +552,7 @@ function ConvertFrom-DiskJanitorScheduleStateJson([string]$Json) {
                 }
             }
         }
-        # Malformed, ambiguous or unattributed retry entries are rejected (treated as no retry) while keeping valid regular settings and history.
+        # Malformed, duplicate-keyed, ambiguous or unattributed retry entries are rejected (treated as no retry) while keeping valid regular settings and history.
     }
 
     return @{
@@ -401,15 +654,29 @@ function Read-DiskJanitorScheduleLast($Key, [string]$Drive) {
     return $last
 }
 
+# Matches an attempt to the active schedule for timing anchor and abandoned-run recovery.
+# Also preserves timing evidence for upgraded pre-R2 (ace0bc7) unbound legacy records whose
+# generation omitted the drive key ('legacy:<0|1>:<minutes>'), without authorizing retries.
+function Test-DiskJanitorAttemptMatchesTiming($Record, $Schedule, [string]$Drive) {
+    if ($null -eq $Record -or $null -eq $Record.attempt) { return $false }
+    $attempt = $Record.attempt
+    if ($null -ne $attempt.drive -and $attempt.drive -cne $Drive) { return $false }
+    if ($attempt.generation -ceq $Schedule.Generation) { return $true }
+    if (-not $Record.scheduleBound -and $null -eq $Record.drive -and $null -eq $attempt.drive) {
+        $flag = if ($Schedule.Enabled) { '1' } else { '0' }
+        if ($attempt.generation -ceq "legacy:${flag}:$($Schedule.Minutes)") { return $true }
+    }
+    return $false
+}
+
 # The attempt that last started under the active schedule generation and drive also anchors timing,
-# so a crash mid-check never repeats on every poll, while a newer schedule save sets its own fresh anchor.
+# so a crash mid-check or an upgrade from ace0bc7 never repeats early, while a newer schedule save sets its own fresh anchor.
 function Get-DiskJanitorTimingAnchor($Key, [string]$Drive, $Schedule = $null) {
     $sched = if ($null -ne $Schedule) { $Schedule } else { Read-DiskJanitorSchedule $Key $Drive }
     $record = $sched.ScheduleState
     if ($null -ne $record) {
         $anchor = if ($null -ne $record.anchorFileTimeUtc) { [datetime]::FromFileTimeUtc($record.anchorFileTimeUtc) } else { $null }
-        if ($null -ne $record.attempt -and $record.attempt.generation -ceq $sched.Generation -and
-            ($null -eq $record.attempt.drive -or $record.attempt.drive -ceq $Drive)) {
+        if (Test-DiskJanitorAttemptMatchesTiming $record $sched $Drive) {
             $attemptTime = [datetime]::FromFileTimeUtc($record.attempt.startedFileTimeUtc)
             if ($null -eq $anchor -or $attemptTime -gt $anchor) { $anchor = $attemptTime }
         }
@@ -428,7 +695,7 @@ function Get-DiskJanitorTimingAnchor($Key, [string]$Drive, $Schedule = $null) {
 
 # Returns the valid bound retry record only when it belongs to the target drive, the active enabled
 # schedule generation, the verified current sign-in session, and a completed retry-eligible Failed
-# issuing attempt with coherent timestamps, matching reason/ordinal, and exact expected deadline.
+# issuing attempt with coherent timestamps, matching reason/ordinal, and exact representable deadline.
 function Get-DiskJanitorValidRetry($SignIn, $Schedule, $Key, [string]$Drive) {
     if (-not $Schedule -or -not $Schedule.Enabled -or [string]::IsNullOrWhiteSpace($Schedule.Generation) -or -not (Test-DiskJanitorDriveKey $Drive)) { return $null }
     $signInUtc = ConvertTo-ValidUtcDateTime $SignIn
@@ -454,8 +721,9 @@ function Get-DiskJanitorValidRetry($SignIn, $Schedule, $Key, [string]$Drive) {
     if ($attempt.retryOrdinal -gt 0 -and $attempt.reason -cne 'Retry') { return $null }
     if ($retry.ordinal -ne ($attempt.retryOrdinal + 1)) { return $null }
     if ($retry.ordinal -lt 1 -or $retry.ordinal -gt $DiskJanitorRetryMinutes.Count) { return $null }
-    $expectedDueFt = [datetime]::FromFileTimeUtc($attempt.startedFileTimeUtc).AddMinutes($DiskJanitorRetryMinutes[$retry.ordinal - 1]).ToFileTimeUtc()
-    if ($retry.dueFileTimeUtc -ne $expectedDueFt) { return $null }
+    $expectedDueUtc = Add-DiskJanitorMinutesSafe ([datetime]::FromFileTimeUtc($attempt.startedFileTimeUtc)) $DiskJanitorRetryMinutes[$retry.ordinal - 1]
+    if ($null -eq $expectedDueUtc) { return $null }
+    if ($retry.dueFileTimeUtc -ne $expectedDueUtc.ToFileTimeUtc()) { return $null }
     return $retry
 }
 
@@ -506,8 +774,7 @@ function Test-DiskJanitorAnyPollWork($Key, [datetime]$Now, $Drives) {
             $schedule = Read-DiskJanitorSchedule $Key $drive
             $record = $schedule.ScheduleState
             if ($null -ne $record -and $null -ne $record.attempt -and $record.attempt.state -ceq 'InProgress' -and
-                $record.attempt.generation -ceq $schedule.Generation -and
-                ($null -eq $record.attempt.drive -or $record.attempt.drive -ceq $drive)) { return $true }
+                (Test-DiskJanitorAttemptMatchesTiming $record $schedule $drive)) { return $true }
             if (-not $schedule.Enabled) { continue }
             if (Test-DiskJanitorInterval $nowUtc $schedule (Get-DiskJanitorTimingAnchor $Key $drive $schedule)) { return $true }
             if ($null -ne $record -and $null -ne $record.retry -and $null -ne $record.attempt -and
@@ -1016,8 +1283,11 @@ function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$UtcClock, [scriptbl
                         $writeAnchorFt = $claim.AttemptTime.ToFileTimeUtc()
                     }
                     'Retry' {
-                        if ($stillEnabled -and (-not $check.Deleted) -and $claim.RetryOrdinal -lt $DiskJanitorRetryMinutes.Count) {
-                            $retryAt = $claim.AttemptTime.AddMinutes($DiskJanitorRetryMinutes[$claim.RetryOrdinal])
+                        $nextRetryUtc = if ($stillEnabled -and (-not $check.Deleted) -and $claim.RetryOrdinal -lt $DiskJanitorRetryMinutes.Count) {
+                            Add-DiskJanitorMinutesSafe $claim.AttemptTime $DiskJanitorRetryMinutes[$claim.RetryOrdinal]
+                        } else { $null }
+                        if ($null -ne $nextRetryUtc) {
+                            $retryAt = $nextRetryUtc
                             $nextOrdinal = $claim.RetryOrdinal + 1
                             $record.retry = [ordered]@{
                                 dueFileTimeUtc     = $retryAt.ToFileTimeUtc()

@@ -719,6 +719,170 @@ public sealed class SchedulingPolicyTests
         Assert.Equal("", DashboardSummary.DescribeLastCheck(emptyReloaded.State, emptyReloaded.Schedule.Schedule, signIn));
     }
 
+    // ==============================================================================================
+    // T02 Follow-up 2 Regressions (Independent review of 6700495: R7, R8, R9)
+    // ==============================================================================================
+
+    // Genuine serialized output captured from commit ace0bc7 (System=1:480, Data=0:480, signIn=T-1d, anchor=T-480m, timeout at T).
+    private const string Ace0bc7FixtureJson =
+        """{"version":2,"scheduleBound":false,"enabled":true,"minutes":480,"generation":"legacy:1:480","anchorFileTimeUtc":134416872000000000,"lastSuccessFileTimeUtc":null,"lastOutcome":"Failed: transient timeout before deletion (fake)","attempt":{"id":"1dca7a21d2f84eb8b2dfdd5e689661a5","reason":"Regular","startedFileTimeUtc":134417160000000000,"completedFileTimeUtc":134417160000000000,"generation":"legacy:1:480","sessionFileTimeUtc":134416296000000000,"state":"Completed","retryOrdinal":0,"outcome":"Failed","reasonText":"transient timeout before deletion (fake)","retryEligible":true},"retry":{"dueFileTimeUtc":134417163000000000,"ordinal":1,"issuingAttemptId":"1dca7a21d2f84eb8b2dfdd5e689661a5","generation":"legacy:1:480","sessionFileTimeUtc":134416296000000000}}""";
+
+    [Fact]
+    public void R7UpgradingAce0bc7RecordPreservesLastAttemptTimingAndDiscardsUnattributedRetry()
+    {
+        var t0 = new DateTime(2026, 12, 14, 10, 0, 0, DateTimeKind.Utc);
+        var signIn = t0.AddDays(-1);
+        var store = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["SystemSchedule"] = "1:480",
+            ["DataSchedule"] = "0:480",
+            ["SystemLastAutomaticCheck"] = 134416872000000000L,
+            ["SystemLastAttempt"] = 134417160000000000L,
+            ["SystemLastAttemptId"] = "1dca7a21d2f84eb8b2dfdd5e689661a5",
+            ["SystemLastOutcome"] = "Failed: transient timeout before deletion (fake)",
+            ["SystemNextRetry"] = 134417163000000000L,
+            ["SystemRetryCount"] = 1,
+            ["SystemScheduleState"] = Ace0bc7FixtureJson
+        };
+
+        var drive = DiskJanitorScheduleStore.ReadDrive("System", n => store.TryGetValue(n, out var v) ? v : null);
+        Assert.Equal(StoredScheduleState.Valid, drive.Schedule.State);
+        Assert.Null(drive.State.ValidRetryFor(drive.Schedule.Schedule, signIn));
+        Assert.Equal(t0.AddMinutes(480), drive.State.NextCheckUtc(drive.Schedule.Schedule, signIn));
+        Assert.False(drive.State.IsDue(drive.Schedule.Schedule, signIn, t0.AddSeconds(30)));
+        Assert.False(drive.State.IsDue(drive.Schedule.Schedule, signIn, t0.AddMinutes(5)));
+        Assert.True(drive.State.IsDue(drive.Schedule.Schedule, signIn, t0.AddMinutes(480)));
+        var status = DashboardSummary.DescribeAutomaticCheck("System", drive.Schedule, signIn, drive.State, true, t0.AddSeconds(30));
+        Assert.Equal(AutomaticCheckState.Scheduled, status.State);
+        Assert.Equal(t0.AddMinutes(480), status.NextUtc);
+        Assert.DoesNotContain("Retry about", status.Message);
+
+        // New sign-in after upgrade still honors the full 480-minute sign-in delay.
+        var newSignIn = t0.AddMinutes(30);
+        Assert.Equal(newSignIn.AddMinutes(480), drive.State.NextCheckUtc(drive.Schedule.Schedule, newSignIn));
+        Assert.False(drive.State.IsDue(drive.Schedule.Schedule, newSignIn, newSignIn.AddMinutes(479)));
+    }
+
+    [Fact]
+    public void R8AmbiguousDuplicateKeysAndMalformedSyntaxAreRejectedConsistently()
+    {
+        var t0 = new DateTime(2026, 12, 14, 10, 0, 0, DateTimeKind.Utc);
+        var signIn = t0.AddDays(-1);
+        var schedule = new DiskJanitorSchedule(true, 480);
+        string validJson = DiskJanitorCheckState.WithBoundRetry(schedule, signIn, t0, t0.AddMinutes(5),
+            "Failed: timeout", anchorUtc: t0.AddHours(-10), generation: "gen-r8", ordinal: 1, scheduleBound: true, drive: "System")
+            .SerializeStateJson(scheduleBound: true, schedule, "gen-r8", "System");
+
+        (string Name, string Json, bool ExpectPaused)[] cases =
+        [
+            ("duplicate retry ordinal (2 then 1)", validJson.Replace("\"ordinal\":1", "\"ordinal\":2,\"ordinal\":1"), false),
+            ("duplicate retry ordinal (1 then 2)", validJson.Replace("\"ordinal\":1", "\"ordinal\":1,\"ordinal\":2"), false),
+            ("unicode-escaped duplicate retry ordinal", validJson.Replace("\"ordinal\":1", "\"\\u006frdinal\":2,\"ordinal\":1"), false),
+            ("duplicate retry drive (Data then System)", validJson.Replace("\"retry\":{\"dueFileTimeUtc\"", "\"retry\":{\"drive\":\"Data\",\"dueFileTimeUtc\""), false),
+            ("duplicate attempt outcome (Cleaned then Failed)", validJson.Replace("\"outcome\":\"Failed\"", "\"outcome\":\"Cleaned\",\"outcome\":\"Failed\""), true),
+            ("duplicate attempt outcome (Failed then Cleaned)", validJson.Replace("\"outcome\":\"Failed\"", "\"outcome\":\"Failed\",\"outcome\":\"Cleaned\""), true),
+            ("duplicate root drive (Data then System)", validJson.Replace("\"version\":2,\"drive\":\"System\"", "\"version\":2,\"drive\":\"Data\",\"drive\":\"System\""), true),
+            ("duplicate root drive (System then Data)", validJson.Replace("\"version\":2,\"drive\":\"System\"", "\"version\":2,\"drive\":\"System\",\"drive\":\"Data\""), true),
+            ("unquoted ordinal key", validJson.Replace("\"ordinal\":1", "ordinal:1"), true),
+            ("single-quoted ordinal key", validJson.Replace("\"ordinal\":1", "'ordinal':1"), true),
+            ("attempt state as array", validJson.Replace("\"state\":\"Completed\"", "\"state\":[\"Completed\"]"), true),
+            ("attempt reason as array", validJson.Replace("\"reason\":\"Regular\"", "\"reason\":[\"Regular\"]"), true),
+        ];
+
+        foreach (var (name, json, expectPaused) in cases)
+        {
+            var store = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["SystemSchedule"] = "1:480",
+                ["SystemScheduleState"] = json,
+                ["SystemNextRetry"] = t0.AddMinutes(5).ToFileTimeUtc(),
+                ["SystemRetryCount"] = 1
+            };
+            var drive = DiskJanitorScheduleStore.ReadDrive("System", n => store.TryGetValue(n, out var v) ? v : null);
+            Assert.True(drive.Schedule.IsPaused == expectPaused, name);
+            Assert.Null(drive.State.ValidRetryFor(drive.Schedule.Schedule, signIn));
+            Assert.False(drive.State.IsDue(drive.Schedule.Schedule, signIn, t0.AddMinutes(5)), name);
+            Assert.True(drive.State.IsDue(drive.Schedule.Schedule, signIn, t0.AddMinutes(480)) == !expectPaused, name);
+            var status = DashboardSummary.DescribeAutomaticCheck("System", drive.Schedule, signIn, drive.State, true, t0.AddMinutes(5));
+            Assert.DoesNotContain("Retry about", status.Message);
+            if (expectPaused)
+                Assert.Equal(AutomaticCheckState.Paused, status.State);
+        }
+    }
+
+    [Fact]
+    public void R9ExtremeTimestampsHandleOverflowBoundariesSafelyWithoutThrowing()
+    {
+        const long maxFt = 2650467743999999999L;
+        var maxDt = DateTime.FromFileTimeUtc(maxFt);
+        var t0 = new DateTime(2026, 12, 14, 10, 0, 0, DateTimeKind.Utc);
+        var signIn = t0.AddDays(-1);
+        var schedule480 = new DiskJanitorSchedule(true, 480);
+        var schedule1440 = new DiskJanitorSchedule(true, 1440);
+
+        // 1. Extreme retry record with started=completed=MaxFileTime: must not throw, must not be due, must report Unavailable.
+        var extremeRetryState = new DiskJanitorCheckState(
+            AnchorUtc: t0.AddHours(-10),
+            LastAttemptUtc: maxDt,
+            LastSuccessUtc: null,
+            LastOutcome: "Failed: timeout",
+            NextRetryUtc: maxDt,
+            ScheduleGeneration: "gen-r9",
+            Attempt: new("a1", "Regular", maxDt, maxDt, "gen-r9", signIn, "Completed", 0, "Failed", "timeout", true, "System"),
+            Retry: new(maxDt, 1, "a1", "gen-r9", signIn, "System"),
+            HasStateRecord: true,
+            ScheduleBound: true,
+            StateEnabled: true,
+            StateMinutes: 480,
+            LastOutcomeAttemptUtc: maxDt,
+            DriveKey: "System",
+            StateDrive: "System");
+        Assert.Null(extremeRetryState.ValidRetryFor(schedule480, signIn));
+        Assert.Null(extremeRetryState.NextCheckUtc(schedule480, signIn));
+        Assert.False(extremeRetryState.IsDue(schedule480, signIn, t0.AddMinutes(5)));
+        var extremeStatus = DashboardSummary.DescribeAutomaticCheck("System", schedule480, signIn, extremeRetryState, true, t0.AddMinutes(5));
+        Assert.Equal(AutomaticCheckState.Unavailable, extremeStatus.State);
+        Assert.Null(extremeStatus.NextUtc);
+
+        // 2. Extreme regular anchor without retry: must not throw, must report Unavailable and IsDue=false.
+        var extremeAnchor = DiskJanitorCheckState.Empty with { AnchorUtc = maxDt, DriveKey = "System" };
+        Assert.Null(extremeAnchor.NextCheckUtc(schedule1440, signIn));
+        Assert.False(extremeAnchor.IsDue(schedule1440, signIn, t0));
+        Assert.Equal(AutomaticCheckState.Unavailable, DashboardSummary.DescribeAutomaticCheck("System", schedule1440, signIn, extremeAnchor, true, t0).State);
+
+        // 3. Exact boundaries for 5m and 15m retry delays.
+        var s5Ok = maxDt.AddMinutes(-5);
+        var b5Ok = DiskJanitorCheckState.WithBoundRetry(schedule1440, s5Ok.AddHours(-1), s5Ok, maxDt, "Failed: t", anchorUtc: s5Ok.AddHours(-1), generation: "g", ordinal: 1);
+        Assert.NotNull(b5Ok.ValidRetryFor(schedule1440, s5Ok.AddHours(-1)));
+        var s5Over = s5Ok.AddTicks(1);
+        var b5Over = DiskJanitorCheckState.WithBoundRetry(schedule1440, s5Over.AddHours(-1), s5Over, maxDt, "Failed: t", anchorUtc: s5Over.AddHours(-1), generation: "g", ordinal: 1);
+        Assert.Null(b5Over.ValidRetryFor(schedule1440, s5Over.AddHours(-1)));
+
+        var s15Ok = maxDt.AddMinutes(-15);
+        var b15Ok = DiskJanitorCheckState.WithBoundRetry(schedule1440, s15Ok.AddHours(-1), s15Ok, maxDt, "Failed: t", anchorUtc: s15Ok.AddHours(-1), generation: "g", ordinal: 2);
+        Assert.NotNull(b15Ok.ValidRetryFor(schedule1440, s15Ok.AddHours(-1)));
+        var s15Over = s15Ok.AddTicks(1);
+        var b15Over = DiskJanitorCheckState.WithBoundRetry(schedule1440, s15Over.AddHours(-1), s15Over, maxDt, "Failed: t", anchorUtc: s15Over.AddHours(-1), generation: "g", ordinal: 2);
+        Assert.Null(b15Over.ValidRetryFor(schedule1440, s15Over.AddHours(-1)));
+
+        // 4. Exact boundaries for maximum regular interval (1440m) on sign-in and anchor.
+        Assert.Equal(maxDt, schedule1440.NextCheckUtc(maxDt.AddMinutes(-1440), null));
+        Assert.Null(schedule1440.NextCheckUtc(maxDt.AddMinutes(-1440).AddTicks(1), null));
+        Assert.False(schedule1440.IsDue(maxDt.AddMinutes(-1440).AddTicks(1), maxDt, null));
+        var alignedSignIn = maxDt.AddDays(-3);
+        var anchorOk = maxDt.AddMinutes(-1440).AddSeconds(5);
+        Assert.Equal(maxDt, schedule1440.NextCheckUtc(alignedSignIn, anchorOk));
+        Assert.True(schedule1440.IsDue(alignedSignIn, maxDt, anchorOk));
+        Assert.Null(schedule1440.NextCheckUtc(alignedSignIn, anchorOk.AddTicks(1)));
+        Assert.False(schedule1440.IsDue(alignedSignIn, maxDt, anchorOk.AddTicks(1)));
+        // When sign-in is unaligned so the next slot boundary exceeds DateTime.MaxValue, NextCheckUtc returns null safely.
+        Assert.Null(schedule1440.NextCheckUtc(anchorOk.AddDays(-2), anchorOk));
+
+        // 5. Valid control retains its expected deadline.
+        var validControl = DiskJanitorCheckState.WithBoundRetry(schedule480, signIn, t0, t0.AddMinutes(5), "Failed: timeout", anchorUtc: t0.AddHours(-10), generation: "gen-ok", ordinal: 1);
+        Assert.Equal(t0.AddMinutes(5), validControl.NextCheckUtc(schedule480, signIn));
+    }
+
     /// <summary>v0.2.1 task 4: the .NET readers use the same vectors as the launcher and dispatcher.</summary>
     [Fact]
     public void MissingScheduleNeverStartsWorker()

@@ -309,6 +309,67 @@ try {
         $process = $null
         if ([IO.Directory]::Exists($sandboxR6)) { Remove-Item -LiteralPath $sandboxR6 -Recurse -Force -ErrorAction SilentlyContinue }
     }
+
+    # R8 & R9 UI regressions: ambiguous JSON (duplicate root property / invalid state type) must show Paused
+    # without modifying stored bytes, and extreme overflowing timestamps (MaxFileTime) must show Unavailable
+    # without crashing on either Dashboard or DiskJanitor NextRunText.
+    $sandboxR89 = & (Join-Path $PSScriptRoot 'New-JanitorSandbox.ps1')
+    try {
+        $regPathR89 = Join-Path $sandboxR89 'registry.json'
+        $regDataR89 = Get-Content -LiteralPath $regPathR89 -Raw | ConvertFrom-Json
+        $maxFt = 2650467743999999999L
+        $nowR89 = [DateTime]::UtcNow
+        $r8AmbiguousJson = '{"version":2,"drive":"Data","drive":"System","scheduleBound":true,"enabled":true,"minutes":480,"generation":"ui-r8-dup","anchorFileTimeUtc":' + $nowR89.AddMinutes(-10).ToFileTimeUtc() + ',"lastSuccessFileTimeUtc":null,"lastOutcome":"Failed: timeout","lastOutcomeAttemptFileTimeUtc":' + $nowR89.AddMinutes(-20).ToFileTimeUtc() + ',"attempt":{"id":"dddddddddddddddddddddddddddddddd","drive":"System","reason":"Regular","startedFileTimeUtc":' + $nowR89.AddMinutes(-20).ToFileTimeUtc() + ',"completedFileTimeUtc":' + $nowR89.AddMinutes(-20).ToFileTimeUtc() + ',"generation":"ui-r8-dup","sessionFileTimeUtc":' + $nowR89.AddHours(-1).ToFileTimeUtc() + ',"state":"Completed","retryOrdinal":0,"outcome":"Failed","reasonText":"timeout","retryEligible":true},"retry":{"dueFileTimeUtc":' + $nowR89.AddMinutes(-15).ToFileTimeUtc() + ',"ordinal":1,"issuingAttemptId":"dddddddddddddddddddddddddddddddd","generation":"ui-r8-dup","sessionFileTimeUtc":' + $nowR89.AddHours(-1).ToFileTimeUtc() + ',"drive":"System"}}'
+        $r9ExtremeJson = '{"version":2,"drive":"Data","scheduleBound":true,"enabled":true,"minutes":480,"generation":"ui-r9-max","anchorFileTimeUtc":' + $nowR89.AddHours(-10).ToFileTimeUtc() + ',"lastSuccessFileTimeUtc":null,"lastOutcome":"Failed: timeout","lastOutcomeAttemptFileTimeUtc":' + $maxFt + ',"attempt":{"id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","drive":"Data","reason":"Regular","startedFileTimeUtc":' + $maxFt + ',"completedFileTimeUtc":' + $maxFt + ',"generation":"ui-r9-max","sessionFileTimeUtc":' + $nowR89.AddHours(-1).ToFileTimeUtc() + ',"state":"Completed","retryOrdinal":0,"outcome":"Failed","reasonText":"timeout","retryEligible":true},"retry":{"dueFileTimeUtc":' + $maxFt + ',"ordinal":1,"issuingAttemptId":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","generation":"ui-r9-max","sessionFileTimeUtc":' + $nowR89.AddHours(-1).ToFileTimeUtc() + ',"drive":"Data"}}'
+        $regMapR89 = [ordered]@{}
+        foreach ($p in $regDataR89.PSObject.Properties) { $regMapR89[$p.Name] = $p.Value }
+        $regMapR89['SystemSchedule'] = @{ kind = 'String'; value = '1:480' }
+        $regMapR89['SystemScheduleState'] = @{ kind = 'String'; value = $r8AmbiguousJson }
+        $regMapR89['DataSchedule'] = @{ kind = 'String'; value = '1:480' }
+        $regMapR89['DataScheduleState'] = @{ kind = 'String'; value = $r9ExtremeJson }
+        [IO.File]::WriteAllText($regPathR89, ($regMapR89 | ConvertTo-Json -Depth 4))
+
+        $startR89 = [Diagnostics.ProcessStartInfo]::new($AppPath)
+        $startR89.UseShellExecute = $false
+        $startR89.EnvironmentVariables['STORAGECHRONICLE_JANITOR_SANDBOX'] = $sandboxR89
+        $startR89.EnvironmentVariables['STORAGECHRONICLE_DB'] = Join-Path $sandboxR89 'snapshots.db'
+        $process = [Diagnostics.Process]::Start($startR89)
+        $watchR89 = [Diagnostics.Stopwatch]::StartNew()
+        while ($process.MainWindowHandle -eq [IntPtr]::Zero -and $watchR89.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100; $process.Refresh() }
+        $winR89 = $A::FromHandle($process.MainWindowHandle)
+        $null = Wait-Text (FindId $winR89 'DashboardStatusText') 'Nothing was scanned or cleaned' 30
+        Start-Sleep -Milliseconds 500
+        $dashR89Text = Texts $winR89
+        Check 'R8/R9 UI: Dashboard stays usable, shows ambiguous System as paused and extreme Data as unavailable (no Overdue/Retry)' (
+            $dashR89Text -match 'Automatic checks are paused' -and
+            $dashR89Text -match 'cannot be represented' -and
+            $dashR89Text -notmatch 'Overdue:' -and $dashR89Text -notmatch 'Retry about'
+        ) $dashR89Text
+
+        Select-Tab $winR89 'DiskJanitor'
+        Start-Sleep -Seconds 2
+        $nextSysR8 = FindId $winR89 'NextRunText'
+        Check 'R8 UI: Schedule tab NextRunText shows ambiguous duplicate-key System as paused' (
+            $nextSysR8.Current.Name -match 'Next automatic check: paused'
+        ) $nextSysR8.Current.Name
+
+        (FindId $winR89 'DiskJanitorDataTab').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Start-Sleep -Seconds 2
+        $nextDataR9 = FindId $winR89 'NextRunText'
+        Check 'R9 UI: Schedule tab NextRunText shows extreme MaxFileTime Data as unavailable without crashing' (
+            $nextDataR9.Current.Name -match 'Next automatic check: unavailable'
+        ) $nextDataR9.Current.Name
+
+        $afterR89Reg = Get-Content -LiteralPath $regPathR89 -Raw | ConvertFrom-Json
+        Check 'R8/R9 UI: read-only inspection leaves stored ScheduleState bytes unchanged' (
+            $afterR89Reg.SystemScheduleState.value -ceq $r8AmbiguousJson -and
+            $afterR89Reg.DataScheduleState.value -ceq $r9ExtremeJson
+        )
+    } finally {
+        if ($process -and -not $process.HasExited) { $process.CloseMainWindow() | Out-Null; if (-not $process.WaitForExit(5000)) { $process.Kill() } }
+        $process = $null
+        if ([IO.Directory]::Exists($sandboxR89)) { Remove-Item -LiteralPath $sandboxR89 -Recurse -Force -ErrorAction SilentlyContinue }
+    }
 } catch {
     $failures++
     Write-Host "FAIL harness :: $($_.Exception.Message)"

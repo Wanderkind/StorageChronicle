@@ -166,19 +166,22 @@ public partial class DiskJanitorScheduleControl : UserControl
         if (!schedule.Enabled)
             return "Next automatic check: off. Turn on automatic checks to schedule one.";
         if (state.NextCheckUtc(schedule, signIn) is not { } next)
-            return "Next automatic check: unavailable. The sign-in time is unavailable.";
+            return "Next automatic check: unavailable. The next check time cannot be represented." + lastCheck;
 
-        // The task polls once a minute, so show the minute the check should start in.
+        // The task polls once a minute, so show the minute the check should start in without overflowing DateTime.MaxValue.
         const long minute = TimeSpan.TicksPerMinute;
-        DateTime start = new((next.Ticks + minute - 1) / minute * minute, DateTimeKind.Utc);
+        long maxRoundedTicks = DateTime.MaxValue.Ticks / minute * minute;
+        DateTime start = next.Ticks > maxRoundedTicks
+            ? DateTime.MaxValue
+            : new DateTime((next.Ticks + minute - 1) / minute * minute, DateTimeKind.Utc);
         TimeSpan wait = start - nowUtc;
         if (wait <= TimeSpan.FromMinutes(1))
             return (wait >= TimeSpan.FromMinutes(-2)
                 ? "Next automatic check: due now."
                 : $"Next automatic check: due since {start.ToLocalTime():g}, waiting for the scheduled task.") + lastCheck;
         string remaining = wait.TotalHours >= 1
-            ? $"{(int)wait.TotalHours} h {wait.Minutes} min"
-            : $"{(int)Math.Ceiling(wait.TotalMinutes)} min";
+            ? $"{(long)wait.TotalHours} h {wait.Minutes} min"
+            : $"{(long)Math.Ceiling(wait.TotalMinutes)} min";
         return $"Next automatic check: about {start.ToLocalTime():g} (in {remaining})." + lastCheck;
     }
 

@@ -73,16 +73,24 @@ public sealed record DiskJanitorSchedule(bool Enabled, int Minutes)
             return null;
 
         TimeSpan interval = TimeSpan.FromMinutes(Minutes);
-        DateTime next = validSignIn + interval; // first sign-in slot
+        if (!DiskJanitorCheckState.TryAddSpanUtc(validSignIn, interval, out DateTime next))
+            return null; // first sign-in slot overflows representable DateTime
         if (lastCheckUtc is { } last)
         {
-            DateTime afterInterval = last + interval - TimeSpan.FromSeconds(5);
+            if (!DiskJanitorCheckState.TryNormalizeUtc(last, out var validLast))
+                return null;
+            if (!DiskJanitorCheckState.TryAddSpanUtc(validLast, interval - TimeSpan.FromSeconds(5), out DateTime afterInterval))
+                return null; // regular deadline overflows representable DateTime
             if (afterInterval > next) next = afterInterval;
-            if (last >= validSignIn)
+            if (validLast >= validSignIn)
             {
-                // The next sign-in-aligned boundary strictly after the last check.
-                long slot = (long)Math.Floor((last - validSignIn).TotalMinutes / Minutes) + 1;
-                DateTime boundary = validSignIn + TimeSpan.FromMinutes(slot * Minutes);
+                // The next sign-in-aligned boundary strictly after the last check, using exact overflow-checked ticks.
+                long intervalTicks = Minutes * TimeSpan.TicksPerMinute;
+                long elapsedTicks = validLast.Ticks - validSignIn.Ticks;
+                long slot = (elapsedTicks / intervalTicks) + 1;
+                if (slot > (DateTime.MaxValue.Ticks - validSignIn.Ticks) / intervalTicks)
+                    return null;
+                DateTime boundary = new(validSignIn.Ticks + slot * intervalTicks, DateTimeKind.Utc);
                 if (boundary > next) next = boundary;
             }
         }
@@ -102,14 +110,25 @@ public sealed record DiskJanitorSchedule(bool Enabled, int Minutes)
         if (!DiskJanitorCheckState.TryNormalizeUtc(signInUtc, out var validSignIn) ||
             !DiskJanitorCheckState.TryNormalizeUtc(nowUtc, out var validNow))
             return false;
-        if (lastCheckUtc is { } last && (validNow - last).TotalSeconds < Minutes * 60 - 5)
+        long intervalTicks = Minutes * TimeSpan.TicksPerMinute;
+        if (validSignIn.Ticks > DateTime.MaxValue.Ticks - intervalTicks)
             return false;
-        double slot = Math.Floor((validNow - validSignIn).TotalMinutes / Minutes);
-        if (slot < 1)
+        if (lastCheckUtc is { } last)
+        {
+            if (!DiskJanitorCheckState.TryNormalizeUtc(last, out var validLast))
+                return false;
+            long minTicks = (Minutes * 60L - 5L) * TimeSpan.TicksPerSecond;
+            if (validNow.Ticks - validLast.Ticks < minTicks)
+                return false;
+        }
+        long elapsedTicks = validNow.Ticks - validSignIn.Ticks;
+        if (elapsedTicks < intervalTicks)
             return false;
-        if (lastCheckUtc is not { } previous || previous < validSignIn)
+        if (lastCheckUtc is not { } previous || !DiskJanitorCheckState.TryNormalizeUtc(previous, out var validPrevious) || validPrevious.Ticks < validSignIn.Ticks)
             return true;
-        return previous < validSignIn.AddMinutes(slot * Minutes);
+        long slot = elapsedTicks / intervalTicks;
+        long boundaryTicks = validSignIn.Ticks + slot * intervalTicks;
+        return validPrevious.Ticks < boundaryTicks;
     }
 
     public string Serialize()
@@ -264,16 +283,36 @@ public sealed record DiskJanitorCheckState(
             DriveKey: drive);
     }
 
+    private static readonly JsonDocumentOptions StrictJsonOptions = new()
+    {
+        AllowTrailingCommas = false,
+        CommentHandling = JsonCommentHandling.Disallow,
+        MaxDepth = 32
+    };
+
+    private static bool HasDuplicateProperty(JsonElement obj)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var prop in obj.EnumerateObject())
+        {
+            if (!seen.Add(prop.Name))
+                return true;
+        }
+        return false;
+    }
+
     internal static DiskJanitorCheckState ParseStateJson(string json)
     {
         if (string.IsNullOrWhiteSpace(json))
             return Empty with { HasStateRecord = true, StateRecordInvalid = true, StateRecordProblem = "The saved schedule state is empty." };
         try
         {
-            using var doc = JsonDocument.Parse(json);
+            using var doc = JsonDocument.Parse(json, StrictJsonOptions);
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
                 return InvalidState("The saved schedule state is malformed.");
+            if (HasDuplicateProperty(root))
+                return InvalidState("The saved schedule state contains duplicate properties.");
             if (!TryGetStrictInt(root, "version", 1, 100, out int version) || version != CurrentStateVersion)
                 return InvalidState("The saved schedule state version is unsupported.");
             string? stateDrive = null;
@@ -305,6 +344,8 @@ public sealed record DiskJanitorCheckState(
             {
                 if (attemptElem.ValueKind != JsonValueKind.Object)
                     return InvalidState("The saved attempt record is malformed.");
+                if (HasDuplicateProperty(attemptElem))
+                    return InvalidState("The saved attempt record contains duplicate properties.");
                 string? aDrive = null;
                 if (attemptElem.TryGetProperty("drive", out var aDriveElem) && aDriveElem.ValueKind != JsonValueKind.Null)
                 {
@@ -330,7 +371,7 @@ public sealed record DiskJanitorCheckState(
             }
 
             DiskJanitorRetryRecord? retry = null;
-            if (root.TryGetProperty("retry", out var retryElem) && retryElem.ValueKind == JsonValueKind.Object)
+            if (root.TryGetProperty("retry", out var retryElem) && retryElem.ValueKind == JsonValueKind.Object && !HasDuplicateProperty(retryElem))
             {
                 bool keysValid = true;
                 foreach (var prop in retryElem.EnumerateObject())
@@ -426,6 +467,22 @@ public sealed record DiskJanitorCheckState(
 
     private static DiskJanitorCheckState InvalidState(string problem) =>
         Empty with { HasStateRecord = true, StateRecordInvalid = true, StateRecordProblem = problem };
+
+    internal static bool TryAddSpanUtc(DateTime utc, TimeSpan span, out DateTime result)
+    {
+        result = default;
+        if (!TryNormalizeUtc(utc, out var validUtc))
+            return false;
+        long delta = span.Ticks;
+        if (delta > 0 && validUtc.Ticks > DateTime.MaxValue.Ticks - delta)
+            return false;
+        if (delta < 0 && validUtc.Ticks < DateTime.MinValue.Ticks - delta)
+            return false;
+        return TryNormalizeUtc(new DateTime(validUtc.Ticks + delta, DateTimeKind.Utc), out result);
+    }
+
+    internal static bool TryAddMinutesUtc(DateTime utc, int minutes, out DateTime result) =>
+        TryAddSpanUtc(utc, TimeSpan.FromMinutes(minutes), out result);
 
     internal static bool TryNormalizeUtc(DateTime value, out DateTime utc)
     {
@@ -538,16 +595,33 @@ public sealed record DiskJanitorCheckState(
         return $"legacy:{drive}:{schedule.Serialize()}";
     }
 
+    /// <summary>
+    /// True when <see cref="Attempt"/> belongs to the active schedule for timing anchor and display.
+    /// Also recognizes upgraded pre-R2 (ace0bc7) unbound legacy records whose generation omitted the
+    /// drive key (<c>legacy:&lt;0|1&gt;:&lt;minutes&gt;</c>), for timing evidence only (never retry authorization).
+    /// </summary>
+    internal bool AttemptMatchesTiming(DiskJanitorSchedule schedule)
+    {
+        if (Attempt is not { } attempt)
+            return false;
+        string? targetDrive = DriveKey ?? StateDrive;
+        if (attempt.Drive is not null && targetDrive is not null && !string.Equals(attempt.Drive, targetDrive, StringComparison.Ordinal))
+            return false;
+        if (string.Equals(attempt.Generation, EffectiveGeneration(schedule), StringComparison.Ordinal))
+            return true;
+        if (!ScheduleBound && StateDrive is null && attempt.Drive is null &&
+            string.Equals(attempt.Generation, $"legacy:{schedule.Serialize()}", StringComparison.Ordinal))
+            return true;
+        return false;
+    }
+
     /// <summary>Timing anchor for <paramref name="schedule"/>, matching Get-DiskJanitorTimingAnchor in DiskJanitorSchedule.ps1.</summary>
     public DateTime? TimingAnchorFor(DiskJanitorSchedule schedule)
     {
         if (HasStateRecord && !StateRecordInvalid)
         {
             DateTime? anchor = AnchorUtc;
-            string gen = EffectiveGeneration(schedule);
-            string? targetDrive = DriveKey ?? StateDrive;
-            if (Attempt is { } attempt && string.Equals(attempt.Generation, gen, StringComparison.Ordinal) &&
-                (attempt.Drive is null || targetDrive is null || string.Equals(attempt.Drive, targetDrive, StringComparison.Ordinal)))
+            if (Attempt is { } attempt && AttemptMatchesTiming(schedule))
             {
                 if (anchor is null || attempt.StartedUtc > anchor)
                     anchor = attempt.StartedUtc;
@@ -602,8 +676,9 @@ public sealed record DiskJanitorCheckState(
             return null;
         if (retry.Ordinal != attempt.RetryOrdinal + 1 || retry.Ordinal is < 1 or > MaxRetryCount)
             return null;
-        long expectedDueFt = attempt.StartedUtc.AddMinutes(RetryDelayMinutes[retry.Ordinal - 1]).ToFileTimeUtc();
-        if (retry.DueUtc.ToFileTimeUtc() != expectedDueFt)
+        if (!TryAddMinutesUtc(attempt.StartedUtc, RetryDelayMinutes[retry.Ordinal - 1], out DateTime expectedDueUtc))
+            return null;
+        if (retry.DueUtc.ToFileTimeUtc() != expectedDueUtc.ToFileTimeUtc())
             return null;
         return retry;
     }

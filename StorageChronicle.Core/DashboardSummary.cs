@@ -125,8 +125,9 @@ public static class DashboardSummary
     {
         string text = "";
         bool attemptMatchesCurrent = state.Attempt is { } active &&
-            (schedule is null || string.Equals(active.Generation, state.EffectiveGeneration(schedule), StringComparison.Ordinal)) &&
-            (state.DriveKey is null || active.Drive is null || string.Equals(active.Drive, state.DriveKey, StringComparison.Ordinal));
+            (schedule is null
+                ? (state.DriveKey is null || active.Drive is null || string.Equals(active.Drive, state.DriveKey, StringComparison.Ordinal))
+                : state.AttemptMatchesTiming(schedule));
 
         if (attemptMatchesCurrent && state.Attempt is { State: "InProgress" } inProgress)
         {
@@ -182,9 +183,12 @@ public static class DashboardSummary
         if (state.StateRecordInvalid)
             return new(drive, AutomaticCheckState.Paused, null, null,
                 $"Automatic checks are paused: {state.StateRecordProblem} Save a schedule on this drive's tab to replace it.");
-        if (signInUtc is not { } signIn || state.NextCheckUtc(schedule, signIn) is not { } next)
+        if (signInUtc is not { } signIn)
             return new(drive, AutomaticCheckState.Unavailable, schedule.Minutes, null, "The sign-in time is unavailable, so the next check cannot be predicted.");
-        return next < nowUtc.AddMinutes(-2)
+        if (state.NextCheckUtc(schedule, signIn) is not { } next)
+            return new(drive, AutomaticCheckState.Unavailable, schedule.Minutes, null, "The saved schedule timing cannot be represented, so the next check cannot be predicted.");
+        bool overdue = nowUtc.Ticks >= DateTime.MinValue.Ticks + 2 * TimeSpan.TicksPerMinute && next < nowUtc.AddMinutes(-2);
+        return overdue
             ? new(drive, AutomaticCheckState.Overdue, schedule.Minutes, next, "Overdue: waiting for the scheduled task.")
             : new(drive, AutomaticCheckState.Scheduled, schedule.Minutes, next, $"Every {schedule.Minutes} min.");
     }

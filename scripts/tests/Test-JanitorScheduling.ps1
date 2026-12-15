@@ -1158,6 +1158,230 @@ try {
     Check 'R6: Save-DiskJanitorSchedule keeps missing legacy history empty without fabricating attempt time' (
         $r6EmptyParsed.Valid -and $null -eq $r6EmptyParsed.Record.lastOutcomeAttemptFileTimeUtc -and $null -eq $r6EmptyParsed.Record.lastOutcome -and $null -eq $r6EmptyParsed.Record.attempt
     )
+
+    # ==============================================================================================
+    # T02 Follow-up 2 Regressions (Independent review of 6700495: R7, R8, R9)
+    # ==============================================================================================
+
+    # --- R7: Preserve the last attempt's timing across upgrades (genuine ace0bc7 serialized fixture) ---
+    # Source SHA: ace0bc7 (SystemSchedule=1:480, DataSchedule=0:480, signIn=T-1d, anchor=T-480m, TimeoutException at T)
+    $r7T = [datetime]::new(2026, 12, 14, 10, 0, 0, [DateTimeKind]::Utc)
+    $r7SignIn = $r7T.AddDays(-1)
+    $r7Ace0bc7StateJson = '{"version":2,"scheduleBound":false,"enabled":true,"minutes":480,"generation":"legacy:1:480","anchorFileTimeUtc":134416872000000000,"lastSuccessFileTimeUtc":null,"lastOutcome":"Failed: transient timeout before deletion (fake)","attempt":{"id":"1dca7a21d2f84eb8b2dfdd5e689661a5","reason":"Regular","startedFileTimeUtc":134417160000000000,"completedFileTimeUtc":134417160000000000,"generation":"legacy:1:480","sessionFileTimeUtc":134416296000000000,"state":"Completed","retryOrdinal":0,"outcome":"Failed","reasonText":"transient timeout before deletion (fake)","retryEligible":true},"retry":{"dueFileTimeUtc":134417163000000000,"ordinal":1,"issuingAttemptId":"1dca7a21d2f84eb8b2dfdd5e689661a5","generation":"legacy:1:480","sessionFileTimeUtc":134416296000000000}}'
+    function New-R7Ace0bc7Registry {
+        New-FakeRegistry @{
+            SystemSchedule           = '1:480'
+            DataSchedule             = '0:480'
+            SystemLastAutomaticCheck = 134416872000000000L
+            SystemLastAttempt        = 134417160000000000L
+            SystemLastAttemptId      = '1dca7a21d2f84eb8b2dfdd5e689661a5'
+            SystemLastOutcome        = 'Failed: transient timeout before deletion (fake)'
+            SystemNextRetry          = 134417163000000000L
+            SystemRetryCount         = 1
+            SystemScheduleState      = $r7Ace0bc7StateJson
+        }
+    }
+
+    # Independent copies for status, normal dispatch and -Quick dispatch at T+30s and T+5m.
+    $regR7Status = New-R7Ace0bc7Registry
+    $snapR7At30s = Get-DiskJanitorStatusSnapshot $regR7Status $r7SignIn $r7T.AddSeconds(30)
+    $snapR7At5m = Get-DiskJanitorStatusSnapshot $regR7Status $r7SignIn $r7T.AddMinutes(5)
+    $snapR7At480m = Get-DiskJanitorStatusSnapshot $regR7Status $r7SignIn $r7T.AddMinutes(480)
+    Check 'R7 (ace0bc7 fixture): read-only status is idle at T+30s and T+5m, due at T+480m, leaves bytes unchanged' (
+        $snapR7At30s.Due -eq '' -and $snapR7At5m.Due -eq '' -and $snapR7At480m.Due -eq 'System' -and
+        ([string]$regR7Status.Store['SystemScheduleState'] -ceq $r7Ace0bc7StateJson)
+    ) "30s=$($snapR7At30s.Due) 5m=$($snapR7At5m.Due) 480m=$($snapR7At480m.Due)"
+
+    $regR7Norm = New-R7Ace0bc7Registry
+    $r7NormRuns = [Collections.Generic.List[string]]::new()
+    foreach ($pt in @($r7T.AddSeconds(30), $r7T.AddMinutes(5))) {
+        $label = if ($pt -eq $r7T.AddSeconds(30)) { '+30s' } else { '+5m' }
+        $null = Invoke-DiskJanitorDispatch $regR7Norm ({ $pt }.GetNewClosure()) ({ $r7SignIn }.GetNewClosure()) ({
+            param($Drive, $Result) $r7NormRuns.Add("$Drive@$label"); @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+        }.GetNewClosure()) 2>$null
+    }
+    # Reopen (fresh registry copy from persisted store after T+30s/T+5m) and poll again at T+6m, T+480m, and T+480m30s.
+    $regR7Reopen = New-FakeRegistry (Copy-FakeRegistryStore $regR7Norm)
+    $null = Invoke-DiskJanitorDispatch $regR7Reopen ({ $r7T.AddMinutes(6) }.GetNewClosure()) ({ $r7SignIn }.GetNewClosure()) ({
+        param($Drive, $Result) $r7NormRuns.Add("$Drive@+6m"); @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    $null = Invoke-DiskJanitorDispatch $regR7Reopen ({ $r7T.AddMinutes(480) }.GetNewClosure()) ({ $r7SignIn }.GetNewClosure()) ({
+        param($Drive, $Result) $r7NormRuns.Add("$Drive@+480m"); @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    $null = Invoke-DiskJanitorDispatch $regR7Reopen ({ $r7T.AddMinutes(480).AddSeconds(30) }.GetNewClosure()) ({ $r7SignIn }.GetNewClosure()) ({
+        param($Drive, $Result) $r7NormRuns.Add("$Drive@+480m30s"); @{ outcome = 'NoAction'; reason = 'dup'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'R7 (ace0bc7 fixture): normal dispatch has zero callbacks at +30s/+5m/+6m and exactly one Regular check at +480m (no dup)' (
+        ($r7NormRuns -join ',') -eq 'System@+480m' -and -not $regR7Norm.Store.ContainsKey('SystemNextRetry')
+    ) ($r7NormRuns -join ',')
+
+    $regR7Quick = New-R7Ace0bc7Registry
+    $r7QuickRuns = [Collections.Generic.List[string]]::new()
+    foreach ($pt in @($r7T.AddSeconds(30), $r7T.AddMinutes(5), $r7T.AddMinutes(480), $r7T.AddMinutes(480).AddSeconds(30))) {
+        $m = [int]($pt - $r7T).TotalSeconds
+        $null = Invoke-DiskJanitorDispatch $regR7Quick ({ $pt }.GetNewClosure()) ({ $r7SignIn }.GetNewClosure()) ({
+            param($Drive, $Result) $r7QuickRuns.Add("$Drive@${m}s"); @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+        }.GetNewClosure()) -Quick 2>$null
+    }
+    Check 'R7 (ace0bc7 fixture): -Quick dispatch has zero callbacks at +30s/+5m and exactly one Regular check at +480m' (
+        ($r7QuickRuns -join ',') -eq 'System@28800s'
+    ) ($r7QuickRuns -join ',')
+
+    # --- R8: Reject ambiguous JSON consistently before dispatch ---
+    $r8BaseReg = New-FakeRegistry @{}
+    $null = Save-DiskJanitorSchedule $r8BaseReg 'System' $true 480 $r7T.AddHours(-10)
+    $null = Save-DiskJanitorSchedule $r8BaseReg 'Data' $false 480 $r7T.AddHours(-10)
+    $null = Invoke-DiskJanitorDispatch $r8BaseReg ({ $r7T }.GetNewClosure()) ({ $r7SignIn }.GetNewClosure()) {
+        param($Drive, $Result) throw [TimeoutException]::new('r8 base timeout (fake)')
+    } 2>$null
+    $r8ValidJson = [string]$r8BaseReg.Store['SystemScheduleState']
+
+    # Unmodified control must still retry once at T+5m.
+    $regR8Ctrl = New-FakeRegistry (Copy-FakeRegistryStore $r8BaseReg)
+    $r8CtrlRuns = @{ Count = 0 }
+    $null = Invoke-DiskJanitorDispatch $regR8Ctrl ({ $r7T.AddMinutes(5) }.GetNewClosure()) ({ $r7SignIn }.GetNewClosure()) ({
+        param($D, $R) $r8CtrlRuns.Count++; @{ outcome = 'NoAction'; reason = 'ctrl ok'; deleted = $false }
+    }.GetNewClosure()) 2>$null
+    Check 'R8 control: unmodified valid retry runs once at T+5m' ($r8CtrlRuns.Count -eq 1) "count=$($r8CtrlRuns.Count)"
+
+    $r8Cases = @(
+        @{ Name = 'duplicate retry ordinal (2 then 1)'; ExpectPaused = $false; Mutate = { param($J) $J -replace '"ordinal":1', '"ordinal":2,"ordinal":1' } },
+        @{ Name = 'duplicate retry ordinal (1 then 2)'; ExpectPaused = $false; Mutate = { param($J) $J -replace '"ordinal":1', '"ordinal":1,"ordinal":2' } },
+        @{ Name = 'unicode-escaped duplicate retry ordinal'; ExpectPaused = $false; Mutate = { param($J) $J -replace '"ordinal":1', '"\u006frdinal":2,"ordinal":1' } },
+        @{ Name = 'duplicate retry drive (Data then System)'; ExpectPaused = $false; Mutate = { param($J) $J -replace '("retry":\{[^\}]+)"drive":"System"', '$1"drive":"Data","drive":"System"' } },
+        @{ Name = 'duplicate retry drive (System then Data)'; ExpectPaused = $false; Mutate = { param($J) $J -replace '("retry":\{[^\}]+)"drive":"System"', '$1"drive":"System","drive":"Data"' } },
+        @{ Name = 'duplicate attempt outcome (Cleaned then Failed)'; ExpectPaused = $true; Mutate = { param($J) $J -replace '"outcome":"Failed"', '"outcome":"Cleaned","outcome":"Failed"' } },
+        @{ Name = 'duplicate attempt outcome (Failed then Cleaned)'; ExpectPaused = $true; Mutate = { param($J) $J -replace '"outcome":"Failed"', '"outcome":"Failed","outcome":"Cleaned"' } },
+        @{ Name = 'duplicate attempt drive (Data then System)'; ExpectPaused = $true; Mutate = { param($J) $J -replace '("attempt":\{[^\}]+)"drive":"System"', '$1"drive":"Data","drive":"System"' } },
+        @{ Name = 'duplicate root drive (Data then System)'; ExpectPaused = $true; Mutate = { param($J) $J -replace '\{"version":2,"drive":"System"', '{"version":2,"drive":"Data","drive":"System"' } },
+        @{ Name = 'duplicate root drive (System then Data)'; ExpectPaused = $true; Mutate = { param($J) $J -replace '\{"version":2,"drive":"System"', '{"version":2,"drive":"System","drive":"Data"' } },
+        @{ Name = 'unquoted ordinal key'; ExpectPaused = $true; Mutate = { param($J) $J -replace '"ordinal":1', 'ordinal:1' } },
+        @{ Name = 'single-quoted ordinal key'; ExpectPaused = $true; Mutate = { param($J) $J -replace '"ordinal":1', "'ordinal':1" } },
+        @{ Name = 'attempt state as array ["Completed"]'; ExpectPaused = $true; Mutate = { param($J) $J -replace '"state":"Completed"', '"state":["Completed"]' } },
+        @{ Name = 'attempt reason as array ["Regular"]'; ExpectPaused = $true; Mutate = { param($J) $J -replace '"reason":"Regular"', '"reason":["Regular"]' } }
+    )
+    foreach ($rc in $r8Cases) {
+        $mutJson = & $rc.Mutate $r8ValidJson
+        # Independent copies for status, normal dispatch, and -Quick dispatch.
+        $sStat = Copy-FakeRegistryStore $r8BaseReg; $sStat['SystemScheduleState'] = $mutJson
+        $regStat = New-FakeRegistry $sStat
+        $snapR8 = Get-DiskJanitorStatusSnapshot $regStat $r7SignIn $r7T.AddMinutes(5) 3>$null
+        $bytesUnchanged = ([string]$regStat.Store['SystemScheduleState'] -ceq $mutJson)
+
+        $sNorm = Copy-FakeRegistryStore $r8BaseReg; $sNorm['SystemScheduleState'] = $mutJson
+        $regNorm = New-FakeRegistry $sNorm
+        $normAt5 = @{ Count = 0 }
+        $null = Invoke-DiskJanitorDispatch $regNorm ({ $r7T.AddMinutes(5) }.GetNewClosure()) ({ $r7SignIn }.GetNewClosure()) ({
+            param($D, $R) $normAt5.Count++; @{ outcome = 'NoAction'; reason = 'bad'; deleted = $false }
+        }.GetNewClosure()) 2>$null 3>$null
+
+        $sQuick = Copy-FakeRegistryStore $r8BaseReg; $sQuick['SystemScheduleState'] = $mutJson
+        $regQuick = New-FakeRegistry $sQuick
+        $quickAt5 = @{ Count = 0 }
+        $null = Invoke-DiskJanitorDispatch $regQuick ({ $r7T.AddMinutes(5) }.GetNewClosure()) ({ $r7SignIn }.GetNewClosure()) ({
+            param($D, $R) $quickAt5.Count++; @{ outcome = 'NoAction'; reason = 'bad'; deleted = $false }
+        }.GetNewClosure()) -Quick 2>$null 3>$null
+
+        $regAt480 = @{ Count = 0 }
+        $null = Invoke-DiskJanitorDispatch $regNorm ({ $r7T.AddMinutes(480) }.GetNewClosure()) ({ $r7SignIn }.GetNewClosure()) ({
+            param($D, $R) $regAt480.Count++; @{ outcome = 'NoAction'; reason = 'reg ok'; deleted = $false }
+        }.GetNewClosure()) 2>$null 3>$null
+        $expectedReg = if ($rc.ExpectPaused) { 0 } else { 1 }
+        $expectedState = if ($rc.ExpectPaused) { 'Paused' } else { 'On' }
+
+        Check "R8 ($($rc.Name)): 0 early callbacks, state=$expectedState, regular480=$expectedReg, status read-only" (
+            $snapR8.Due -eq '' -and $snapR8.System.State -eq $expectedState -and $bytesUnchanged -and
+            $normAt5.Count -eq 0 -and $quickAt5.Count -eq 0 -and $regAt480.Count -eq $expectedReg
+        ) "due=$($snapR8.Due) st=$($snapR8.System.State) n5=$($normAt5.Count) q5=$($quickAt5.Count) r480=$($regAt480.Count)"
+    }
+
+    # --- R9: Handle timestamps that overflow deadline calculations ---
+    $maxFt = 2650467743999999999L
+    $r9RetryObj = $r8ValidJson | ConvertFrom-Json
+    $r9RetryObj.attempt.startedFileTimeUtc = $maxFt
+    $r9RetryObj.attempt.completedFileTimeUtc = $maxFt
+    $r9RetryJson = ($r9RetryObj | ConvertTo-Json -Compress -Depth 6)
+
+    # 1. Extreme retry record (started=completed=MaxFileTime) with an independently due Data drive.
+    $regR9Retry = New-FakeRegistry @{
+        SystemSchedule      = '1:480'
+        SystemScheduleState = $r9RetryJson
+        DataSchedule        = '1:480'
+    }
+    $r9RetryThrew = $false
+    $snapR9Retry = $null
+    $r9RetryRuns = [Collections.Generic.List[string]]::new()
+    try {
+        $snapR9Retry = Get-DiskJanitorStatusSnapshot $regR9Retry $r7SignIn $r7T.AddMinutes(5)
+        $null = Invoke-DiskJanitorDispatch $regR9Retry ({ $r7T.AddMinutes(5) }.GetNewClosure()) ({ $r7SignIn }.GetNewClosure()) ({
+            param($D, $R) $r9RetryRuns.Add($D); @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+        }.GetNewClosure()) 2>$null
+        # Repeat poll: no duplicate Data callback.
+        $null = Invoke-DiskJanitorDispatch $regR9Retry ({ $r7T.AddMinutes(5).AddSeconds(30) }.GetNewClosure()) ({ $r7SignIn }.GetNewClosure()) ({
+            param($D, $R) $r9RetryRuns.Add("$D-dup"); @{ outcome = 'NoAction'; reason = 'dup'; deleted = $false }
+        }.GetNewClosure()) 2>$null
+    } catch { $r9RetryThrew = $true }
+    Check 'R9 extreme retry timestamps (MaxFileTime): no throw, System=0 callbacks, Data=1 callback, no dup' (
+        -not $r9RetryThrew -and $snapR9Retry.Due -eq 'Data' -and ($r9RetryRuns -join ',') -eq 'Data'
+    ) "threw=$r9RetryThrew due=$($snapR9Retry.Due) runs=$($r9RetryRuns -join ',')"
+
+    # 2. Extreme regular anchor (MaxFileTime) without retry: no throw, no silent rewrite, Data still runs once.
+    $r9AnchorJson = ConvertTo-DiskJanitorScheduleStateJson ([ordered]@{
+        version = 2; drive = 'System'; scheduleBound = $true; enabled = $true; minutes = 1440; generation = 'gen-r9-anchor'
+        anchorFileTimeUtc = $maxFt; lastSuccessFileTimeUtc = $null; lastOutcome = $null; lastOutcomeAttemptFileTimeUtc = $null
+        attempt = $null; retry = $null
+    })
+    $regR9Anchor = New-FakeRegistry @{ SystemSchedule = '1:1440'; SystemScheduleState = $r9AnchorJson; DataSchedule = '1:480' }
+    $r9AnchorThrew = $false
+    $snapR9Anchor = $null
+    $r9AnchorRuns = [Collections.Generic.List[string]]::new()
+    try {
+        $snapR9Anchor = Get-DiskJanitorStatusSnapshot $regR9Anchor $r7SignIn $r7T.AddMinutes(5)
+        $null = Invoke-DiskJanitorDispatch $regR9Anchor ({ $r7T.AddMinutes(5) }.GetNewClosure()) ({ $r7SignIn }.GetNewClosure()) ({
+            param($D, $R) $r9AnchorRuns.Add($D); @{ outcome = 'NoAction'; reason = 'ok'; deleted = $false }
+        }.GetNewClosure()) -Quick 2>$null
+    } catch { $r9AnchorThrew = $true }
+    Check 'R9 extreme regular anchor (MaxFileTime): no throw, System=0 callbacks, history not rewritten, Data=1 callback' (
+        -not $r9AnchorThrew -and $snapR9Anchor.Due -eq 'Data' -and ($r9AnchorRuns -join ',') -eq 'Data' -and
+        ([string]$regR9Anchor.Store['SystemScheduleState'] -ceq $r9AnchorJson)
+    ) "threw=$r9AnchorThrew due=$($snapR9Anchor.Due) runs=$($r9AnchorRuns -join ',')"
+
+    # 3. Both sides of representable deadline boundaries for 5m (ordinal 1) and 15m (ordinal 2) delays.
+    $maxDt = [datetime]::FromFileTimeUtc($maxFt)
+    foreach ($bnd in @(
+        @{ Name = '5m exact boundary (representable)'; Ord = 1; Delay = 5; Start = $maxDt.AddMinutes(-5); ExpectValid = $true },
+        @{ Name = '5m +1 tick past boundary (overflow)'; Ord = 1; Delay = 5; Start = $maxDt.AddMinutes(-5).AddTicks(1); ExpectValid = $false },
+        @{ Name = '15m exact boundary (representable)'; Ord = 2; Delay = 15; Start = $maxDt.AddMinutes(-15); ExpectValid = $true },
+        @{ Name = '15m +1 tick past boundary (overflow)'; Ord = 2; Delay = 15; Start = $maxDt.AddMinutes(-15).AddTicks(1); ExpectValid = $false }
+    )) {
+        $bndSession = $bnd.Start.AddHours(-1)
+        $bndReason = if ($bnd.Ord -eq 1) { 'Regular' } else { 'Retry' }
+        $bndDueFt = if ($bnd.ExpectValid) { $maxFt } else { $maxFt }
+        $bndJson = ConvertTo-DiskJanitorScheduleStateJson ([ordered]@{
+            version = 2; drive = 'System'; scheduleBound = $true; enabled = $true; minutes = 1440; generation = 'gen-r9-bnd'
+            anchorFileTimeUtc = $bndSession.ToFileTimeUtc(); lastSuccessFileTimeUtc = $null; lastOutcome = 'Failed: timeout'
+            lastOutcomeAttemptFileTimeUtc = $bnd.Start.ToFileTimeUtc()
+            attempt = [ordered]@{
+                id = 'cccccccccccccccccccccccccccccccc'; drive = 'System'; reason = $bndReason
+                startedFileTimeUtc = $bnd.Start.ToFileTimeUtc(); completedFileTimeUtc = $bnd.Start.ToFileTimeUtc()
+                generation = 'gen-r9-bnd'; sessionFileTimeUtc = $bndSession.ToFileTimeUtc()
+                state = 'Completed'; retryOrdinal = ($bnd.Ord - 1); outcome = 'Failed'; reasonText = 'timeout'; retryEligible = $true
+            }
+            retry = [ordered]@{
+                dueFileTimeUtc = $bndDueFt; ordinal = $bnd.Ord; issuingAttemptId = 'cccccccccccccccccccccccccccccccc'
+                generation = 'gen-r9-bnd'; sessionFileTimeUtc = $bndSession.ToFileTimeUtc(); drive = 'System'
+            }
+        })
+        $regBnd = New-FakeRegistry @{ SystemSchedule = '1:1440'; SystemScheduleState = $bndJson; DataSchedule = '0:1440' }
+        $bndThrew = $false; $bndValid = $null
+        try {
+            $bndSched = Read-DiskJanitorSchedule $regBnd 'System'
+            $bndValid = Get-DiskJanitorValidRetry $bndSession $bndSched $regBnd 'System'
+        } catch { $bndThrew = $true }
+        Check "R9 boundary ($($bnd.Name)): no throw and valid=$($bnd.ExpectValid)" (
+            -not $bndThrew -and ([bool]($null -ne $bndValid) -eq $bnd.ExpectValid)
+        ) "threw=$bndThrew valid=$($null -ne $bndValid)"
+    }
 } finally { Remove-Item -LiteralPath $logDirectory -Recurse -Force -ErrorAction SilentlyContinue }
 
 Remove-Item -LiteralPath $output -Force -ErrorAction SilentlyContinue
