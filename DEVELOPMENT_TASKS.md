@@ -42,7 +42,7 @@ git diff --cached --check
 | ID | Assignment | Priority | Minutes | Requires | Status | Implementation SHA | Review |
 |---|---|---|---:|---|---|---|---|
 | [T01](#t01) | Retention authorization | P0 | 20–30 | — | Done | `7fb0cf7` | Passed |
-| [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Done | `ace0bc7` | Pending |
+| [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Partial | `ace0bc7` | Changes requested |
 | [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Ready | — | Pending |
 | [T04](#t04) | Readable chart and overlapping points | P1 | 60 | T03 | Ready | — | Pending |
 | [T05](#t05) | Range and navigation controls | P1 | 60 | T04 | Ready | — | Pending |
@@ -137,6 +137,46 @@ In `StorageChronicle.Core/SqliteSnapshotRepository.Maintenance.cs`, `SaveRetenti
 - **Deliver** — Consume each retry before dispatch. Bind it to a sign-in and per-drive schedule generation. Coordinate schedule saves and result commits across processes.
 - **Boundary** — No new recording service, interval changes or extra retries.
 - **Accept when** — Simulate interruption after deletion, a stale retry 30 seconds after sign-in, an interval change during work and disable/re-enable with identical settings. No early replay. Valid retries still work. UI and dispatcher agree.
+
+#### Required T02 follow-up — Independent review of `ace0bc7`
+
+**Resume T02.** Start with R1–R3, which determine whether automatic cleanup may run. Complete all six findings under this ID. If the hour expires, keep the row `Partial` and record the first unchecked case and the exact next step. Preserve the original interruption, sign-in, schedule-save and concurrency tests.
+
+Use `scripts/tests/Test-JanitorScheduling.ps1` and `StorageChronicle.Tests/SchedulingPolicyTests.cs` for shared cases. Start with an isolated fake registry, a 480-minute interval and sign-in a day before T. Have a synthetic worker time out before deletion at T. Clone the resulting state for each mutation. Compare Windows PowerShell 5.1 dispatch, quick dispatch, read-only status and .NET timing using the same UTC inputs. Count callbacks by drive and reason. Never invoke a live cleanup worker.
+
+**R1 · High — Reject contradictory or malformed retries**
+
+- [ ] In separate fixtures, change the first deadline to T + 5 seconds and poll at T + 10 seconds, remove the completion time, change the issuing outcome to `Cleaned`, replace `ordinal` with `[1]`, or rename it to `ORDINAL`. Poll the latter four at T + 5 minutes. All five dispatched during review. The last two also disagreed with .NET.
+- [ ] Align the JSON readers and `Get-DiskJanitorValidRetry` in `scripts/diskjanitor/DiskJanitorSchedule.ps1` with `ValidRetryFor` in `StorageChronicle.Core/DiskJanitorSchedule.cs`. Require exact property names and scalar types, a completed eligible failure with coherent timestamps, matching identity, reason and ordinal, and the correct deadline for that attempt. Reject ambiguous state without inferring permission from compatibility values.
+- [ ] Require zero early callbacks and no advertised retry for every invalid case. Preserve valid regular timing and history. Prove a valid retry runs once at T + 5 minutes and a second eligible retry once at T + 20 minutes, with no third retry. An earlier regular check still supersedes a retry.
+
+**R2 · High — Bind authorization to the originating drive**
+
+- [ ] Give System and Data identical enabled legacy schedules. Anchor Data at T and prove it is idle at T + 5 minutes. Copy only `SystemScheduleState` into `DataScheduleState`. The reviewed dispatcher ran a Data retry because both schedules derived `legacy:1:480`.
+- [ ] Persist the canonical drive key with the issuing attempt and retry. Verify both against the independently selected drive when reading, claiming and committing. A missing or mismatched binding must never authorize early work. Preserve legitimate regular schedules and historical evidence when upgrading older records. Document compatibility and rollback.
+- [ ] Test a copied whole record and a transplanted retry alone across System, Data and an enrolled volume. Include both legacy and explicitly saved schedules. Require zero target retries, unchanged source state when evaluating the target, and one legitimate source retry when due.
+
+**R3 · High — Retry only known transient failures before deletion**
+
+- [ ] Exercise `Test-DiskJanitorTransient` through the dispatcher. Windows errors 5 (access denied) and 87 (invalid parameter), and `PathTooLongException` all scheduled retries. Cover wrapped exceptions, unknown I/O errors, invalid settings and `UnauthorizedAccessException` too.
+- [ ] Classify by specific exception and native error code. Default unknown failures to ordinary cadence. Replace generic “locked” exceptions in positive fixtures with a real sharing or lock violation code. Retain timeout coverage. Require no retry for permanent failures, partial deletion or uncertain progress, even when the final exception looks transient.
+
+**R4 · Medium — Report the outcome of the correct attempt**
+
+- [ ] Complete one check, then capture state inside the next worker before it returns. `DashboardSummary.DescribeLastCheck` combined the new start time with the previous success. Repeat with a schedule save during that worker and with interrupted recovery.
+- [ ] Associate each outcome with its own attempt and timestamp. Show a current attempt as in progress or unfinished until a matching result arrives. Show a recovered interruption accurately. A superseded worker must never appear as a new success or an active check under a different generation. Verify both Dashboard and DiskJanitor schedule text in `scripts/tests/Test-DashboardUi.ps1`.
+
+**R5 · Medium — Isolate retry maintenance failures by drive**
+
+- [ ] Disable System, seed a stale `SystemNextRetry`, make its deletion throw an I/O error and leave Data due. The reviewed poll aborted before Data ran. Also inject a failed state write while clearing a disabled drive's retry.
+- [ ] Handle each drive's maintenance failure independently in `Clear-DisabledDiskJanitorRetries` and its callers, including the production precheck. Skip the affected drive safely, log a diagnostic and continue with independently authorized drives. Preserve shared lock requirements. Assert zero System callbacks, exactly one Data callback, no duplicate on repeat polling and safe recovery after the error clears.
+
+**R6 · Medium — Preserve legacy attempt history after saving**
+
+- [ ] Start with a legacy schedule, last attempt, last successful check and outcome, with no versioned state. Save a different interval and reopen. The reviewed app lost the displayed attempt time even though the outcome survived.
+- [ ] Preserve the historical timestamp and matching outcome through both `DiskJanitorScheduleStore.Save` and `Save-DiskJanitorSchedule`, serialization and reload. Keep history separate from the new timing anchor. Never invent a session, attempt ID or retry authorization for legacy history. Verify repeated saves, disable/re-enable, missing history and a failed last attempt after an earlier success. Check both UI surfaces.
+
+**Completion gate** — Demonstrate each regression on the reviewed build and record the corrected result. Run the Release build, solution tests and the isolated `Test-JanitorScheduling.ps1`, `Test-JanitorLifecycle.ps1`, `Test-JanitorEndToEnd.ps1`, `Test-DashboardUi.ps1`, `Test-EnrolledDriveUi.ps1` and `Test-JanitorLayout.ps1` harnesses under `scripts/tests`. Follow the ordering and safety rules above. Record per-finding evidence, counts, tested SHA and remaining limits in the handoff log. Only after all six pass, update the row to `Done` with the new implementation SHA and `Pending` independent review.
 
 ### T03
 
@@ -463,6 +503,14 @@ Limits/risks: Physical Windows sign-out/sign-in, sleep/resume, lock/unlock, hard
 Next eligible ID: T03 (pending independent review of T02)
 Independent review: Pending
 ```
+
+#### 2026-12-15 · T02 independent review · Codex
+
+- **Partial / Changes requested** — Reviewed `ace0bc7` with tracker commit `d47481f` on local `main`. This supersedes the preceding T02 handoff. Resume [T02](#t02) before selecting another task by default.
+- **Passed** — Release build with warnings treated as errors and NuGet auditing disabled, 327/327 .NET tests, 147 scheduling, 25 lifecycle, 13 end-to-end, 16 Dashboard UI and 8 enrolled-drive UI checks. Layout reported zero failures. Git whitespace checks passed.
+- **Independent checks** — An interrupted retry at T + 5 minutes stayed consumed until the regular check at T + 485 minutes. A new sign-in waited 480 minutes. Saving a 720-minute schedule during work prevented the old five-minute retry.
+- **Changes required** — Synthetic probes reproduced malformed retry acceptance (R1), cross-drive retry transfer (R2), retries for permanent errors (R3), false completion text (R4), a disabled drive blocking a due drive (R5) and missing legacy attempt time after save (R6). See the T02 card for fixtures and acceptance checks.
+- **Limits and next step** — No live schedules, installed engine or personal data were touched. Physical sign-in, power loss and Task Scheduler recovery remain unverified. Start with the R1 deadline regression and keep all six fixes under T02.
 
 [repair]: docs/superpowers/plans/2026-12-12-storagechronicle-v0.2.2-repairs.md
 [chart]: docs/superpowers/plans/2026-12-15-free-space-history.md
