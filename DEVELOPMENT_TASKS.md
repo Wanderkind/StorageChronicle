@@ -42,7 +42,7 @@ git diff --cached --check
 | ID | Assignment | Priority | Minutes | Requires | Status | Implementation SHA | Review |
 |---|---|---|---:|---|---|---|---|
 | [T01](#t01) | Retention authorization | P0 | 20–30 | — | Done | `7fb0cf7` | Passed |
-| [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Done | `714f94a` | Pending |
+| [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Done | `c09a56b` | Pending |
 | [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Ready | — | Pending |
 | [T04](#t04) | Readable chart and overlapping points | P1 | 60 | T03 | Ready | — | Pending |
 | [T05](#t05) | Range and navigation controls | P1 | 60 | T04 | Ready | — | Pending |
@@ -138,11 +138,25 @@ In `StorageChronicle.Core/SqliteSnapshotRepository.Maintenance.cs`, `SaveRetenti
 - **Boundary** — No new recording service, interval changes or extra retries.
 - **Accept when** — Simulate interruption after deletion, a stale retry 30 seconds after sign-in, an interval change during work and disable/re-enable with identical settings. No early replay. Valid retries still work. UI and dispatcher agree.
 
-#### Required T02 follow-up — Independent review of `6700495`
+#### T02 follow-up — Review of `714f94a`
 
-**Resume T02 with R7.** An ordinary upgrade can start a check early. R8 and R9 cover damaged state in synthetic fixtures. Keep all three under T02. If the hour expires, leave the row `Partial` and record the first unchecked case and the next step. Preserve the original interruption, sign-in, schedule-save, concurrency and R1–R6 regressions.
+**Implemented in `c09a56b`.** Independent review is pending. Use the fixtures below to verify the fixes.
 
-Add failing cases against `6700495` in `scripts/tests/Test-JanitorScheduling.ps1` and `StorageChronicle.Tests/SchedulingPolicyTests.cs`. Use the same raw records and injected UTC clocks in Windows PowerShell 5.1 and .NET. Give normal dispatch, quick dispatch and read-only status independent copies of the fake registry. Compare callback counts, reasons and advertised deadlines. Verify both UI surfaces with `scripts/tests/Test-DashboardUi.ps1` in a sandbox. Never touch live settings or cleanup targets.
+**R10 · High — Keep legacy schedules working on the first poll**
+
+- [x] Start Windows PowerShell 5.1 without a loaded JSON parser. Give System a 480-minute schedule with a due legacy QWord timestamp and no `ScheduleState`. Read status without writes, verify the precheck sees work and require one callback across two polls. Keep integer validation independent of lazily compiled JSON types.
+
+**R11 · High — Match identifiers exactly and reject malformed Unicode**
+
+- [x] Test embedded nulls in drive names, attempt states, retry IDs and generations. Reject invalid UTF-16 in keys or values without throwing, including lone surrogate escapes. Preserve a valid supplementary character. Require identical authorization decisions in Windows PowerShell and .NET, no early retry and no UI crash.
+
+**R12 · High — Block retries when the regular deadline is unavailable**
+
+- [x] Pair an otherwise valid due retry with a maximum FILETIME anchor. Verify read-only status, normal and quick dispatch, .NET timing and both UI surfaces. Require no advertised retry, zero callbacks for the affected drive, unchanged history and one callback for the independently due peer.
+
+#### Earlier T02 follow-up — Independent review of `6700495`
+
+The original R7–R9 cases passed on `714f94a`. Preserve the upgrade, raw JSON, deadline and concurrency fixtures alongside R1–R6.
 
 **R7 · High — Preserve the last attempt's timing across upgrades**
 
@@ -162,7 +176,7 @@ Add failing cases against `6700495` in `scripts/tests/Test-JanitorScheduling.ps1
 - [x] Guard retry additions, regular interval arithmetic, sign-in boundaries and display rounding before they overflow. Cover `Get-DiskJanitorValidRetry`, `NextCheckUtc` and their callers. Report invalid timing as paused or unavailable without throwing, wrapping, treating the drive as immediately due or silently rewriting history.
 - [x] Test both sides of representable deadline boundaries for the 5- and 15-minute delays and the maximum regular interval. Require zero callbacks for the affected drive, one for an independently due second drive and no duplicate on a repeated poll. Confirm both UI surfaces remain usable and a valid control retains its expected deadline.
 
-**Completion gate** — Record the failing and fixed results for R7–R9. Run the Release build with warnings as errors, solution tests, Git whitespace checks and the isolated `Test-JanitorScheduling.ps1`, `Test-JanitorLifecycle.ps1`, `Test-JanitorEndToEnd.ps1`, `Test-DashboardUi.ps1`, `Test-EnrolledDriveUi.ps1` and `Test-JanitorLayout.ps1` harnesses under `scripts/tests`. Follow the ordering and safety rules above. Record counts, tested SHA and remaining limits in the handoff log. After all three fixes and required regressions pass, commit the implementation locally and update the tracker separately to `Done` with the new SHA and `Pending` independent review.
+**T02 verification** — Run the Release build with warnings as errors, solution tests, Git whitespace checks and the isolated `Test-JanitorScheduling.ps1`, `Test-JanitorLifecycle.ps1`, `Test-JanitorEndToEnd.ps1`, `Test-DashboardUi.ps1`, `Test-EnrolledDriveUi.ps1` and `Test-JanitorLayout.ps1` harnesses under `scripts/tests`. Follow the ordering and safety rules above. Record counts, tested SHA and remaining limits in the handoff log.
 
 #### Earlier T02 follow-up — Independent review of `ace0bc7`
 
@@ -575,6 +589,20 @@ Limits/risks: Physical Windows sign-out/sign-in, sleep/resume, lock/unlock, hard
 Next eligible ID: T03 (pending independent review of T02)
 Independent review: Pending
 ```
+
+#### 2026-12-15 · T02 follow-up review · Codex
+
+- **Changes requested** — Reviewed implementation `714f94a` at `f734f0a`. The original R7–R9 reproductions passed. A fresh PowerShell process skipped due legacy work before the JSON parser loaded (R10). Unicode mutations led to inconsistent decisions or exceptions (R11). An otherwise valid retry ran despite an unrepresentable regular deadline (R12).
+- **Evidence** — The Release build and 334 .NET, 206 scheduling, 25 lifecycle, 13 end-to-end, 25 Dashboard and 8 enrolled-drive checks passed. Layout initially passed 41/42, then 42/42 twice. The first failed measurement was unavailable. R11 and R12 used deliberately damaged records.
+
+#### 2026-12-15 · T02 follow-up 3 · Codex
+
+- **Done / Pending independent review** — Started on `main` at `f734f0a`. Implementation and regressions are in `c09a56b`. The new tests initially failed 11 PowerShell checks and both focused .NET tests against the previous implementation.
+- **R10** — Removed the dependency on dynamically compiled JSON types from integer and FILETIME readers. Windows PowerShell 5.1 now sees the due legacy schedule before the first JSON read. The first poll runs once and the second stays idle. Separate normal and quick probes both ran one worker on their own fresh registry copies.
+- **R11** — PowerShell now compares authorization fields ordinally. Both parsers validate decoded UTF-16 keys and values. Altered identities and lone surrogates yielded no early callback, and a valid escaped surrogate pair retained its retry.
+- **R12** — Status and dispatch require a representable regular deadline before authorizing a retry. With a maximum FILETIME anchor the affected drive stayed idle, its stored record was unchanged, and its due peer ran once in each isolated dispatch mode. Both UI surfaces withheld the retry. An additional PowerShell/.NET comparison matched 256 deadlines, including 121 unavailable cases.
+- **Verification** — Restored with NuGet auditing disabled. Release build with warnings as errors passed with zero warnings and errors. `dotnet test StorageChronicle.slnx -c Release --no-build` passed 336/336, with zero skipped. Windows PowerShell harnesses passed 218 scheduling, 25 lifecycle, 13 end-to-end, 29 Dashboard UI, 8 enrolled-drive UI and 42 layout checks. The prior intermittent layout failure did not recur. Git whitespace checks passed.
+- **Limits and next step** — Used synthetic workers, registry fixtures and sandboxed UI. Physical sign-in, hard shutdown and live Task Scheduler recovery remain unverified. No deployment or live schedule changes. Request a fresh independent review of `c09a56b`. The next eligible assignment is [T03](#t03).
 
 [repair]: docs/superpowers/plans/2026-12-12-storagechronicle-v0.2.2-repairs.md
 [chart]: docs/superpowers/plans/2026-12-15-free-space-history.md
