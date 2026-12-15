@@ -69,20 +69,7 @@ Check 'launcher starts for an enabled enrolled drive' (Test-Launch @{ SystemSche
 Check 'launcher ignores unrelated values' (-not (Test-Launch @{ SystemSchedule = '0:30'; DataSchedule = '0:30'; OtherSchedule = '1:30'; VolumeXSchedule = '1:30' }))
 Check 'launcher treats invalid schedules as off' (-not (Test-Launch @{ SystemSchedule = '1:0'; DataSchedule = '1:1441' }))
 
-function New-FakeRegistry([hashtable]$Values) {
-    $store = @{} + $Values
-    $writes = [Collections.Generic.List[string]]::new()
-    $registry = [pscustomobject]@{ Store = $store; Writes = $writes }
-    $registry | Add-Member ScriptMethod GetValue { param($name, $default) if ($this.Store.ContainsKey($name)) { $this.Store[$name] } else { $default } }
-    $registry | Add-Member ScriptMethod SetValue {
-        param($name, $value, $kind)
-        $this.Store[$name] = switch ([string]$kind) { 'QWord' { [long]$value } 'DWord' { [int]$value } default { [string]$value } }
-        $this.Writes.Add($name)
-    }
-    $registry | Add-Member ScriptMethod DeleteValue { param($name, $throw) if ($this.Store.ContainsKey($name)) { $this.Store.Remove($name); $this.Writes.Add("-$name") } }
-    $registry | Add-Member ScriptMethod GetValueNames { [string[]]@($this.Store.Keys) }
-    return $registry
-}
+. (Join-Path $PSScriptRoot 'JanitorRetryCases.ps1')
 
 # R10 must run first in this fresh powershell.exe, before any versioned JSON is parsed.
 function Test-LegacyFirstPoll {
@@ -1438,6 +1425,39 @@ try {
         Check "R9 boundary ($($bnd.Name)): no throw and valid=$($bnd.ExpectValid)" (
             -not $bndThrew -and ([bool]($null -ne $bndValid) -eq $bnd.ExpectValid)
         ) "threw=$bndThrew valid=$($null -ne $bndValid)"
+    }
+    # A 0.2.1 save can also arrive while the worker holds the execution lock.
+    # Capture the in-progress store before the worker returns to test recovery too.
+    $r15Key = New-FakeRegistry @{ SystemSchedule='1:480'; DataSchedule='0:480' }
+    $r15Saved = $r7T.AddSeconds(30)
+    $r15Crash = @{}
+    $null = Invoke-DiskJanitorDispatch $r15Key { $r7T } { $r7SignIn } {
+        $r15Key.Store.SystemLastAutomaticCheck = $r15Saved.ToFileTimeUtc()
+        $r15Crash.Store = Copy-FakeRegistryStore $r15Key
+        throw [TimeoutException]::new('fixture timeout during legacy save')
+    } -WriteLog {}
+    foreach ($path in 'commit','recovery') {
+        $probe = if ($path -eq 'commit') { $r15Key } else { New-FakeRegistry $r15Crash.Store }
+        $ticksSeen = [Collections.Generic.List[long]]::new()
+        $deadline = $r15Saved.AddMinutes(480)
+        foreach ($tick in $r7T.AddMinutes(5),$r7T.AddMinutes(480),$deadline,$deadline) {
+            $null = Invoke-DiskJanitorDispatch $probe { $tick } { $r7SignIn } {
+                param($d,$result) $ticksSeen.Add($tick.Ticks); $result.outcome = 'NoAction'
+            } -Quick -WriteLog {}
+        }
+        Check "R15 $path preserves the new legacy timer during a check" (
+            $ticksSeen.Count -eq 1 -and $ticksSeen[0] -eq $deadline.Ticks
+        )
+    }
+
+    foreach ($group in 'R13','R14','R15') {
+        foreach ($sample in Get-JanitorRetryCases $group) {
+            $expectedState = if ($sample.Paused) { 'Paused' } else { 'On' }
+            Check "$group $($sample.Name)" ($sample.ReadOnly -and $sample.Visible -and
+                $sample.State -eq $expectedState -and $sample.Due -eq $sample.Expected -and
+                $sample.Normal -eq $sample.Expected -and $sample.Quick -eq $sample.Expected
+            ) "state=$($sample.State) due=$($sample.Due) normal=$($sample.Normal) quick=$($sample.Quick) visible=$($sample.Visible)"
+        }
     }
 } finally { Remove-Item -LiteralPath $logDirectory -Recurse -Force -ErrorAction SilentlyContinue }
 

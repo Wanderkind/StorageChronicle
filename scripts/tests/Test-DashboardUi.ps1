@@ -313,7 +313,7 @@ try {
     # R8 & R9 UI regressions: ambiguous JSON (duplicate root property / invalid state type) must show Paused
     # without modifying stored bytes, and extreme overflowing timestamps (MaxFileTime) must show Unavailable
     # without crashing on either Dashboard or DiskJanitor NextRunText.
-    foreach ($scenario in 'R8/R9', 'R11/R12') {
+    foreach ($scenario in 'R8/R9', 'R11/R12', 'R14 depth', 'R14 positive', 'R14 negative') {
         $sandboxR89 = & (Join-Path $PSScriptRoot 'New-JanitorSandbox.ps1')
         try {
             $regPathR89 = Join-Path $sandboxR89 'registry.json'
@@ -342,6 +342,16 @@ try {
                 $dataState.retry.sessionFileTimeUtc = $session.ToFileTimeUtc()
                 $dataState.retry.dueFileTimeUtc = $startUtc.AddMinutes(5).ToFileTimeUtc()
                 $r9ExtremeJson = $dataState | ConvertTo-Json -Compress -Depth 6
+            }
+            if ($scenario -like 'R14 *') {
+                $extraValue = switch ($scenario) {
+                    'R14 depth' { ('[' * 32) + (']' * 32) }
+                    'R14 positive' { '1e400' }
+                    'R14 negative' { '-1e400' }
+                }
+                # Remove the R8 duplicate key so only the added field can pause System.
+                $baseJson = $r8AmbiguousJson.Replace('"drive":"Data",','')
+                $r8AmbiguousJson = '{"extra":' + $extraValue + ',' + $baseJson.Substring(1)
             }
             $regMapR89 = [ordered]@{}
             foreach ($p in $regDataR89.PSObject.Properties) { $regMapR89[$p.Name] = $p.Value }

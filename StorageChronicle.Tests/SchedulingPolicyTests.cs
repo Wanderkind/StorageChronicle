@@ -189,6 +189,10 @@ public sealed class SchedulingPolicyTests
             (true, 480, null, 480, 485, "r1-upper-ordinal", 485),
             (true, 480, null, 480, 485, "r2-foreign-drive", 485),
             (true, 480, null, 480, 485, "r2-missing-drive", 485),
+            (true, 480, null, 480, 485, "r14-depth32", 485),
+            (true, 480, null, 480, 485, "r14-depth33", 485),
+            (true, 480, null, 480, 485, "r14-overflow", 485),
+            (true, 480, null, 480, 485, "r14-negative-overflow", 485),
         ];
 
         Dictionary<string, object?> BuildStore(bool enabled, int minutes, int? anchor, int? attempt, int? retry, string retryKind)
@@ -249,6 +253,16 @@ public sealed class SchedulingPolicyTests
                 json = json.Replace("\"ordinal\":1", "\"ordinal\":[1]");
             else if (retryKind == "r1-upper-ordinal")
                 json = json.Replace("\"ordinal\":1", "\"ORDINAL\":1");
+            string? extra = retryKind switch
+            {
+                "r14-depth32" => new string('[', 31) + new string(']', 31),
+                "r14-depth33" => new string('[', 32) + new string(']', 32),
+                "r14-overflow" => "1e400",
+                "r14-negative-overflow" => "-1e400",
+                _ => null
+            };
+            if (extra is not null)
+                json = "{\"extra\":" + extra + "," + json[1..];
             store["SystemScheduleState"] = json;
             return store;
         }
@@ -307,6 +321,66 @@ public sealed class SchedulingPolicyTests
             Assert.False(DiskJanitorCheckState.Empty.IsDue(new DiskJanitorSchedule(true, 30), (DateTime?)null, SignIn.AddMinutes(60)));
         }
         finally { File.Delete(path); }
+    }
+
+    private sealed record RetryCase(string Name, long Start, string Raw, long? Last, bool Paused,
+        int Expected, bool Visible, bool ReadOnly, string State, int Due, int Normal, int Quick);
+
+    [Theory]
+    [InlineData("R13", 4)]
+    [InlineData("R14", 5)]
+    [InlineData("R15", 3)]
+    public async Task WindowsDispatcherAndAppAgreeOnPersistedRetries(string group, int count)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (string argument in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+            RepositoryFiles.Path("scripts", "tests", "JanitorRetryCases.ps1"), "-ExportGroup", group })
+            start.ArgumentList.Add(argument);
+        using var process = Process.Start(start)!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        var errors = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode == 0, await errors);
+        var cases = System.Text.Json.JsonSerializer.Deserialize<RetryCase[]>(await output)!;
+        Assert.Equal(count, cases.Length);
+        var failures = new List<string>();
+        foreach (var sample in cases)
+        {
+            // The character buffer must survive the process boundary even for malformed UTF-16.
+            byte[] bytes = Convert.FromBase64String(sample.Raw);
+            var chars = new char[bytes.Length / sizeof(char)];
+            Buffer.BlockCopy(bytes, 0, chars, 0, bytes.Length);
+            string raw = new(chars);
+            if (sample.Name == "external damage") Assert.Contains('\ud800', raw);
+            var stored = DiskJanitorScheduleStore.ReadDrive("System", key => key switch
+            {
+                "SystemSchedule" => "1:480",
+                "SystemScheduleState" => raw,
+                "SystemLastAutomaticCheck" => sample.Last,
+                _ => null
+            });
+            var schedule = stored.Schedule.Schedule;
+            var t = DateTime.FromFileTimeUtc(sample.Start);
+            var signIn = t.AddDays(-1);
+            var due = t.AddMinutes(5);
+            var dashboard = DashboardSummary.DescribeAutomaticCheck("System", stored.Schedule, signIn, stored.State, true, due);
+            string tab = DashboardSummary.DescribeLastCheck(stored.State, schedule, signIn);
+            bool eligible = sample.Expected == 1;
+            bool appDue = stored.State.IsDue(schedule, signIn, due);
+            if (!sample.ReadOnly || !sample.Visible || sample.State != (sample.Paused ? "Paused" : "On") ||
+                sample.Due != sample.Expected || sample.Normal != sample.Expected || sample.Quick != sample.Expected ||
+                stored.Schedule.IsPaused != sample.Paused || appDue != eligible ||
+                (dashboard.State == AutomaticCheckState.Paused) != sample.Paused ||
+                (dashboard.NextUtc == due) != eligible || tab.Contains("Retry about", StringComparison.Ordinal) != eligible)
+                failures.Add($"{sample.Name}: PS={sample.State}, normal={sample.Normal}, quick={sample.Quick}, .NET={dashboard.State}, due={appDue}");
+            if (sample.Name is "cut" or "control" && !tab.Contains("\U0001f600", StringComparison.Ordinal))
+                failures.Add($"{sample.Name}: lost supplementary character");
+            if (sample.Last is long last && dashboard.NextUtc != DateTime.FromFileTimeUtc(last).AddMinutes(480).AddSeconds(-5))
+                failures.Add($"{sample.Name}: did not honor the legacy save time");
+        }
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
     }
 
     [Fact]

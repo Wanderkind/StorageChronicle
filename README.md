@@ -111,6 +111,8 @@ Everything stays on this PC. The snapshot database contains file names and paths
 
 **Compatibility:** app 0.2 needs engine 2.x (`cleanup-plan-v1`). Engine 2.x refuses the unrestricted manual run of older apps and asks you to update. Older engines read D: plans of version 1 to 3 only, so a plan that uses a filename pattern (version 4) makes them stop instead of guessing.
 
+**Upgrade the app and DiskJanitor together.** Close older app instances, update StorageChronicle and run the DiskJanitor installer from the same release before editing schedules. App 0.2.1 can reset a legacy schedule's timer without updating the newer retry record. A later legacy save cancels retries from the previous check. Use the matching app to manage upgraded schedules.
+
 **Upgrading to 0.2.1:**
 - **Schedules:** a System or D: schedule that was never saved used to mean "on, every 30 minutes"; it now means off. The installer records missing System and D: schedules as off (`0:30`). Saved schedules, on or off, and their intervals are kept. If you relied on the old default, turn the drive on again on its tab and select **Save schedule**.
 - **Backups:** older backup files are not recorded in the catalog, so they are never removed by the app; delete them yourself when you no longer need them. New backups are recorded from now on.

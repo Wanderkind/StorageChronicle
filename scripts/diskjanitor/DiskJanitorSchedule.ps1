@@ -192,9 +192,12 @@ namespace DiskJanitor
 
         private object ReadValue(int depth)
         {
-            if (depth > 32) throw new FormatException("JSON nesting too deep.");
             if (_pos >= _text.Length) throw new FormatException("Unexpected end of JSON.");
             char c = _text[_pos];
+            // Match JsonDocument.MaxDepth. The root is container 1 and opening
+            // container 33 is invalid even when it has no child values.
+            if (depth >= 32 && (c == '{' || c == '['))
+                throw new FormatException("JSON nesting too deep.");
             switch (c)
             {
                 case '{': return ReadObject(depth + 1);
@@ -596,7 +599,11 @@ function ConvertFrom-DiskJanitorScheduleStateJson([string]$Json) {
 }
 
 function ConvertTo-DiskJanitorScheduleStateJson($Record) {
-    ($Record | ConvertTo-Json -Compress -Depth 6)
+    $json = $Record | ConvertTo-Json -Compress -Depth 6
+    # A failed claim must leave the previous readable record intact.
+    $check = ConvertFrom-DiskJanitorScheduleStateJson $json
+    if (-not $check.Valid) { throw "Cannot persist an unreadable schedule record. $($check.Problem)" }
+    return $json
 }
 
 function Read-DiskJanitorScheduleState($Key, [string]$Drive) {
@@ -728,6 +735,12 @@ function Get-DiskJanitorValidRetry($SignIn, $Schedule, $Key, [string]$Drive) {
     $attempt = $record.attempt
     $signInFt = $signInUtc.ToFileTimeUtc()
 
+    # App 0.2.1 updates the legacy anchor on re-enable or an identical save
+    # without changing the derived generation. Only unbound records use it.
+    if (-not $record.scheduleBound) {
+        $anchor = Get-DiskJanitorTimingAnchor $Key $Drive $Schedule
+        if ($anchor -and $anchor.ToFileTimeUtc() -gt $attempt.startedFileTimeUtc) { return $null }
+    }
     if (-not [StringComparer]::Ordinal.Equals($retry.drive, $Drive) -or -not [StringComparer]::Ordinal.Equals($attempt.drive, $Drive)) { return $null }
     if (-not [StringComparer]::Ordinal.Equals($retry.generation, $Schedule.Generation)) { return $null }
     if ($retry.sessionFileTimeUtc -ne $signInFt) { return $null }
@@ -911,7 +924,7 @@ function Save-DiskJanitorSchedule($Key, [string]$Drive, [bool]$Enabled, [int]$Mi
             $existing.lastOutcome
         } else {
             $legacyOut = $Key.GetValue("${Drive}LastOutcome", $null)
-            if ($legacyOut -is [string]) { $legacyOut } else { $null }
+            if ($legacyOut -is [string]) { Repair-DispatchOutcomeText $legacyOut } else { $null }
         }
         $lastOutcomeAttemptFt = if ($null -ne $existing -and $null -ne $existing.lastOutcomeAttemptFileTimeUtc) {
             $existing.lastOutcomeAttemptFileTimeUtc
@@ -1028,13 +1041,26 @@ function Get-DiskJanitorCheckOutcome($Result, $Exception, [int]$ExitCode) {
     }
 }
 
+# Repair only outgoing human-readable text. Never normalize authorization
+# fields or JSON read from storage. A file name may contain an isolated surrogate.
+function Repair-DispatchOutcomeText([string]$Text) {
+    return [regex]::Replace($Text, '[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]', [string][char]0xfffd)
+}
+
 # Keeps reasons short and free of the profile path.
 function Protect-DispatchText([string]$Text) {
     if (-not $Text) { return '' }
     $profile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
     if ($profile) { $Text = $Text.Replace($profile, '%USERPROFILE%') }
     $Text = ($Text -replace '\s+', ' ').Trim()
-    if ($Text.Length -gt 300) { $Text = $Text.Substring(0, 300) + '...' }
+    $Text = Repair-DispatchOutcomeText $Text
+    if ($Text.Length -gt 300) {
+        $elements = [Globalization.StringInfo]::GetTextElementEnumerator($Text)
+        for ($i = 0; $i -lt 300; $i++) {
+            if (-not $elements.MoveNext()) { return $Text }
+        }
+        if ($elements.MoveNext()) { return $Text.Substring(0, $elements.ElementIndex) + '...' }
+    }
     return $Text
 }
 
@@ -1077,11 +1103,25 @@ function New-DiskJanitorWorkingRecord($Key, [string]$Drive, $Schedule) {
         generation                    = [string]$Schedule.Generation
         anchorFileTimeUtc             = $(if ($legacyAnchor) { $legacyAnchor.ToFileTimeUtc() } else { $null })
         lastSuccessFileTimeUtc        = $(if ($legacySuccess) { $legacySuccess.ToFileTimeUtc() } else { $null })
-        lastOutcome                   = $(if ($legacyOutcome -is [string]) { $legacyOutcome } else { $null })
+        lastOutcome                   = $(if ($legacyOutcome -is [string]) { Repair-DispatchOutcomeText $legacyOutcome } else { $null })
         lastOutcomeAttemptFileTimeUtc = $(if ($legacyAttempt) { $legacyAttempt.ToFileTimeUtc() } else { $null })
         attempt                       = $null
         retry                         = $null
     }
+}
+
+# An old app can reset the timer during a worker without replacing its InProgress
+# record. Under both locks, retire only the superseded claim. Keep the previous
+# terminal history and leave the newer legacy timer and settings untouched.
+function Remove-SupersededLegacyClaim($Key, [string]$Drive, $Record) {
+    if ($Record.scheduleBound -or -not [StringComparer]::Ordinal.Equals($Record.attempt.state, 'InProgress')) { return $false }
+    $saved = Read-DiskJanitorScheduleLast $Key $Drive
+    if (-not $saved -or $saved.ToFileTimeUtc() -le $Record.attempt.startedFileTimeUtc) { return $false }
+    $Record.anchorFileTimeUtc = $saved.ToFileTimeUtc()
+    $Record.attempt = $null
+    $Record.retry = $null
+    $Key.SetValue("${Drive}ScheduleState", (ConvertTo-DiskJanitorScheduleStateJson $Record), [Microsoft.Win32.RegistryValueKind]::String)
+    return $true
 }
 
 # Recovers any abandoned InProgress attempt for a drive when the caller holds the execution lock
@@ -1095,6 +1135,7 @@ function Repair-AbandonedDiskJanitorAttempt($Key, [string]$Drive, [datetime]$Now
     # An abandoned InProgress attempt from a superseded schedule generation or foreign drive must never overwrite the newer schedule's state.
     if (-not [StringComparer]::Ordinal.Equals($record.attempt.generation, $record.generation)) { return }
     if ($null -ne $record.attempt.drive -and -not [StringComparer]::Ordinal.Equals($record.attempt.drive, $Drive)) { return }
+    if (Remove-SupersededLegacyClaim $Key $Drive $record) { return }
 
     $interruptedReason = 'Previous scheduled check ended unexpectedly before completing. Progress is unknown; it will not retry early.'
     $outcomeText = "Interrupted: $interruptedReason"
@@ -1282,6 +1323,9 @@ function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$UtcClock, [scriptbl
                     [StringComparer]::Ordinal.Equals($currentRecord.attempt.drive, $drive) -and
                     [StringComparer]::Ordinal.Equals($currentRecord.attempt.generation, $claim.Generation))
                 if (-not $sameGeneration -or -not $sameAttempt) {
+                    return @{ Stale = $true; RetryAt = $null }
+                }
+                if (Remove-SupersededLegacyClaim $Registry $drive $currentRecord) {
                     return @{ Stale = $true; RetryAt = $null }
                 }
 

@@ -301,9 +301,9 @@ public sealed record DiskJanitorCheckState(
         return false;
     }
 
-    // JsonDocument defers decoding escaped strings. Validate names and values here,
-    // including unknown fields, so an unpaired surrogate never reaches the UI.
-    private static void ValidateStrings(JsonElement element)
+    // Validate unknown fields too. The Windows PowerShell reader decodes strings
+    // eagerly and rejects JSON numbers outside the finite double range.
+    private static void ValidateJsonValues(JsonElement element)
     {
         switch (element.ValueKind)
         {
@@ -311,12 +311,16 @@ public sealed record DiskJanitorCheckState(
                 foreach (var property in element.EnumerateObject())
                 {
                     _ = property.Name;
-                    ValidateStrings(property.Value);
+                    ValidateJsonValues(property.Value);
                 }
                 break;
             case JsonValueKind.Array:
                 foreach (var item in element.EnumerateArray())
-                    ValidateStrings(item);
+                    ValidateJsonValues(item);
+                break;
+            case JsonValueKind.Number:
+                if (!element.TryGetDouble(out double number) || !double.IsFinite(number))
+                    throw new JsonException("Schedule number out of range.");
                 break;
             case JsonValueKind.String:
                 _ = element.GetString();
@@ -332,7 +336,7 @@ public sealed record DiskJanitorCheckState(
         {
             using var doc = JsonDocument.Parse(json, StrictJsonOptions);
             var root = doc.RootElement;
-            try { ValidateStrings(root); }
+            try { ValidateJsonValues(root); }
             catch (InvalidOperationException) { return InvalidState("The saved schedule state contains invalid Unicode."); }
             if (root.ValueKind != JsonValueKind.Object)
                 return InvalidState("The saved schedule state is malformed.");
@@ -671,6 +675,10 @@ public sealed record DiskJanitorCheckState(
         if (StateDrive is not null && !string.Equals(StateDrive, targetDrive, StringComparison.Ordinal))
             return null;
         if (Retry is not { } retry || Attempt is not { } attempt)
+            return null;
+        // For legacy schedules Read merges LastAutomaticCheck into AnchorUtc.
+        // An older app can reset that clock without rotating the generation.
+        if (!ScheduleBound && AnchorUtc > attempt.StartedUtc)
             return null;
         if (!string.Equals(retry.Drive, targetDrive, StringComparison.Ordinal) ||
             !string.Equals(attempt.Drive, targetDrive, StringComparison.Ordinal))
