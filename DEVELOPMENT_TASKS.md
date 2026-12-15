@@ -42,7 +42,7 @@ git diff --cached --check
 | ID | Assignment | Priority | Minutes | Requires | Status | Implementation SHA | Review |
 |---|---|---|---:|---|---|---|---|
 | [T01](#t01) | Retention authorization | P0 | 20–30 | — | Done | `7fb0cf7` | Passed |
-| [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Done | `86a0428` | Pending |
+| [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Done | `86a0428` | Passed |
 | [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Ready | — | Pending |
 | [T04](#t04) | Readable chart and overlapping points | P1 | 60 | T03 | Ready | — | Pending |
 | [T05](#t05) | Range and navigation controls | P1 | 60 | T04 | Ready | — | Pending |
@@ -138,9 +138,22 @@ In `StorageChronicle.Core/SqliteSnapshotRepository.Maintenance.cs`, `SaveRetenti
 - **Boundary** — No new recording service, interval changes or extra retries.
 - **Accept when** — Simulate interruption after deletion, a stale retry 30 seconds after sign-in, an interval change during work and disable/re-enable with identical settings. No early replay. Valid retries still work. UI and dispatcher agree.
 
-#### T02 follow-up — Review of `c09a56b`
+#### T02 non-blocking follow-up — Independent review of `86a0428`
 
-**Implemented in `86a0428`.** The three original objectives and R1–R12 passed independent review on `9dcc959`. R13–R15 require fresh independent review before T03. Preserve all prior regressions.
+T02 passed review. These items do not block T03. Address them in a small T02 addendum or before the T15 integration gate.
+
+**R16 · Low — Keep an interrupted attempt when an older app saves**
+
+- [ ] Use a legacy schedule and fail at T so a retry is issued. At T + 5 minutes let the retry worker set `deleted` and lose the process. Then save `1:480` the way app 0.2.1 does at T + 5 minutes 30 seconds and poll at T + 6 minutes. `Remove-SupersededLegacyClaim` in `scripts/diskjanitor/DiskJanitorSchedule.ps1` deletes the attempt, so `lastOutcome` and `<Drive>LastOutcome` revert to the earlier failure and nothing is logged. Without the save, recovery records "Interrupted: … progress is unknown" and logs it.
+- [ ] Record the superseded claim as Interrupted and not retry-eligible, keep the newer legacy timer and log it, instead of deleting the attempt. Keep zero early callbacks and one regular check at the saved time plus the interval.
+
+**Harness reliability — Do not abort the Dashboard suite on a slow close**
+
+- [ ] `scripts/tests/Test-DashboardUi.ps1` waits 5 seconds after `CloseMainWindow()` and then calls `Kill()` unguarded. One review run under load stopped after 20 checks with "Access is denied" from `Kill()` on an exiting process, skipping the rest. Tolerate a process that is already exiting, then confirm it is gone, so a slow shutdown cannot hide later checks.
+
+#### Completed T02 follow-up — Independent review of `c09a56b`
+
+**Passed on `9264770`.** R13–R15 are fixed in `86a0428`. Preserve the R13–R15 shared fixtures in `scripts/tests/JanitorRetryCases.ps1` alongside every earlier regression. The next assignment is [T03](#t03).
 
 **R13 · Medium — Never persist a schedule record the readers reject**
 
@@ -642,6 +655,22 @@ Independent review: Pending
 - **Regression files** — `StorageChronicle.Tests/SchedulingPolicyTests.cs`, `scripts/tests/JanitorRetryCases.ps1`, `scripts/tests/Test-JanitorScheduling.ps1` and `scripts/tests/Test-DashboardUi.ps1`. Fresh Windows PowerShell 5.1 processes produced 12 shared records, transferred as raw UTF-16 code units via Base64. Previous assertions were retained. An initial standalone scheduling run stopped after 15 checks because a dot-sourced parameter broke closure creation. Moved its validation onto the helper function and repeated the entire verification sequence.
 - **Final verification** — Restore with NuGet auditing disabled, Release build with warnings as errors (zero warnings or errors), solution tests and all Windows harnesses exited 0. TRX confirmed 339/339 .NET tests executed. Scheduling passed 232/232, lifecycle 25/25, Dashboard UI 41/41, enrolled-drive UI 8/8 and layout 42/42. `dotnet build-server shutdown` exited 0 before the final end-to-end run, which passed 13/13. Zero failures or skips across all 700 checks. Both Git whitespace checks exited 0.
 - **Limits and next step** — Synthetic registries, workers, clocks and sandboxed UI only. No live scheduling, installation, deployment or push. Physical sign-in, power loss and Task Scheduler recovery remain unverified. Obtain a fresh independent review of `86a0428` before starting T03.
+
+#### 2026-12-16 · T02 final independent review · Claude
+
+- **Done / Passed** — Reviewed implementation `86a0428` at tracker commit `9264770` on local `main`. R13–R15 are resolved, and the three original objectives and R1–R12 still hold. This supersedes the pending review and earlier requests for changes.
+- **Verification** — Restore with NuGet auditing disabled. Release build with warnings as errors: 0 warnings and 0 errors. 339/339 .NET tests with 0 skipped; TRX counters confirm 339 executed. Scheduling 232, lifecycle 25, enrolled-drive UI 8 and layout 42/42 passed. After `dotnet build-server shutdown`, end-to-end passed 13/13 with no deferrals. All 700 checks passed. Git whitespace checks passed.
+- **Dashboard UI** — The first run stopped after 20 checks with "Access is denied" from `Kill()` while the app was closing. It overlapped with heavy parallel probes. Two reruns passed 41/41. In 12 timed sandbox runs, with and without a schedule save, the app closed in 0.23–0.34 seconds. This is a harness race, not a product defect.
+- **Independent evidence** — Fresh Windows PowerShell 5.1 processes and the .NET reader compared raw records as UTF-16 code units:
+  - **R13:** 14 failure messages, including split emoji at five offsets, ZWJ and combining clusters, lone surrogates and controls. All produced valid records, and each retried exactly once at T + 5 minutes.
+  - **R14:** 58 depth and number vectors agreed.
+  - **R15:** after an identical save, an interval change, off/on without a poll, a save during the check, and a crash then save then recovery, there were no early callbacks. One regular check ran at the saved time plus the interval, and the newer timer survived.
+  - **Earlier guarantees:** the original objectives, R10 in six fresh processes, 31 parity mutations and 400 timing vectors all agreed.
+  - **Performance:** idle polls were unchanged. Claim-and-commit polls cost about 25 ms more for write validation.
+- **Non-blocking** — R16 (an interrupted attempt erased when app 0.2.1 saves before recovery) and Dashboard harness hardening are recorded on the T02 card. Optional notes:
+  - A single text element can exceed the 300-character outcome limit.
+  - A 0.2.1 identical save on a schedule already saved by the new app keeps a pending retry, as the README warns.
+- **Limits and next step** — No live registry, task, installed application or personal data was touched. Physical sign-in, power loss and live Task Scheduler recovery remain unverified. The next assignment is [T03 — Immediate history refresh](#t03).
 
 [repair]: docs/superpowers/plans/2026-12-12-storagechronicle-v0.2.2-repairs.md
 [chart]: docs/superpowers/plans/2026-12-15-free-space-history.md
