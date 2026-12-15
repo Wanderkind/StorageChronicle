@@ -116,16 +116,17 @@ try {
         $staleAttemptFt = $nowUtc.AddMinutes(-20).ToFileTimeUtc()
         $staleRetryFt = $nowUtc.AddMinutes(-5).ToFileTimeUtc()
         $staleState = [ordered]@{
-            version = 2; scheduleBound = $true; enabled = $true; minutes = 480; generation = 'ui-prev-gen-1'
+            version = 2; drive = 'System'; scheduleBound = $true; enabled = $true; minutes = 480; generation = 'ui-prev-gen-1'
             anchorFileTimeUtc = $anchorFt; lastSuccessFileTimeUtc = $null; lastOutcome = 'Failed: transient timeout'
+            lastOutcomeAttemptFileTimeUtc = $staleAttemptFt
             attempt = [ordered]@{
-                id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; reason = 'Regular'; startedFileTimeUtc = $staleAttemptFt
+                id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; drive = 'System'; reason = 'Regular'; startedFileTimeUtc = $staleAttemptFt
                 completedFileTimeUtc = $staleAttemptFt; generation = 'ui-prev-gen-1'; sessionFileTimeUtc = $oldSessionFt
                 state = 'Completed'; retryOrdinal = 0; outcome = 'Failed'; reasonText = 'transient timeout'; retryEligible = $true
             }
             retry = [ordered]@{
                 dueFileTimeUtc = $staleRetryFt; ordinal = 1; issuingAttemptId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-                generation = 'ui-prev-gen-1'; sessionFileTimeUtc = $oldSessionFt
+                generation = 'ui-prev-gen-1'; sessionFileTimeUtc = $oldSessionFt; drive = 'System'
             }
         }
         $regMap = [ordered]@{}
@@ -177,6 +178,136 @@ try {
         if ($process -and -not $process.HasExited) { $process.CloseMainWindow() | Out-Null; if (-not $process.WaitForExit(5000)) { $process.Kill() } }
         $process = $null
         if ([IO.Directory]::Exists($sandbox2)) { Remove-Item -LiteralPath $sandbox2 -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    # R4 UI regression: InProgress check #2 after completed check #1 must show in-progress (never completed)
+    # on both Dashboard and DiskJanitor NextRunText; saving a new schedule during it must not show check #2
+    # as completed or active, and must instead show check #1's completion timestamp.
+    $sandboxR4 = & (Join-Path $PSScriptRoot 'New-JanitorSandbox.ps1')
+    try {
+        $regPathR4 = Join-Path $sandboxR4 'registry.json'
+        $regDataR4 = Get-Content -LiteralPath $regPathR4 -Raw | ConvertFrom-Json
+        $nowR4 = [DateTime]::UtcNow
+        $t1R4 = $nowR4.AddHours(-6)
+        $t2R4 = $nowR4.AddMinutes(-10)
+        $t1LocalStr = $t1R4.ToLocalTime().ToString('g')
+        $t2LocalStr = $t2R4.ToLocalTime().ToString('g')
+        $r4State = [ordered]@{
+            version = 2; drive = 'System'; scheduleBound = $true; enabled = $true; minutes = 480; generation = 'ui-r4-gen-1'
+            anchorFileTimeUtc = $t1R4.ToFileTimeUtc(); lastSuccessFileTimeUtc = $t1R4.ToFileTimeUtc()
+            lastOutcome = 'NoAction: ok'; lastOutcomeAttemptFileTimeUtc = $t1R4.ToFileTimeUtc()
+            attempt = [ordered]@{
+                id = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'; drive = 'System'; reason = 'Regular'
+                startedFileTimeUtc = $t2R4.ToFileTimeUtc(); completedFileTimeUtc = $null
+                generation = 'ui-r4-gen-1'; sessionFileTimeUtc = $t1R4.AddHours(-2).ToFileTimeUtc()
+                state = 'InProgress'; retryOrdinal = 0; outcome = $null; reasonText = $null; retryEligible = $false
+            }
+            retry = $null
+        }
+        $regMapR4 = [ordered]@{}
+        foreach ($p in $regDataR4.PSObject.Properties) { $regMapR4[$p.Name] = $p.Value }
+        $regMapR4['SystemSchedule'] = @{ kind = 'String'; value = '1:480' }
+        $regMapR4['SystemScheduleState'] = @{ kind = 'String'; value = ($r4State | ConvertTo-Json -Compress -Depth 6) }
+        $regMapR4['SystemLastAutomaticCheck'] = @{ kind = 'QWord'; value = $t1R4.ToFileTimeUtc() }
+        $regMapR4['SystemLastOutcome'] = @{ kind = 'String'; value = 'NoAction: ok' }
+        [IO.File]::WriteAllText($regPathR4, ($regMapR4 | ConvertTo-Json -Depth 4))
+
+        $startR4 = [Diagnostics.ProcessStartInfo]::new($AppPath)
+        $startR4.UseShellExecute = $false
+        $startR4.EnvironmentVariables['STORAGECHRONICLE_JANITOR_SANDBOX'] = $sandboxR4
+        $startR4.EnvironmentVariables['STORAGECHRONICLE_DB'] = Join-Path $sandboxR4 'snapshots.db'
+        $process = [Diagnostics.Process]::Start($startR4)
+        $watchR4 = [Diagnostics.Stopwatch]::StartNew()
+        while ($process.MainWindowHandle -eq [IntPtr]::Zero -and $watchR4.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100; $process.Refresh() }
+        $winR4 = $A::FromHandle($process.MainWindowHandle)
+        $null = Wait-Text (FindId $winR4 'DashboardStatusText') 'Nothing was scanned or cleaned' 30
+        Start-Sleep -Milliseconds 500
+        $dashR4Text = Texts $winR4
+        Check 'R4 UI: Dashboard shows active InProgress attempt as unfinished (never completed)' (
+            $dashR4Text.Contains($t2LocalStr) -and $dashR4Text -match 'in progress or did not finish' -and $dashR4Text -notmatch ([regex]::Escape($t2LocalStr) + ' completed')
+        ) $dashR4Text
+
+        Select-Tab $winR4 'DiskJanitor'
+        Start-Sleep -Seconds 2
+        $nextR4 = FindId $winR4 'NextRunText'
+        Check 'R4 UI: Schedule tab NextRunText shows active InProgress attempt as unfinished (never completed)' (
+            $nextR4.Current.Name.Contains($t2LocalStr) -and $nextR4.Current.Name -match 'in progress or did not finish' -and $nextR4.Current.Name -notmatch 'completed\.'
+        ) $nextR4.Current.Name
+
+        # Save a new schedule (720m) during the InProgress attempt: superseded check #2 must not appear as active or completed.
+        (FindId $winR4 'CheckMinutes').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('720')
+        Start-Sleep -Milliseconds 300
+        (FindId $winR4 'SaveSchedule').GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+        $null = Wait-Text $nextR4 'completed\.' 15
+        Check 'R4 UI: after saving new schedule, NextRunText shows prior check #1 completion (never superseded check #2)' (
+            $nextR4.Current.Name.Contains($t1LocalStr) -and $nextR4.Current.Name -match 'completed\.' -and
+            -not $nextR4.Current.Name.Contains($t2LocalStr) -and $nextR4.Current.Name -notmatch 'in progress'
+        ) $nextR4.Current.Name
+    } finally {
+        if ($process -and -not $process.HasExited) { $process.CloseMainWindow() | Out-Null; if (-not $process.WaitForExit(5000)) { $process.Kill() } }
+        $process = $null
+        if ([IO.Directory]::Exists($sandboxR4)) { Remove-Item -LiteralPath $sandboxR4 -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    # R6 UI regression: legacy schedule with LastAttempt + LastSuccessfulCheck + LastOutcome (no ScheduleState).
+    # Save a new interval, reopen, and verify both Dashboard and Schedule tab NextRunText preserve legacy attempt time & outcome.
+    $sandboxR6 = & (Join-Path $PSScriptRoot 'New-JanitorSandbox.ps1')
+    try {
+        $regPathR6 = Join-Path $sandboxR6 'registry.json'
+        $regDataR6 = Get-Content -LiteralPath $regPathR6 -Raw | ConvertFrom-Json
+        $nowR6 = [DateTime]::UtcNow
+        $tLegSuccess = $nowR6.AddHours(-8)
+        $tLegAttempt = $nowR6.AddHours(-3)
+        $tLegLocalStr = $tLegAttempt.ToLocalTime().ToString('g')
+        $regMapR6 = [ordered]@{}
+        foreach ($p in $regDataR6.PSObject.Properties) { $regMapR6[$p.Name] = $p.Value }
+        $regMapR6['SystemSchedule'] = @{ kind = 'String'; value = '1:480' }
+        $regMapR6['SystemLastAutomaticCheck'] = @{ kind = 'QWord'; value = $tLegAttempt.ToFileTimeUtc() }
+        $regMapR6['SystemLastAttempt'] = @{ kind = 'QWord'; value = $tLegAttempt.ToFileTimeUtc() }
+        $regMapR6['SystemLastSuccessfulCheck'] = @{ kind = 'QWord'; value = $tLegSuccess.ToFileTimeUtc() }
+        $regMapR6['SystemLastOutcome'] = @{ kind = 'String'; value = 'Failed: legacy transient' }
+        [IO.File]::WriteAllText($regPathR6, ($regMapR6 | ConvertTo-Json -Depth 4))
+
+        $startR6 = [Diagnostics.ProcessStartInfo]::new($AppPath)
+        $startR6.UseShellExecute = $false
+        $startR6.EnvironmentVariables['STORAGECHRONICLE_JANITOR_SANDBOX'] = $sandboxR6
+        $startR6.EnvironmentVariables['STORAGECHRONICLE_DB'] = Join-Path $sandboxR6 'snapshots.db'
+        $process = [Diagnostics.Process]::Start($startR6)
+        $watchR6 = [Diagnostics.Stopwatch]::StartNew()
+        while ($process.MainWindowHandle -eq [IntPtr]::Zero -and $watchR6.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100; $process.Refresh() }
+        $winR6 = $A::FromHandle($process.MainWindowHandle)
+        $null = Wait-Text (FindId $winR6 'DashboardStatusText') 'Nothing was scanned or cleaned' 30
+        Select-Tab $winR6 'DiskJanitor'
+        Start-Sleep -Seconds 2
+        (FindId $winR6 'CheckMinutes').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('720')
+        Start-Sleep -Milliseconds 300
+        (FindId $winR6 'SaveSchedule').GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+        Start-Sleep -Seconds 1
+        # Close and reopen the app to verify persistence across reload.
+        $process.CloseMainWindow() | Out-Null; if (-not $process.WaitForExit(5000)) { $process.Kill() }
+        $process = $null
+
+        $process = [Diagnostics.Process]::Start($startR6)
+        $watchR6b = [Diagnostics.Stopwatch]::StartNew()
+        while ($process.MainWindowHandle -eq [IntPtr]::Zero -and $watchR6b.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100; $process.Refresh() }
+        $winR6b = $A::FromHandle($process.MainWindowHandle)
+        $null = Wait-Text (FindId $winR6b 'DashboardStatusText') 'Nothing was scanned or cleaned' 30
+        Start-Sleep -Milliseconds 500
+        $dashR6Text = Texts $winR6b
+        Check 'R6 UI: Dashboard preserves legacy attempt timestamp and outcome after save and reopen' (
+            $dashR6Text.Contains($tLegLocalStr) -and $dashR6Text -match 'did not complete \(Failed: legacy transient\)' -and $dashR6Text -notmatch 'Retry about'
+        ) $dashR6Text
+
+        Select-Tab $winR6b 'DiskJanitor'
+        Start-Sleep -Seconds 2
+        $nextR6 = FindId $winR6b 'NextRunText'
+        Check 'R6 UI: Schedule tab NextRunText preserves legacy attempt timestamp and outcome after save and reopen' (
+            $nextR6.Current.Name.Contains($tLegLocalStr) -and $nextR6.Current.Name -match 'did not complete \(Failed: legacy transient\)' -and $nextR6.Current.Name -notmatch 'Retry about'
+        ) $nextR6.Current.Name
+    } finally {
+        if ($process -and -not $process.HasExited) { $process.CloseMainWindow() | Out-Null; if (-not $process.WaitForExit(5000)) { $process.Kill() } }
+        $process = $null
+        if ([IO.Directory]::Exists($sandboxR6)) { Remove-Item -LiteralPath $sandboxR6 -Recurse -Force -ErrorAction SilentlyContinue }
     }
 } catch {
     $failures++

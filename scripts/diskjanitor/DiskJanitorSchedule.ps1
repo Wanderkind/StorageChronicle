@@ -81,6 +81,13 @@ function Get-DiskJanitorDriveKeys($Key) {
 $DiskJanitorRetryMinutes = @(5, 15)
 $DiskJanitorScheduleStateVersion = 2
 $DiskJanitorMaxFileTimeUtc = 2650467743999999999L
+$DiskJanitorTransientWin32Codes = @(32, 33, 170, 258, 1460)
+$DiskJanitorRetryAllowedKeys = @('dueFileTimeUtc', 'ordinal', 'issuingAttemptId', 'generation', 'sessionFileTimeUtc', 'drive')
+
+function Test-DiskJanitorDriveKey([string]$Drive) {
+    if ([string]::IsNullOrEmpty($Drive)) { return $false }
+    return ($Drive -ceq 'System' -or $Drive -ceq 'Data' -or $Drive -cmatch '\AVolume[0-9a-f]{16}\z')
+}
 
 function ConvertTo-ValidUtcDateTime($Value) {
     if ($Value -isnot [datetime]) { return $null }
@@ -97,7 +104,7 @@ function ConvertTo-ValidUtcDateTime($Value) {
 }
 
 function ConvertTo-StrictFileTime($Value) {
-    if ($null -eq $Value -or $Value -is [bool]) { return $null }
+    if ($null -eq $Value -or $Value -is [bool] -or $Value -is [array]) { return $null }
     if ($Value -is [long] -or $Value -is [int]) {
         $ft = [long]$Value
         if ($ft -gt 0 -and $ft -le $DiskJanitorMaxFileTimeUtc) { return $ft }
@@ -106,7 +113,7 @@ function ConvertTo-StrictFileTime($Value) {
 }
 
 function ConvertTo-StrictInt($Value, [int]$Min, [int]$Max) {
-    if ($null -eq $Value -or $Value -is [bool]) { return $null }
+    if ($null -eq $Value -or $Value -is [bool] -or $Value -is [array]) { return $null }
     if ($Value -is [int] -or $Value -is [long]) {
         $n = [long]$Value
         if ($n -ge $Min -and $n -le $Max) { return [int]$n }
@@ -114,15 +121,11 @@ function ConvertTo-StrictInt($Value, [int]$Min, [int]$Max) {
     return $null
 }
 
-function Get-JsonProp($Obj, [string]$Name) {
-    if ($null -eq $Obj) { return $null }
-    if ($Obj -is [Collections.IDictionary]) {
-        if ($Obj.Contains($Name)) { return $Obj[$Name] }
-        return $null
+function Get-JsonEntry($Dict, [string]$Name) {
+    if ($Dict -is [Collections.IDictionary] -and ([Collections.IDictionary]$Dict).Contains($Name)) {
+        return @{ Exists = $true; Value = $Dict[$Name] }
     }
-    $prop = $Obj.PSObject.Properties[$Name]
-    if ($null -ne $prop) { return $prop.Value }
-    return $null
+    return @{ Exists = $false; Value = $null }
 }
 
 function Read-DiskJanitorFileTime($Key, [string]$Name) {
@@ -133,125 +136,187 @@ function Read-DiskJanitorFileTime($Key, [string]$Name) {
 
 function ConvertFrom-DiskJanitorScheduleStateJson([string]$Json) {
     if ([string]::IsNullOrWhiteSpace($Json)) { return @{ Valid = $false; Problem = 'The saved schedule state is empty.' } }
-    try { $raw = $Json | ConvertFrom-Json }
-    catch { return @{ Valid = $false; Problem = 'The saved schedule state is malformed.' } }
-    if ($null -eq $raw) { return @{ Valid = $false; Problem = 'The saved schedule state is empty.' } }
+    if (-not ('System.Web.Script.Serialization.JavaScriptSerializer' -as [type])) {
+        Add-Type -AssemblyName System.Web.Extensions
+    }
+    try {
+        $serializer = [Web.Script.Serialization.JavaScriptSerializer]::new()
+        $raw = $serializer.DeserializeObject($Json)
+    } catch {
+        return @{ Valid = $false; Problem = 'The saved schedule state is malformed.' }
+    }
+    if ($raw -isnot [Collections.IDictionary]) {
+        return @{ Valid = $false; Problem = 'The saved schedule state is malformed.' }
+    }
 
-    $version = ConvertTo-StrictInt (Get-JsonProp $raw 'version') 1 100
+    $version = ConvertTo-StrictInt (Get-JsonEntry $raw 'version').Value 1 100
     if ($version -ne $DiskJanitorScheduleStateVersion) {
         return @{ Valid = $false; Problem = 'The saved schedule state version is unsupported.' }
     }
-    $bound = Get-JsonProp $raw 'scheduleBound'
-    if ($bound -isnot [bool]) { return @{ Valid = $false; Problem = 'The saved schedule state binding flag is invalid.' } }
-    $enabled = Get-JsonProp $raw 'enabled'
-    if ($enabled -isnot [bool]) { return @{ Valid = $false; Problem = 'The saved schedule state enabled flag is invalid.' } }
-    $minutes = ConvertTo-StrictInt (Get-JsonProp $raw 'minutes') 1 1440
-    if ($null -eq $minutes) { return @{ Valid = $false; Problem = 'The saved schedule state interval is out of range.' } }
-    $generation = Get-JsonProp $raw 'generation'
-    if ($generation -isnot [string] -or [string]::IsNullOrWhiteSpace($generation)) {
-        return @{ Valid = $false; Problem = 'The saved schedule generation is missing.' }
+
+    $driveEntry = Get-JsonEntry $raw 'drive'
+    $stateDrive = $null
+    if ($driveEntry.Exists -and $null -ne $driveEntry.Value) {
+        if ($driveEntry.Value -isnot [string] -or -not (Test-DiskJanitorDriveKey $driveEntry.Value)) {
+            return @{ Valid = $false; Problem = 'The saved schedule drive key is invalid.' }
+        }
+        $stateDrive = $driveEntry.Value
     }
 
-    $anchorRaw = Get-JsonProp $raw 'anchorFileTimeUtc'
+    $boundEntry = Get-JsonEntry $raw 'scheduleBound'
+    if (-not $boundEntry.Exists -or $boundEntry.Value -isnot [bool]) { return @{ Valid = $false; Problem = 'The saved schedule state binding flag is invalid.' } }
+    $bound = [bool]$boundEntry.Value
+
+    $enabledEntry = Get-JsonEntry $raw 'enabled'
+    if (-not $enabledEntry.Exists -or $enabledEntry.Value -isnot [bool]) { return @{ Valid = $false; Problem = 'The saved schedule state enabled flag is invalid.' } }
+    $enabled = [bool]$enabledEntry.Value
+
+    $minutes = ConvertTo-StrictInt (Get-JsonEntry $raw 'minutes').Value 1 1440
+    if ($null -eq $minutes) { return @{ Valid = $false; Problem = 'The saved schedule state interval is out of range.' } }
+
+    $genEntry = Get-JsonEntry $raw 'generation'
+    if (-not $genEntry.Exists -or $genEntry.Value -isnot [string] -or [string]::IsNullOrWhiteSpace($genEntry.Value)) {
+        return @{ Valid = $false; Problem = 'The saved schedule generation is missing.' }
+    }
+    $generation = [string]$genEntry.Value
+
+    $anchorEntry = Get-JsonEntry $raw 'anchorFileTimeUtc'
     $anchorFt = $null
-    if ($null -ne $anchorRaw) {
-        $anchorFt = ConvertTo-StrictFileTime $anchorRaw
+    if ($anchorEntry.Exists -and $null -ne $anchorEntry.Value) {
+        $anchorFt = ConvertTo-StrictFileTime $anchorEntry.Value
         if ($null -eq $anchorFt) { return @{ Valid = $false; Problem = 'The saved schedule timing anchor is invalid.' } }
     }
 
-    $successRaw = Get-JsonProp $raw 'lastSuccessFileTimeUtc'
+    $successEntry = Get-JsonEntry $raw 'lastSuccessFileTimeUtc'
     $successFt = $null
-    if ($null -ne $successRaw) {
-        $successFt = ConvertTo-StrictFileTime $successRaw
+    if ($successEntry.Exists -and $null -ne $successEntry.Value) {
+        $successFt = ConvertTo-StrictFileTime $successEntry.Value
         if ($null -eq $successFt) { return @{ Valid = $false; Problem = 'The saved last-success timestamp is invalid.' } }
     }
 
-    $lastOutcomeRaw = Get-JsonProp $raw 'lastOutcome'
+    $lastOutcomeEntry = Get-JsonEntry $raw 'lastOutcome'
     $lastOutcome = $null
-    if ($null -ne $lastOutcomeRaw) {
-        if ($lastOutcomeRaw -isnot [string]) { return @{ Valid = $false; Problem = 'The saved last outcome is invalid.' } }
-        $lastOutcome = $lastOutcomeRaw
+    if ($lastOutcomeEntry.Exists -and $null -ne $lastOutcomeEntry.Value) {
+        if ($lastOutcomeEntry.Value -isnot [string]) { return @{ Valid = $false; Problem = 'The saved last outcome is invalid.' } }
+        $lastOutcome = [string]$lastOutcomeEntry.Value
+    }
+
+    $lastOutAttEntry = Get-JsonEntry $raw 'lastOutcomeAttemptFileTimeUtc'
+    $lastOutAttFt = $null
+    if ($lastOutAttEntry.Exists -and $null -ne $lastOutAttEntry.Value) {
+        $lastOutAttFt = ConvertTo-StrictFileTime $lastOutAttEntry.Value
+        if ($null -eq $lastOutAttFt) { return @{ Valid = $false; Problem = 'The saved last outcome timestamp is invalid.' } }
     }
 
     $attempt = $null
-    $attemptRaw = Get-JsonProp $raw 'attempt'
-    if ($null -ne $attemptRaw) {
-        $aId = Get-JsonProp $attemptRaw 'id'
-        $aReason = Get-JsonProp $attemptRaw 'reason'
-        $aStart = ConvertTo-StrictFileTime (Get-JsonProp $attemptRaw 'startedFileTimeUtc')
-        $aCompRaw = Get-JsonProp $attemptRaw 'completedFileTimeUtc'
-        $aComp = if ($null -eq $aCompRaw) { $null } else { ConvertTo-StrictFileTime $aCompRaw }
-        $aGen = Get-JsonProp $attemptRaw 'generation'
-        $aSession = ConvertTo-StrictFileTime (Get-JsonProp $attemptRaw 'sessionFileTimeUtc')
-        $aState = Get-JsonProp $attemptRaw 'state'
-        $aOrd = ConvertTo-StrictInt (Get-JsonProp $attemptRaw 'retryOrdinal') 0 $DiskJanitorRetryMinutes.Count
-        $aOutcome = Get-JsonProp $attemptRaw 'outcome'
-        $aReasonText = Get-JsonProp $attemptRaw 'reasonText'
-        $aRetryElig = Get-JsonProp $attemptRaw 'retryEligible'
+    $attemptEntry = Get-JsonEntry $raw 'attempt'
+    if ($attemptEntry.Exists -and $null -ne $attemptEntry.Value) {
+        $attemptRaw = $attemptEntry.Value
+        if ($attemptRaw -isnot [Collections.IDictionary]) {
+            return @{ Valid = $false; Problem = 'The saved attempt record is malformed.' }
+        }
+        $aId = (Get-JsonEntry $attemptRaw 'id').Value
+        $aDriveEntry = Get-JsonEntry $attemptRaw 'drive'
+        $aDrive = $null
+        if ($aDriveEntry.Exists -and $null -ne $aDriveEntry.Value) {
+            if ($aDriveEntry.Value -isnot [string] -or -not (Test-DiskJanitorDriveKey $aDriveEntry.Value)) {
+                return @{ Valid = $false; Problem = 'The saved attempt drive key is invalid.' }
+            }
+            $aDrive = [string]$aDriveEntry.Value
+        }
+        $aReason = (Get-JsonEntry $attemptRaw 'reason').Value
+        $aStart = ConvertTo-StrictFileTime (Get-JsonEntry $attemptRaw 'startedFileTimeUtc').Value
+        $aCompEntry = Get-JsonEntry $attemptRaw 'completedFileTimeUtc'
+        $aComp = if (-not $aCompEntry.Exists -or $null -eq $aCompEntry.Value) { $null } else { ConvertTo-StrictFileTime $aCompEntry.Value }
+        $aGen = (Get-JsonEntry $attemptRaw 'generation').Value
+        $aSession = ConvertTo-StrictFileTime (Get-JsonEntry $attemptRaw 'sessionFileTimeUtc').Value
+        $aState = (Get-JsonEntry $attemptRaw 'state').Value
+        $aOrd = ConvertTo-StrictInt (Get-JsonEntry $attemptRaw 'retryOrdinal').Value 0 $DiskJanitorRetryMinutes.Count
+        $aOutcomeEntry = Get-JsonEntry $attemptRaw 'outcome'
+        $aOutcome = $aOutcomeEntry.Value
+        $aReasonTextEntry = Get-JsonEntry $attemptRaw 'reasonText'
+        $aReasonText = $aReasonTextEntry.Value
+        $aRetryEligEntry = Get-JsonEntry $attemptRaw 'retryEligible'
         if ($aId -isnot [string] -or [string]::IsNullOrWhiteSpace($aId) -or
             ($aReason -cne 'Regular' -and $aReason -cne 'Retry') -or
             $null -eq $aStart -or
-            ($null -ne $aCompRaw -and $null -eq $aComp) -or
+            ($aCompEntry.Exists -and $null -ne $aCompEntry.Value -and $null -eq $aComp) -or
             $aGen -isnot [string] -or [string]::IsNullOrWhiteSpace($aGen) -or
             $null -eq $aSession -or
             ($aState -cne 'InProgress' -and $aState -cne 'Completed' -and $aState -cne 'Interrupted') -or
             $null -eq $aOrd -or
-            ($null -ne $aOutcome -and $aOutcome -isnot [string]) -or
-            ($null -ne $aReasonText -and $aReasonText -isnot [string]) -or
-            $aRetryElig -isnot [bool]) {
+            ($aOutcomeEntry.Exists -and $null -ne $aOutcome -and $aOutcome -isnot [string]) -or
+            ($aReasonTextEntry.Exists -and $null -ne $aReasonText -and $aReasonText -isnot [string]) -or
+            (-not $aRetryEligEntry.Exists -or $aRetryEligEntry.Value -isnot [bool])) {
             return @{ Valid = $false; Problem = 'The saved attempt record is malformed.' }
         }
         $attempt = [ordered]@{
-            id                   = $aId
-            reason               = $aReason
+            id                   = [string]$aId
+            drive                = $aDrive
+            reason               = [string]$aReason
             startedFileTimeUtc   = $aStart
             completedFileTimeUtc = $aComp
-            generation           = $aGen
+            generation           = [string]$aGen
             sessionFileTimeUtc   = $aSession
-            state                = $aState
+            state                = [string]$aState
             retryOrdinal         = $aOrd
-            outcome              = $aOutcome
-            reasonText           = $aReasonText
-            retryEligible        = $aRetryElig
+            outcome              = $(if ($null -ne $aOutcome) { [string]$aOutcome } else { $null })
+            reasonText           = $(if ($null -ne $aReasonText) { [string]$aReasonText } else { $null })
+            retryEligible        = [bool]$aRetryEligEntry.Value
         }
     }
 
     $retry = $null
-    $retryRaw = Get-JsonProp $raw 'retry'
-    if ($null -ne $retryRaw) {
-        $rDue = ConvertTo-StrictFileTime (Get-JsonProp $retryRaw 'dueFileTimeUtc')
-        $rOrd = ConvertTo-StrictInt (Get-JsonProp $retryRaw 'ordinal') 1 $DiskJanitorRetryMinutes.Count
-        $rIssuing = Get-JsonProp $retryRaw 'issuingAttemptId'
-        $rGen = Get-JsonProp $retryRaw 'generation'
-        $rSession = ConvertTo-StrictFileTime (Get-JsonProp $retryRaw 'sessionFileTimeUtc')
-        if ($null -ne $rDue -and $null -ne $rOrd -and
-            $rIssuing -is [string] -and -not [string]::IsNullOrWhiteSpace($rIssuing) -and
-            $rGen -is [string] -and -not [string]::IsNullOrWhiteSpace($rGen) -and
-            $null -ne $rSession) {
-            $retry = [ordered]@{
-                dueFileTimeUtc     = $rDue
-                ordinal            = $rOrd
-                issuingAttemptId   = $rIssuing
-                generation         = $rGen
-                sessionFileTimeUtc = $rSession
+    $retryEntry = Get-JsonEntry $raw 'retry'
+    if ($retryEntry.Exists -and $null -ne $retryEntry.Value) {
+        $retryRaw = $retryEntry.Value
+        if ($retryRaw -is [Collections.IDictionary]) {
+            $keysValid = $true
+            foreach ($rk in $retryRaw.Keys) {
+                if ($DiskJanitorRetryAllowedKeys -cnotcontains [string]$rk) { $keysValid = $false; break }
+            }
+            if ($keysValid) {
+                $rDue = ConvertTo-StrictFileTime (Get-JsonEntry $retryRaw 'dueFileTimeUtc').Value
+                $rOrd = ConvertTo-StrictInt (Get-JsonEntry $retryRaw 'ordinal').Value 1 $DiskJanitorRetryMinutes.Count
+                $rIssuing = (Get-JsonEntry $retryRaw 'issuingAttemptId').Value
+                $rGen = (Get-JsonEntry $retryRaw 'generation').Value
+                $rSession = ConvertTo-StrictFileTime (Get-JsonEntry $retryRaw 'sessionFileTimeUtc').Value
+                $rDriveEntry = Get-JsonEntry $retryRaw 'drive'
+                $rDrive = if ($rDriveEntry.Exists -and $rDriveEntry.Value -is [string] -and (Test-DiskJanitorDriveKey $rDriveEntry.Value)) { [string]$rDriveEntry.Value } else { $null }
+                if ($null -ne $rDue -and $null -ne $rOrd -and
+                    $rIssuing -is [string] -and -not [string]::IsNullOrWhiteSpace($rIssuing) -and
+                    $rGen -is [string] -and -not [string]::IsNullOrWhiteSpace($rGen) -and
+                    $null -ne $rSession -and
+                    $null -ne $rDrive) {
+                    $retry = [ordered]@{
+                        dueFileTimeUtc     = $rDue
+                        ordinal            = $rOrd
+                        issuingAttemptId   = [string]$rIssuing
+                        generation         = [string]$rGen
+                        sessionFileTimeUtc = $rSession
+                        drive              = $rDrive
+                    }
+                }
             }
         }
-        # Malformed retry fields are rejected (treated as no retry) while keeping valid regular settings and history.
+        # Malformed, ambiguous or unattributed retry entries are rejected (treated as no retry) while keeping valid regular settings and history.
     }
 
     return @{
         Valid = $true
         Record = [ordered]@{
-            version                = $DiskJanitorScheduleStateVersion
-            scheduleBound          = $bound
-            enabled                = $enabled
-            minutes                = $minutes
-            generation             = $generation
-            anchorFileTimeUtc      = $anchorFt
-            lastSuccessFileTimeUtc = $successFt
-            lastOutcome            = $lastOutcome
-            attempt                = $attempt
-            retry                  = $retry
+            version                       = $DiskJanitorScheduleStateVersion
+            drive                         = $stateDrive
+            scheduleBound                 = $bound
+            enabled                       = $enabled
+            minutes                       = $minutes
+            generation                    = $generation
+            anchorFileTimeUtc             = $anchorFt
+            lastSuccessFileTimeUtc        = $successFt
+            lastOutcome                   = $lastOutcome
+            lastOutcomeAttemptFileTimeUtc = $lastOutAttFt
+            attempt                       = $attempt
+            retry                         = $retry
         }
     }
 }
@@ -270,9 +335,9 @@ function Read-DiskJanitorScheduleState($Key, [string]$Drive) {
     return $parsed
 }
 
-function Get-DiskJanitorLegacyGeneration($Schedule) {
+function Get-DiskJanitorLegacyGeneration([string]$Drive, $Schedule) {
     $flag = if ($Schedule.Enabled) { '1' } else { '0' }
-    "legacy:${flag}:$($Schedule.Minutes)"
+    "legacy:${Drive}:${flag}:$($Schedule.Minutes)"
 }
 
 function Read-DiskJanitorSchedule($Key, [string]$Drive) {
@@ -305,6 +370,15 @@ function Read-DiskJanitorSchedule($Key, [string]$Drive) {
         return @{ Enabled = $false; Minutes = 30; State = 'Paused'; Generation = $null; ScheduleState = $record; Problem = $_.Exception.Message }
     }
 
+    if ($null -ne $record -and $null -ne $record.drive -and $record.drive -cne $Drive) {
+        if ($record.scheduleBound) {
+            Write-Warning "$Drive automatic checks paused. The saved schedule state belongs to another drive."
+            return @{ Enabled = $false; Minutes = 30; State = 'Paused'; Generation = $null; ScheduleState = $record; Problem = 'The saved schedule state belongs to another drive.' }
+        }
+        # Foreign unbound record (e.g. copied from another drive): ignore it so this drive keeps its own regular timing and zero foreign retries.
+        $record = $null
+    }
+
     if ($null -ne $record -and $record.scheduleBound) {
         if ($record.enabled -ne $schedule.Enabled -or $record.minutes -ne $schedule.Minutes) {
             Write-Warning "$Drive automatic checks paused. The saved schedule does not match its state record."
@@ -312,7 +386,7 @@ function Read-DiskJanitorSchedule($Key, [string]$Drive) {
         }
         $generation = $record.generation
     } else {
-        $generation = Get-DiskJanitorLegacyGeneration $schedule
+        $generation = Get-DiskJanitorLegacyGeneration $Drive $schedule
     }
 
     $schedule.State = if ($schedule.Enabled) { 'On' } else { 'Off' }
@@ -327,14 +401,15 @@ function Read-DiskJanitorScheduleLast($Key, [string]$Drive) {
     return $last
 }
 
-# The attempt that last started under the active schedule generation also anchors timing,
+# The attempt that last started under the active schedule generation and drive also anchors timing,
 # so a crash mid-check never repeats on every poll, while a newer schedule save sets its own fresh anchor.
 function Get-DiskJanitorTimingAnchor($Key, [string]$Drive, $Schedule = $null) {
     $sched = if ($null -ne $Schedule) { $Schedule } else { Read-DiskJanitorSchedule $Key $Drive }
     $record = $sched.ScheduleState
     if ($null -ne $record) {
         $anchor = if ($null -ne $record.anchorFileTimeUtc) { [datetime]::FromFileTimeUtc($record.anchorFileTimeUtc) } else { $null }
-        if ($null -ne $record.attempt -and $record.attempt.generation -ceq $sched.Generation) {
+        if ($null -ne $record.attempt -and $record.attempt.generation -ceq $sched.Generation -and
+            ($null -eq $record.attempt.drive -or $record.attempt.drive -ceq $Drive)) {
             $attemptTime = [datetime]::FromFileTimeUtc($record.attempt.startedFileTimeUtc)
             if ($null -eq $anchor -or $attemptTime -gt $anchor) { $anchor = $attemptTime }
         }
@@ -351,27 +426,36 @@ function Get-DiskJanitorTimingAnchor($Key, [string]$Drive, $Schedule = $null) {
     return $anchor
 }
 
-# Returns the valid bound retry record only when it belongs to the active enabled schedule generation,
-# the verified current sign-in session, and a completed retry-eligible issuing attempt.
-# Unbound legacy NextRetry values, stale sessions, stale generations and malformed retries are rejected.
+# Returns the valid bound retry record only when it belongs to the target drive, the active enabled
+# schedule generation, the verified current sign-in session, and a completed retry-eligible Failed
+# issuing attempt with coherent timestamps, matching reason/ordinal, and exact expected deadline.
 function Get-DiskJanitorValidRetry($SignIn, $Schedule, $Key, [string]$Drive) {
-    if (-not $Schedule -or -not $Schedule.Enabled -or [string]::IsNullOrWhiteSpace($Schedule.Generation)) { return $null }
+    if (-not $Schedule -or -not $Schedule.Enabled -or [string]::IsNullOrWhiteSpace($Schedule.Generation) -or -not (Test-DiskJanitorDriveKey $Drive)) { return $null }
     $signInUtc = ConvertTo-ValidUtcDateTime $SignIn
     if ($null -eq $signInUtc) { return $null }
     $record = $Schedule.ScheduleState
     if ($null -eq $record -or $null -eq $record.retry -or $null -eq $record.attempt) { return $null }
+    if ($null -ne $record.drive -and $record.drive -cne $Drive) { return $null }
     $retry = $record.retry
     $attempt = $record.attempt
     $signInFt = $signInUtc.ToFileTimeUtc()
 
+    if ($retry.drive -cne $Drive -or $attempt.drive -cne $Drive) { return $null }
     if ($retry.generation -cne $Schedule.Generation) { return $null }
     if ($retry.sessionFileTimeUtc -ne $signInFt) { return $null }
     if ($attempt.state -cne 'Completed' -or -not $attempt.retryEligible) { return $null }
+    if ($attempt.outcome -cne 'Failed') { return $null }
+    if ($null -eq $attempt.completedFileTimeUtc -or $attempt.completedFileTimeUtc -lt $attempt.startedFileTimeUtc) { return $null }
+    if ($attempt.startedFileTimeUtc -lt $attempt.sessionFileTimeUtc) { return $null }
     if ($attempt.id -cne $retry.issuingAttemptId) { return $null }
     if ($attempt.generation -cne $retry.generation) { return $null }
     if ($attempt.sessionFileTimeUtc -ne $retry.sessionFileTimeUtc) { return $null }
+    if ($attempt.retryOrdinal -eq 0 -and $attempt.reason -cne 'Regular') { return $null }
+    if ($attempt.retryOrdinal -gt 0 -and $attempt.reason -cne 'Retry') { return $null }
     if ($retry.ordinal -ne ($attempt.retryOrdinal + 1)) { return $null }
     if ($retry.ordinal -lt 1 -or $retry.ordinal -gt $DiskJanitorRetryMinutes.Count) { return $null }
+    $expectedDueFt = [datetime]::FromFileTimeUtc($attempt.startedFileTimeUtc).AddMinutes($DiskJanitorRetryMinutes[$retry.ordinal - 1]).ToFileTimeUtc()
+    if ($retry.dueFileTimeUtc -ne $expectedDueFt) { return $null }
     return $retry
 }
 
@@ -418,14 +502,22 @@ function Test-DiskJanitorAnyPollWork($Key, [datetime]$Now, $Drives) {
     if ($null -eq $nowUtc) { return $false }
     $nowFt = $nowUtc.ToFileTimeUtc()
     foreach ($drive in $Drives) {
-        $schedule = Read-DiskJanitorSchedule $Key $drive
-        $record = $schedule.ScheduleState
-        if ($null -ne $record -and $null -ne $record.attempt -and $record.attempt.state -ceq 'InProgress' -and $record.attempt.generation -ceq $schedule.Generation) { return $true }
-        if (-not $schedule.Enabled) { continue }
-        if (Test-DiskJanitorInterval $nowUtc $schedule (Get-DiskJanitorTimingAnchor $Key $drive $schedule)) { return $true }
-        if ($null -ne $record -and $null -ne $record.retry -and $record.retry.generation -ceq $schedule.Generation -and $nowFt -ge $record.retry.dueFileTimeUtc) {
-            return $true
-        }
+        try {
+            $schedule = Read-DiskJanitorSchedule $Key $drive
+            $record = $schedule.ScheduleState
+            if ($null -ne $record -and $null -ne $record.attempt -and $record.attempt.state -ceq 'InProgress' -and
+                $record.attempt.generation -ceq $schedule.Generation -and
+                ($null -eq $record.attempt.drive -or $record.attempt.drive -ceq $drive)) { return $true }
+            if (-not $schedule.Enabled) { continue }
+            if (Test-DiskJanitorInterval $nowUtc $schedule (Get-DiskJanitorTimingAnchor $Key $drive $schedule)) { return $true }
+            if ($null -ne $record -and $null -ne $record.retry -and $null -ne $record.attempt -and
+                $record.retry.drive -ceq $drive -and $record.attempt.drive -ceq $drive -and
+                $record.retry.generation -ceq $schedule.Generation -and
+                $record.attempt.state -ceq 'Completed' -and $record.attempt.outcome -ceq 'Failed' -and $record.attempt.retryEligible -and
+                $nowFt -ge $record.retry.dueFileTimeUtc) {
+                return $true
+            }
+        } catch { continue }
     }
     return $false
 }
@@ -462,19 +554,29 @@ function Clear-DiskJanitorRetry($Key, [string]$Drive) {
 }
 
 # A retry belongs to an enabled schedule only. Turning a drive off discards it, so turning it on again
-# never inherits an old retry.
-function Clear-DisabledDiskJanitorRetries($Key, $Drives) {
+# never inherits an old retry. Maintenance errors are isolated per drive so one failing drive never blocks others.
+function Clear-DisabledDiskJanitorRetries($Key, $Drives, [scriptblock]$WriteLog = { param($Line) Write-DispatchLog $Line }) {
     foreach ($drive in $Drives) {
-        if (-not (Read-DiskJanitorSchedule $Key $drive).Enabled) { Clear-DiskJanitorRetry $Key $drive }
+        try {
+            if (-not (Read-DiskJanitorSchedule $Key $drive).Enabled) { Clear-DiskJanitorRetry $Key $drive }
+        } catch {
+            if ($null -ne $WriteLog) {
+                & $WriteLog "${drive}: failed to clear disabled drive retry state ($($_.Exception.GetBaseException().Message))."
+            }
+        }
     }
 }
 
 # Explicit schedule save with a fresh per-drive generation, cleared retries, updated timing anchor,
-# and fail-closed write ordering under the short settings lock. Mirrors DiskJanitorScheduleStore.Save in .NET.
+# preserved legacy outcome history, and fail-closed write ordering under the short settings lock.
+# Mirrors DiskJanitorScheduleStore.Save in .NET.
 function Save-DiskJanitorSchedule($Key, [string]$Drive, [bool]$Enabled, [int]$Minutes, [datetime]$NowUtc = [datetime]::UtcNow,
         [object]$SettingsLock = $null, [string]$ExpectedGeneration = $null) {
     if ($Minutes -lt 1 -or $Minutes -gt 1440) {
         throw 'DiskJanitor check interval must be between 1 and 1,440 minutes.'
+    }
+    if (-not (Test-DiskJanitorDriveKey $Drive)) {
+        throw 'Invalid DiskJanitor drive key.'
     }
     $now = ConvertTo-ValidUtcDateTime $NowUtc
     if ($null -eq $now) { throw 'A valid UTC timestamp is required to save a schedule.' }
@@ -485,6 +587,9 @@ function Save-DiskJanitorSchedule($Key, [string]$Drive, [bool]$Enabled, [int]$Mi
             throw [InvalidOperationException]::new('The saved schedule changed concurrently. Reload and try again.')
         }
         $existing = $current.ScheduleState
+        if ($null -ne $existing -and $null -ne $existing.drive -and $existing.drive -cne $Drive) {
+            $existing = $null
+        }
         $anchorFt = if ($Enabled) {
             $now.ToFileTimeUtc()
         } elseif ($null -ne $existing -and $null -ne $existing.anchorFileTimeUtc) {
@@ -505,18 +610,30 @@ function Save-DiskJanitorSchedule($Key, [string]$Drive, [bool]$Enabled, [int]$Mi
             $legacyOut = $Key.GetValue("${Drive}LastOutcome", $null)
             if ($legacyOut -is [string]) { $legacyOut } else { $null }
         }
+        $lastOutcomeAttemptFt = if ($null -ne $existing -and $null -ne $existing.lastOutcomeAttemptFileTimeUtc) {
+            $existing.lastOutcomeAttemptFileTimeUtc
+        } elseif ($null -ne $existing -and $null -ne $existing.attempt -and $existing.attempt.state -cne 'InProgress') {
+            $existing.attempt.startedFileTimeUtc
+        } elseif ($null -eq $existing) {
+            $legacyAttempt = Read-DiskJanitorFileTime $Key "${Drive}LastAttempt"
+            if ($legacyAttempt) { $legacyAttempt.ToFileTimeUtc() } else { $null }
+        } else {
+            $null
+        }
         $newGen = [guid]::NewGuid().ToString('N')
         $record = [ordered]@{
-            version                = $DiskJanitorScheduleStateVersion
-            scheduleBound          = $true
-            enabled                = $Enabled
-            minutes                = $Minutes
-            generation             = $newGen
-            anchorFileTimeUtc      = $anchorFt
-            lastSuccessFileTimeUtc = $lastSuccessFt
-            lastOutcome            = $lastOutcome
-            attempt                = if ($null -ne $existing) { $existing.attempt } else { $null }
-            retry                  = $null
+            version                       = $DiskJanitorScheduleStateVersion
+            drive                         = $Drive
+            scheduleBound                 = $true
+            enabled                       = $Enabled
+            minutes                       = $Minutes
+            generation                    = $newGen
+            anchorFileTimeUtc             = $anchorFt
+            lastSuccessFileTimeUtc        = $lastSuccessFt
+            lastOutcome                   = $lastOutcome
+            lastOutcomeAttemptFileTimeUtc = $lastOutcomeAttemptFt
+            attempt                       = if ($null -ne $existing) { $existing.attempt } else { $null }
+            retry                         = $null
         }
         $json = ConvertTo-DiskJanitorScheduleStateJson $record
         if ($Enabled) {
@@ -535,30 +652,69 @@ function Save-DiskJanitorSchedule($Key, [string]$Drive, [bool]$Enabled, [int]$Mi
     })
 }
 
-# Only a clearly transient problem before any deletion may be retried: a locked or briefly unavailable
-# file, a timeout or a Windows API failure. Settings, permission and unknown errors are never replayed.
+# Only a clearly known transient problem before any deletion or uncertain progress may be retried:
+# TimeoutException, Win32Exception with a known transient Win32 code (32/33/170/258/1460), or an
+# exact IOException carrying one of those FACILITY_WIN32 HRESULT codes. Unknown errors, permanent
+# Win32 codes (e.g. 5 access denied, 87 invalid parameter), PathTooLongException, permissions,
+# settings failures, and semantic wrappers default to ordinary cadence.
 function Test-DiskJanitorTransient($Exception) {
-    $base = if ($Exception) { $Exception.GetBaseException() } else { $null }
-    if (-not $base) { return $false }
-    if ($base -is [IO.FileNotFoundException] -or $base -is [IO.DirectoryNotFoundException] -or $base -is [UnauthorizedAccessException]) { return $false }
-    return ($base -is [IO.IOException] -or $base -is [TimeoutException] -or $base -is [ComponentModel.Win32Exception])
+    if ($null -eq $Exception) { return $false }
+    $current = $Exception
+    $depth = 0
+    while ($null -ne $current -and $depth -lt 12) {
+        $depth++
+        if ($current -is [Management.Automation.RuntimeException] -or
+            $current -is [Management.Automation.MethodInvocationException] -or
+            $current -is [Reflection.TargetInvocationException]) {
+            if ($null -eq $current.InnerException) { return $false }
+            $current = $current.InnerException
+            continue
+        }
+        if ($current -is [AggregateException]) {
+            $flat = $current.Flatten()
+            if ($flat.InnerExceptions.Count -ne 1) { return $false }
+            $current = $flat.InnerExceptions[0]
+            continue
+        }
+        break
+    }
+    if ($null -eq $current) { return $false }
+    if ($current -is [TimeoutException]) { return $true }
+    if ($current -is [ComponentModel.Win32Exception]) {
+        return ($DiskJanitorTransientWin32Codes -contains [int]$current.NativeErrorCode)
+    }
+    if ($current.GetType() -eq [IO.IOException]) {
+        $u = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$current.HResult), 0)
+        if (($u -band [uint32]4294901760) -eq [uint32]2147942400) {
+            $win32 = [int]($u -band [uint32]65535)
+            return ($DiskJanitorTransientWin32Codes -contains $win32)
+        }
+    }
+    return $false
 }
 
 <#
 Turns what one drive's check returned (or threw) into a typed outcome. Success is never inferred from
 the absence of an exception: the engine must report a terminal outcome. Kind is Success, Deferred
-(policy deferral, normal cadence), Retry (transient, before any deletion) or Failure.
+(policy deferral, normal cadence), Retry (known transient failure before any deletion or uncertain progress) or Failure.
 #>
 function Get-DiskJanitorCheckOutcome($Result, $Exception, [int]$ExitCode) {
-    $deleted = $Result -is [Collections.IDictionary] -and $Result['deleted'] -eq $true
+    $isDict = $Result -is [Collections.IDictionary]
+    $deleted = $isDict -and $Result['deleted'] -eq $true
+    $uncertain = $isDict -and (
+        $Result['uncertain'] -eq $true -or
+        $Result['outcome'] -ceq 'Partial' -or
+        $Result['outcome'] -ceq 'Cleaned' -or
+        (($Result['removedCount'] -is [int] -or $Result['removedCount'] -is [long]) -and $Result['removedCount'] -gt 0)
+    )
     if ($Exception) {
-        $retry = (-not $deleted) -and (Test-DiskJanitorTransient $Exception)
+        $retry = (-not $deleted) -and (-not $uncertain) -and (Test-DiskJanitorTransient $Exception)
         return @{ Outcome = 'Failed'; Kind = $(if ($retry) { 'Retry' } else { 'Failure' }); Deleted = $deleted
             Reason = $Exception.GetBaseException().Message }
     }
     if ($ExitCode) { return @{ Outcome = 'Failed'; Kind = 'Failure'; Deleted = $deleted; Reason = "The check exited with code $ExitCode." } }
-    $outcome = if ($Result -is [Collections.IDictionary]) { [string]$Result['outcome'] } else { '' }
-    $reason = if ($Result -is [Collections.IDictionary]) { [string]$Result['reason'] } else { '' }
+    $outcome = if ($isDict) { [string]$Result['outcome'] } else { '' }
+    $reason = if ($isDict) { [string]$Result['reason'] } else { '' }
     switch -CaseSensitive ($outcome) {
         'NoAction' { return @{ Outcome = 'NoAction'; Kind = 'Success'; Deleted = $deleted; Reason = $reason } }
         'Cleaned' { return @{ Outcome = 'Cleaned'; Kind = 'Success'; Deleted = $deleted; Reason = $reason } }
@@ -591,32 +747,37 @@ function New-DiskJanitorWorkingRecord($Key, [string]$Drive, $Schedule) {
             }
         }
         return [ordered]@{
-            version                = $DiskJanitorScheduleStateVersion
-            scheduleBound          = [bool]$src.scheduleBound
-            enabled                = [bool]$Schedule.Enabled
-            minutes                = [int]$Schedule.Minutes
-            generation             = [string]$Schedule.Generation
-            anchorFileTimeUtc      = $anchorFt
-            lastSuccessFileTimeUtc = $src.lastSuccessFileTimeUtc
-            lastOutcome            = $src.lastOutcome
-            attempt                = $src.attempt
-            retry                  = $src.retry
+            version                       = $DiskJanitorScheduleStateVersion
+            drive                         = $Drive
+            scheduleBound                 = [bool]$src.scheduleBound
+            enabled                       = [bool]$Schedule.Enabled
+            minutes                       = [int]$Schedule.Minutes
+            generation                    = [string]$Schedule.Generation
+            anchorFileTimeUtc             = $anchorFt
+            lastSuccessFileTimeUtc        = $src.lastSuccessFileTimeUtc
+            lastOutcome                   = $src.lastOutcome
+            lastOutcomeAttemptFileTimeUtc = $src.lastOutcomeAttemptFileTimeUtc
+            attempt                       = $src.attempt
+            retry                         = $src.retry
         }
     }
     $legacyAnchor = Read-DiskJanitorScheduleLast $Key $Drive
+    $legacyAttempt = Read-DiskJanitorFileTime $Key "${Drive}LastAttempt"
     $legacySuccess = Read-DiskJanitorFileTime $Key "${Drive}LastSuccessfulCheck"
     $legacyOutcome = $Key.GetValue("${Drive}LastOutcome", $null)
     return [ordered]@{
-        version                = $DiskJanitorScheduleStateVersion
-        scheduleBound          = $false
-        enabled                = [bool]$Schedule.Enabled
-        minutes                = [int]$Schedule.Minutes
-        generation             = [string]$Schedule.Generation
-        anchorFileTimeUtc      = $(if ($legacyAnchor) { $legacyAnchor.ToFileTimeUtc() } else { $null })
-        lastSuccessFileTimeUtc = $(if ($legacySuccess) { $legacySuccess.ToFileTimeUtc() } else { $null })
-        lastOutcome            = $(if ($legacyOutcome -is [string]) { $legacyOutcome } else { $null })
-        attempt                = $null
-        retry                  = $null
+        version                       = $DiskJanitorScheduleStateVersion
+        drive                         = $Drive
+        scheduleBound                 = $false
+        enabled                       = [bool]$Schedule.Enabled
+        minutes                       = [int]$Schedule.Minutes
+        generation                    = [string]$Schedule.Generation
+        anchorFileTimeUtc             = $(if ($legacyAnchor) { $legacyAnchor.ToFileTimeUtc() } else { $null })
+        lastSuccessFileTimeUtc        = $(if ($legacySuccess) { $legacySuccess.ToFileTimeUtc() } else { $null })
+        lastOutcome                   = $(if ($legacyOutcome -is [string]) { $legacyOutcome } else { $null })
+        lastOutcomeAttemptFileTimeUtc = $(if ($legacyAttempt) { $legacyAttempt.ToFileTimeUtc() } else { $null })
+        attempt                       = $null
+        retry                         = $null
     }
 }
 
@@ -626,19 +787,25 @@ function Repair-AbandonedDiskJanitorAttempt($Key, [string]$Drive, [datetime]$Now
     $stateInfo = Read-DiskJanitorScheduleState $Key $Drive
     if (-not $stateInfo.Present -or -not $stateInfo.Valid -or $null -eq $stateInfo.Record) { return }
     $record = $stateInfo.Record
+    if ($null -ne $record.drive -and $record.drive -cne $Drive) { return }
     if ($null -eq $record.attempt -or $record.attempt.state -cne 'InProgress') { return }
-    # An abandoned InProgress attempt from a superseded schedule generation must never overwrite the newer schedule's state.
+    # An abandoned InProgress attempt from a superseded schedule generation or foreign drive must never overwrite the newer schedule's state.
     if ($record.attempt.generation -cne $record.generation) { return }
+    if ($null -ne $record.attempt.drive -and $record.attempt.drive -cne $Drive) { return }
 
     $interruptedReason = 'Previous scheduled check ended unexpectedly before completing. Progress is unknown; it will not retry early.'
     $outcomeText = "Interrupted: $interruptedReason"
+    $completedFt = [Math]::Max($NowUtc.ToFileTimeUtc(), $record.attempt.startedFileTimeUtc)
+    $record.drive = $Drive
+    $record.attempt.drive = $Drive
     $record.attempt.state = 'Interrupted'
-    $record.attempt.completedFileTimeUtc = $NowUtc.ToFileTimeUtc()
+    $record.attempt.completedFileTimeUtc = $completedFt
     $record.attempt.outcome = 'Interrupted'
     $record.attempt.reasonText = $interruptedReason
     $record.attempt.retryEligible = $false
     $record.retry = $null
     $record.lastOutcome = $outcomeText
+    $record.lastOutcomeAttemptFileTimeUtc = $record.attempt.startedFileTimeUtc
     if ($null -eq $record.anchorFileTimeUtc -or $record.attempt.startedFileTimeUtc -gt $record.anchorFileTimeUtc) {
         $record.anchorFileTimeUtc = $record.attempt.startedFileTimeUtc
     }
@@ -680,7 +847,7 @@ function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$UtcClock, [scriptbl
     try {
         $drives = Get-DiskJanitorDriveKeys $Registry
         Invoke-WithDiskJanitorLock $SettingsLock {
-            Clear-DisabledDiskJanitorRetries $Registry $drives
+            Clear-DisabledDiskJanitorRetries $Registry $drives $WriteLog
         }
         $preNow = ConvertTo-ValidUtcDateTime (& $UtcClock)
         if ($null -eq $preNow) {
@@ -737,8 +904,10 @@ function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$UtcClock, [scriptbl
 
                     $attemptId = [guid]::NewGuid().ToString('N')
                     $record = New-DiskJanitorWorkingRecord $Registry $drive $schedule
+                    $record.drive = $drive
                     $record.attempt = [ordered]@{
                         id                   = $attemptId
+                        drive                = $drive
                         reason               = $why
                         startedFileTimeUtc   = $claimTime.ToFileTimeUtc()
                         completedFileTimeUtc = $null
@@ -774,24 +943,30 @@ function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$UtcClock, [scriptbl
             if ($null -eq $claim) { continue }
 
             # Phase 2 (no settings lock held): run the drive check.
-            $table = @{ outcome = $null; reason = $null; deleted = $false }
+            $table = @{ outcome = $null; reason = $null; deleted = $false; uncertain = $false }
             $value = $null
             $failure = $null
             $global:LASTEXITCODE = 0
             try { $value = & $RunDrive $drive $table } catch { $failure = $_.Exception }
             $exitCode = [int]$global:LASTEXITCODE
             $returned = @($value | Where-Object { $_ -is [Collections.IDictionary] }) | Select-Object -Last 1
-            if (-not $returned -or $table['deleted']) {
-                if ($returned) { $table['outcome'] = $returned['outcome']; $table['reason'] = $returned['reason'] }
+            if (-not $returned -or $table['deleted'] -or $table['uncertain'] -or $table['outcome']) {
+                if ($returned) {
+                    if ($null -ne $returned['outcome']) { $table['outcome'] = $returned['outcome'] }
+                    if ($null -ne $returned['reason']) { $table['reason'] = $returned['reason'] }
+                    if ($returned['deleted'] -eq $true) { $table['deleted'] = $true }
+                    if ($returned['uncertain'] -eq $true) { $table['uncertain'] = $true }
+                    if ($null -ne $returned['removedCount']) { $table['removedCount'] = $returned['removedCount'] }
+                }
                 $returned = $table
             }
             $check = Get-DiskJanitorCheckOutcome $returned $failure $exitCode
             $completed = ConvertTo-ValidUtcDateTime (& $UtcClock)
-            if ($null -eq $completed) { $completed = $claim.AttemptTime }
+            if ($null -eq $completed -or $completed -lt $claim.AttemptTime) { $completed = $claim.AttemptTime }
             $reason = Protect-DispatchText $check.Reason
             $outcomeText = if ($reason) { "$($check.Outcome): $reason" } else { $check.Outcome }
 
-            # Phase 3 (short settings lock): verify generation and attempt ID before committing terminal state.
+            # Phase 3 (short settings lock): verify drive, generation and attempt ID before committing terminal state.
             $commit = $null
             try {
                 $commit = Invoke-WithDiskJanitorLock $SettingsLock {
@@ -801,6 +976,7 @@ function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$UtcClock, [scriptbl
                 $sameGeneration = ($currentSchedule.State -ne 'Paused') -and ($currentSchedule.Generation -ceq $claim.Generation)
                 $sameAttempt = ($null -ne $currentRecord -and $null -ne $currentRecord.attempt -and
                     $currentRecord.attempt.id -ceq $claim.AttemptId -and
+                    $currentRecord.attempt.drive -ceq $drive -and
                     $currentRecord.attempt.generation -ceq $claim.Generation)
                 if (-not $sameGeneration -or -not $sameAttempt) {
                     return @{ Stale = $true; RetryAt = $null }
@@ -808,9 +984,11 @@ function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$UtcClock, [scriptbl
 
                 $stillEnabled = [bool]$currentSchedule.Enabled
                 $record = New-DiskJanitorWorkingRecord $Registry $drive $currentSchedule
-                $retryEligible = ($check.Kind -ceq 'Retry') -and (-not $check.Deleted) -and $stillEnabled
+                $record.drive = $drive
+                $retryEligible = ($check.Kind -ceq 'Retry') -and ($check.Outcome -ceq 'Failed') -and (-not $check.Deleted) -and $stillEnabled
                 $record.attempt = [ordered]@{
                     id                   = $claim.AttemptId
+                    drive                = $drive
                     reason               = $claim.Why
                     startedFileTimeUtc   = $claim.AttemptTime.ToFileTimeUtc()
                     completedFileTimeUtc = $completed.ToFileTimeUtc()
@@ -823,6 +1001,7 @@ function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$UtcClock, [scriptbl
                     retryEligible        = $retryEligible
                 }
                 $record.lastOutcome = $outcomeText
+                $record.lastOutcomeAttemptFileTimeUtc = $claim.AttemptTime.ToFileTimeUtc()
                 $retryAt = $null
                 $writeSuccessFt = $null
                 $writeAnchorFt = $null
@@ -846,6 +1025,7 @@ function Invoke-DiskJanitorDispatch($Registry, [scriptblock]$UtcClock, [scriptbl
                                 issuingAttemptId   = $claim.AttemptId
                                 generation         = $claim.Generation
                                 sessionFileTimeUtc = $signInFt
+                                drive              = $drive
                             }
                             $writeRetryOrdinal = $nextOrdinal
                         } else {

@@ -120,7 +120,7 @@ public sealed record DiskJanitorSchedule(bool Enabled, int Minutes)
     }
 }
 
-/// <summary>Durable record of the latest scheduled attempt for a drive, bound to its generation and sign-in session.</summary>
+/// <summary>Durable record of the latest scheduled attempt for a drive, bound to its drive, generation and sign-in session.</summary>
 public sealed record DiskJanitorAttemptRecord(
     string Id,
     string Reason,
@@ -132,15 +132,17 @@ public sealed record DiskJanitorAttemptRecord(
     int RetryOrdinal,
     string? Outcome,
     string? ReasonText,
-    bool RetryEligible);
+    bool RetryEligible,
+    string? Drive = null);
 
-/// <summary>A bounded retry bound to its issuing completed attempt, schedule generation and Windows sign-in session.</summary>
+/// <summary>A bounded retry bound to its drive, issuing completed attempt, schedule generation and Windows sign-in session.</summary>
 public sealed record DiskJanitorRetryRecord(
     DateTime DueUtc,
     int Ordinal,
     string IssuingAttemptId,
     string Generation,
-    DateTime SessionUtc);
+    DateTime SessionUtc,
+    string? Drive = null);
 
 /// <summary>
 /// Authoritative per-drive schedule and dispatch state, matching DiskJanitorSchedule.ps1's version-2
@@ -161,13 +163,24 @@ public sealed record DiskJanitorCheckState(
     bool StateRecordInvalid = false,
     string? StateRecordProblem = null,
     bool? StateEnabled = null,
-    int? StateMinutes = null)
+    int? StateMinutes = null,
+    DateTime? LastOutcomeAttemptUtc = null,
+    string? DriveKey = null,
+    string? StateDrive = null)
 {
     public const int CurrentStateVersion = 2;
     public const int MaxRetryCount = 2;
+    private static readonly int[] RetryDelayMinutes = [5, 15];
+    private static readonly HashSet<string> AllowedRetryProperties = new(StringComparer.Ordinal)
+    {
+        "dueFileTimeUtc", "ordinal", "issuingAttemptId", "generation", "sessionFileTimeUtc", "drive"
+    };
     private const long MaxFileTimeUtc = 2650467743999999999L;
 
     public static DiskJanitorCheckState Empty { get; } = new(null, null, null, null, null);
+
+    public static bool IsValidDriveKey(string? drive) =>
+        drive is "System" or "Data" || (drive is not null && Regex.IsMatch(drive, @"\AVolume[0-9a-f]{16}\z"));
 
     public static string StateValueName(string drive) => drive + "ScheduleState";
 
@@ -179,7 +192,7 @@ public sealed record DiskJanitorCheckState(
     /// <summary>Legacy retry compatibility values cleared on save, disable or claim.</summary>
     public static IReadOnlyList<string> RetryValueNames(string drive) => [drive + "NextRetry", drive + "RetryCount"];
 
-    /// <summary>Constructs a check state carrying a valid retry bound to the given schedule, generation and sign-in.</summary>
+    /// <summary>Constructs a check state carrying a valid retry bound to the given drive, schedule, generation and sign-in.</summary>
     public static DiskJanitorCheckState WithBoundRetry(
         DiskJanitorSchedule schedule,
         DateTime signInUtc,
@@ -189,16 +202,18 @@ public sealed record DiskJanitorCheckState(
         DateTime? anchorUtc = null,
         string? generation = null,
         int ordinal = 1,
-        bool scheduleBound = true)
+        bool scheduleBound = true,
+        string drive = "System")
     {
-        string gen = string.IsNullOrWhiteSpace(generation) ? $"legacy:{schedule.Serialize()}" : generation;
+        string gen = string.IsNullOrWhiteSpace(generation) ? $"legacy:{drive}:{schedule.Serialize()}" : generation;
         string attemptId = Guid.NewGuid().ToString("N");
         var attempt = new DiskJanitorAttemptRecord(attemptId, ordinal == 1 ? "Regular" : "Retry", attemptUtc, attemptUtc,
-            gen, signInUtc, "Completed", ordinal - 1, "Failed", outcome, true);
-        var retry = new DiskJanitorRetryRecord(retryDueUtc, ordinal, attemptId, gen, signInUtc);
+            gen, signInUtc, "Completed", ordinal - 1, "Failed", outcome, true, drive);
+        var retry = new DiskJanitorRetryRecord(retryDueUtc, ordinal, attemptId, gen, signInUtc, drive);
         return new(anchorUtc, attemptUtc, null, outcome, retryDueUtc, gen, attempt, retry,
             HasStateRecord: true, ScheduleBound: scheduleBound, StateRecordInvalid: false, StateRecordProblem: null,
-            StateEnabled: schedule.Enabled, StateMinutes: schedule.Minutes);
+            StateEnabled: schedule.Enabled, StateMinutes: schedule.Minutes,
+            LastOutcomeAttemptUtc: attemptUtc, DriveKey: drive, StateDrive: drive);
     }
 
     public static DiskJanitorCheckState Read(string drive, Func<string, object?> read)
@@ -207,14 +222,21 @@ public sealed record DiskJanitorCheckState(
         try { rawState = read(StateValueName(drive)); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
-            return Empty with { HasStateRecord = true, StateRecordInvalid = true, StateRecordProblem = "The saved schedule state could not be read." };
+            return Empty with { HasStateRecord = true, StateRecordInvalid = true, StateRecordProblem = "The saved schedule state could not be read.", DriveKey = drive };
         }
 
         if (rawState is not null)
         {
             if (rawState is not string json)
-                return Empty with { HasStateRecord = true, StateRecordInvalid = true, StateRecordProblem = "The saved schedule state has the wrong type." };
-            var parsed = ParseStateJson(json);
+                return Empty with { HasStateRecord = true, StateRecordInvalid = true, StateRecordProblem = "The saved schedule state has the wrong type.", DriveKey = drive };
+            var parsed = ParseStateJson(json) with { DriveKey = drive };
+            if (!parsed.StateRecordInvalid && parsed.StateDrive is { } stateDrive && !string.Equals(stateDrive, drive, StringComparison.Ordinal))
+            {
+                if (parsed.ScheduleBound)
+                    return parsed; // ReadDrive pauses bound records copied from another drive.
+                // Foreign unbound record (e.g. copied from another drive): fall back to this drive's own legacy values.
+                return ReadLegacyValues(drive, read);
+            }
             if (!parsed.StateRecordInvalid && !parsed.ScheduleBound)
             {
                 // Preserve a newer legacy anchor only for unbound legacy records.
@@ -226,12 +248,20 @@ public sealed record DiskJanitorCheckState(
         }
 
         // Legacy installation without <Drive>ScheduleState: keep timing anchor and history, reject unbound retries.
+        return ReadLegacyValues(drive, read);
+    }
+
+    private static DiskJanitorCheckState ReadLegacyValues(string drive, Func<string, object?> read)
+    {
+        DateTime? lastAttempt = SafeFileTime(read, drive + "LastAttempt");
         return new(
             SafeFileTime(read, drive + "LastAutomaticCheck"),
-            SafeFileTime(read, drive + "LastAttempt"),
+            lastAttempt,
             SafeFileTime(read, drive + "LastSuccessfulCheck"),
             SafeString(read, drive + "LastOutcome"),
-            NextRetryUtc: null);
+            NextRetryUtc: null,
+            LastOutcomeAttemptUtc: lastAttempt,
+            DriveKey: drive);
     }
 
     internal static DiskJanitorCheckState ParseStateJson(string json)
@@ -246,6 +276,13 @@ public sealed record DiskJanitorCheckState(
                 return InvalidState("The saved schedule state is malformed.");
             if (!TryGetStrictInt(root, "version", 1, 100, out int version) || version != CurrentStateVersion)
                 return InvalidState("The saved schedule state version is unsupported.");
+            string? stateDrive = null;
+            if (root.TryGetProperty("drive", out var driveElem) && driveElem.ValueKind != JsonValueKind.Null)
+            {
+                if (driveElem.ValueKind != JsonValueKind.String || !IsValidDriveKey(driveElem.GetString()))
+                    return InvalidState("The saved schedule drive key is invalid.");
+                stateDrive = driveElem.GetString();
+            }
             if (!TryGetBool(root, "scheduleBound", out bool scheduleBound))
                 return InvalidState("The saved schedule state binding flag is invalid.");
             if (!TryGetBool(root, "enabled", out bool enabled))
@@ -260,12 +297,22 @@ public sealed record DiskJanitorCheckState(
                 return InvalidState("The saved last-success timestamp is invalid.");
             if (!TryGetNullableString(root, "lastOutcome", out string? lastOutcome))
                 return InvalidState("The saved last outcome is invalid.");
+            if (!TryGetNullableFileTime(root, "lastOutcomeAttemptFileTimeUtc", out DateTime? lastOutcomeAttemptUtc))
+                return InvalidState("The saved last outcome timestamp is invalid.");
 
             DiskJanitorAttemptRecord? attempt = null;
             if (root.TryGetProperty("attempt", out var attemptElem) && attemptElem.ValueKind != JsonValueKind.Null)
             {
-                if (attemptElem.ValueKind != JsonValueKind.Object ||
-                    !TryGetNonEmptyString(attemptElem, "id", out string? aId) || aId is null ||
+                if (attemptElem.ValueKind != JsonValueKind.Object)
+                    return InvalidState("The saved attempt record is malformed.");
+                string? aDrive = null;
+                if (attemptElem.TryGetProperty("drive", out var aDriveElem) && aDriveElem.ValueKind != JsonValueKind.Null)
+                {
+                    if (aDriveElem.ValueKind != JsonValueKind.String || !IsValidDriveKey(aDriveElem.GetString()))
+                        return InvalidState("The saved attempt drive key is invalid.");
+                    aDrive = aDriveElem.GetString();
+                }
+                if (!TryGetNonEmptyString(attemptElem, "id", out string? aId) || aId is null ||
                     !TryGetNonEmptyString(attemptElem, "reason", out string? aReason) || (aReason != "Regular" && aReason != "Retry") ||
                     !TryGetFileTime(attemptElem, "startedFileTimeUtc", out DateTime aStart) ||
                     !TryGetNullableFileTime(attemptElem, "completedFileTimeUtc", out DateTime? aComp) ||
@@ -279,26 +326,39 @@ public sealed record DiskJanitorCheckState(
                 {
                     return InvalidState("The saved attempt record is malformed.");
                 }
-                attempt = new(aId, aReason, aStart, aComp, aGen, aSession, aState, aOrd, aOutcome, aReasonText, aRetryEligible);
+                attempt = new(aId, aReason, aStart, aComp, aGen, aSession, aState, aOrd, aOutcome, aReasonText, aRetryEligible, aDrive);
             }
 
             DiskJanitorRetryRecord? retry = null;
             if (root.TryGetProperty("retry", out var retryElem) && retryElem.ValueKind == JsonValueKind.Object)
             {
-                if (TryGetFileTime(retryElem, "dueFileTimeUtc", out DateTime rDue) &&
+                bool keysValid = true;
+                foreach (var prop in retryElem.EnumerateObject())
+                {
+                    if (!AllowedRetryProperties.Contains(prop.Name))
+                    {
+                        keysValid = false;
+                        break;
+                    }
+                }
+                if (keysValid &&
+                    TryGetFileTime(retryElem, "dueFileTimeUtc", out DateTime rDue) &&
                     TryGetStrictInt(retryElem, "ordinal", 1, MaxRetryCount, out int rOrd) &&
                     TryGetNonEmptyString(retryElem, "issuingAttemptId", out string? rIssuing) && rIssuing is not null &&
                     TryGetNonEmptyString(retryElem, "generation", out string? rGen) && rGen is not null &&
-                    TryGetFileTime(retryElem, "sessionFileTimeUtc", out DateTime rSession))
+                    TryGetFileTime(retryElem, "sessionFileTimeUtc", out DateTime rSession) &&
+                    TryGetNonEmptyString(retryElem, "drive", out string? rDrive) && IsValidDriveKey(rDrive))
                 {
-                    retry = new(rDue, rOrd, rIssuing, rGen, rSession);
+                    retry = new(rDue, rOrd, rIssuing, rGen, rSession, rDrive);
                 }
-                // Malformed retry entries are ignored (never authorize early replay) while preserving regular settings.
+                // Malformed, ambiguous or unattributed retry entries are rejected while preserving regular settings and history.
             }
 
+            DateTime? resolvedOutcomeAttemptUtc = lastOutcomeAttemptUtc ??
+                (attempt is { State: not "InProgress" } terminal ? terminal.StartedUtc : null);
             return new(
                 AnchorUtc: anchorUtc,
-                LastAttemptUtc: attempt?.StartedUtc,
+                LastAttemptUtc: attempt?.StartedUtc ?? resolvedOutcomeAttemptUtc,
                 LastSuccessUtc: lastSuccessUtc,
                 LastOutcome: lastOutcome,
                 NextRetryUtc: retry?.DueUtc,
@@ -310,7 +370,10 @@ public sealed record DiskJanitorCheckState(
                 StateRecordInvalid: false,
                 StateRecordProblem: null,
                 StateEnabled: enabled,
-                StateMinutes: minutes);
+                StateMinutes: minutes,
+                LastOutcomeAttemptUtc: resolvedOutcomeAttemptUtc,
+                DriveKey: stateDrive,
+                StateDrive: stateDrive);
         }
         catch (JsonException)
         {
@@ -318,11 +381,13 @@ public sealed record DiskJanitorCheckState(
         }
     }
 
-    internal string SerializeStateJson(bool scheduleBound, DiskJanitorSchedule schedule, string generation)
+    internal string SerializeStateJson(bool scheduleBound, DiskJanitorSchedule schedule, string generation, string? drive = null)
     {
+        string? effectiveDrive = drive ?? DriveKey ?? StateDrive;
         var payload = new Dictionary<string, object?>
         {
             ["version"] = CurrentStateVersion,
+            ["drive"] = effectiveDrive,
             ["scheduleBound"] = scheduleBound,
             ["enabled"] = schedule.Enabled,
             ["minutes"] = schedule.Minutes,
@@ -330,9 +395,11 @@ public sealed record DiskJanitorCheckState(
             ["anchorFileTimeUtc"] = AnchorUtc?.ToFileTimeUtc(),
             ["lastSuccessFileTimeUtc"] = LastSuccessUtc?.ToFileTimeUtc(),
             ["lastOutcome"] = LastOutcome,
+            ["lastOutcomeAttemptFileTimeUtc"] = LastOutcomeAttemptUtc?.ToFileTimeUtc(),
             ["attempt"] = Attempt is { } a ? new Dictionary<string, object?>
             {
                 ["id"] = a.Id,
+                ["drive"] = a.Drive,
                 ["reason"] = a.Reason,
                 ["startedFileTimeUtc"] = a.StartedUtc.ToFileTimeUtc(),
                 ["completedFileTimeUtc"] = a.CompletedUtc?.ToFileTimeUtc(),
@@ -350,7 +417,8 @@ public sealed record DiskJanitorCheckState(
                 ["ordinal"] = r.Ordinal,
                 ["issuingAttemptId"] = r.IssuingAttemptId,
                 ["generation"] = r.Generation,
-                ["sessionFileTimeUtc"] = r.SessionUtc.ToFileTimeUtc()
+                ["sessionFileTimeUtc"] = r.SessionUtc.ToFileTimeUtc(),
+                ["drive"] = r.Drive
             } : null
         };
         return JsonSerializer.Serialize(payload);
@@ -462,10 +530,13 @@ public sealed record DiskJanitorCheckState(
     public DateTime? TimingAnchorUtc => LastAttemptUtc is { } attempt && (AnchorUtc is not { } anchor || attempt > anchor) ? attempt : AnchorUtc;
 
     /// <summary>The active schedule generation for this drive: explicit generation when scheduleBound, else derived legacy generation.</summary>
-    public string EffectiveGeneration(DiskJanitorSchedule schedule) =>
-        HasStateRecord && !StateRecordInvalid && ScheduleBound && !string.IsNullOrWhiteSpace(ScheduleGeneration)
-            ? ScheduleGeneration!
-            : $"legacy:{schedule.Serialize()}";
+    public string EffectiveGeneration(DiskJanitorSchedule schedule)
+    {
+        if (HasStateRecord && !StateRecordInvalid && ScheduleBound && !string.IsNullOrWhiteSpace(ScheduleGeneration))
+            return ScheduleGeneration!;
+        string drive = DriveKey ?? StateDrive ?? "System";
+        return $"legacy:{drive}:{schedule.Serialize()}";
+    }
 
     /// <summary>Timing anchor for <paramref name="schedule"/>, matching Get-DiskJanitorTimingAnchor in DiskJanitorSchedule.ps1.</summary>
     public DateTime? TimingAnchorFor(DiskJanitorSchedule schedule)
@@ -474,7 +545,9 @@ public sealed record DiskJanitorCheckState(
         {
             DateTime? anchor = AnchorUtc;
             string gen = EffectiveGeneration(schedule);
-            if (Attempt is { } attempt && string.Equals(attempt.Generation, gen, StringComparison.Ordinal))
+            string? targetDrive = DriveKey ?? StateDrive;
+            if (Attempt is { } attempt && string.Equals(attempt.Generation, gen, StringComparison.Ordinal) &&
+                (attempt.Drive is null || targetDrive is null || string.Equals(attempt.Drive, targetDrive, StringComparison.Ordinal)))
             {
                 if (anchor is null || attempt.StartedUtc > anchor)
                     anchor = attempt.StartedUtc;
@@ -485,15 +558,23 @@ public sealed record DiskJanitorCheckState(
     }
 
     /// <summary>
-    /// Returns the pending retry only if it belongs to the active enabled schedule generation, the exact
-    /// current Windows sign-in session, and a completed retry-eligible issuing attempt. Unbound legacy retries,
-    /// previous-session retries and stale-generation retries are rejected.
+    /// Returns the pending retry only if it belongs to the target drive, the active enabled schedule generation,
+    /// the exact current Windows sign-in session, and a completed retry-eligible Failed issuing attempt with
+    /// coherent timestamps, matching reason/ordinal, and the exact expected retry deadline.
     /// </summary>
     public DiskJanitorRetryRecord? ValidRetryFor(DiskJanitorSchedule schedule, DateTime? signInUtc)
     {
         if (!schedule.Enabled || StateRecordInvalid || signInUtc is not { } rawSignIn || !TryNormalizeUtc(rawSignIn, out var validSignIn))
             return null;
+        string? targetDrive = DriveKey ?? StateDrive;
+        if (!IsValidDriveKey(targetDrive))
+            return null;
+        if (StateDrive is not null && !string.Equals(StateDrive, targetDrive, StringComparison.Ordinal))
+            return null;
         if (Retry is not { } retry || Attempt is not { } attempt)
+            return null;
+        if (!string.Equals(retry.Drive, targetDrive, StringComparison.Ordinal) ||
+            !string.Equals(attempt.Drive, targetDrive, StringComparison.Ordinal))
             return null;
         string expectedGen = EffectiveGeneration(schedule);
         long signInFt = validSignIn.ToFileTimeUtc();
@@ -503,13 +584,26 @@ public sealed record DiskJanitorCheckState(
             return null;
         if (!string.Equals(attempt.State, "Completed", StringComparison.Ordinal) || !attempt.RetryEligible)
             return null;
+        if (!string.Equals(attempt.Outcome, "Failed", StringComparison.Ordinal))
+            return null;
+        if (attempt.CompletedUtc is not { } completedUtc || completedUtc < attempt.StartedUtc)
+            return null;
+        if (attempt.StartedUtc < attempt.SessionUtc)
+            return null;
         if (!string.Equals(attempt.Id, retry.IssuingAttemptId, StringComparison.Ordinal))
             return null;
         if (!string.Equals(attempt.Generation, retry.Generation, StringComparison.Ordinal))
             return null;
         if (attempt.SessionUtc.ToFileTimeUtc() != retry.SessionUtc.ToFileTimeUtc())
             return null;
+        if (attempt.RetryOrdinal == 0 && !string.Equals(attempt.Reason, "Regular", StringComparison.Ordinal))
+            return null;
+        if (attempt.RetryOrdinal > 0 && !string.Equals(attempt.Reason, "Retry", StringComparison.Ordinal))
+            return null;
         if (retry.Ordinal != attempt.RetryOrdinal + 1 || retry.Ordinal is < 1 or > MaxRetryCount)
+            return null;
+        long expectedDueFt = attempt.StartedUtc.AddMinutes(RetryDelayMinutes[retry.Ordinal - 1]).ToFileTimeUtc();
+        if (retry.DueUtc.ToFileTimeUtc() != expectedDueFt)
             return null;
         return retry;
     }
@@ -568,6 +662,8 @@ public static class DiskJanitorScheduleStore
 
         if (state.HasStateRecord && state.ScheduleBound)
         {
+            if (state.StateDrive is { } stateDrive && !string.Equals(stateDrive, drive, StringComparison.Ordinal))
+                return new(new(DiskJanitorSchedule.Default, StoredScheduleState.Invalid, "The saved schedule state belongs to another drive."), state, null);
             if (stored.State == StoredScheduleState.Missing)
                 return new(new(DiskJanitorSchedule.Default, StoredScheduleState.Invalid, "The saved schedule is missing while its state record exists."), state, null);
             if (stored.State == StoredScheduleState.Valid &&
@@ -588,6 +684,8 @@ public static class DiskJanitorScheduleStore
         Action<string> deleteValue,
         string? expectedGeneration = null)
     {
+        if (!DiskJanitorCheckState.IsValidDriveKey(drive))
+            throw new ArgumentException("Invalid DiskJanitor drive key.", nameof(drive));
         string serialized = draft.Serialize();
         if (!DiskJanitorCheckState.TryNormalizeUtc(nowUtc, out var validNow))
             throw new ArgumentException("A valid UTC timestamp is required.", nameof(nowUtc));
@@ -597,11 +695,21 @@ public static class DiskJanitorScheduleStore
             throw new InvalidOperationException("The saved schedule changed concurrently. The latest settings are shown.");
 
         var existing = current.State;
+        bool foreignState = existing.HasStateRecord && !existing.StateRecordInvalid &&
+            existing.StateDrive is { } sd && !string.Equals(sd, drive, StringComparison.Ordinal);
+        if (foreignState)
+            existing = DiskJanitorCheckState.Empty with { DriveKey = drive };
+
         DateTime? anchorUtc = draft.Enabled ? validNow : existing.AnchorUtc;
+        DateTime? lastOutcomeAttemptUtc = existing.LastOutcomeAttemptUtc ??
+            (existing.Attempt is { State: not "InProgress" } terminal ? terminal.StartedUtc : null);
+        if (lastOutcomeAttemptUtc is null && !existing.HasStateRecord)
+            lastOutcomeAttemptUtc = existing.LastAttemptUtc;
+
         string newGeneration = Guid.NewGuid().ToString("N");
         var nextState = new DiskJanitorCheckState(
             AnchorUtc: anchorUtc,
-            LastAttemptUtc: existing.Attempt?.StartedUtc ?? existing.LastAttemptUtc,
+            LastAttemptUtc: existing.Attempt?.StartedUtc ?? lastOutcomeAttemptUtc,
             LastSuccessUtc: existing.LastSuccessUtc,
             LastOutcome: existing.LastOutcome,
             NextRetryUtc: null,
@@ -613,8 +721,11 @@ public static class DiskJanitorScheduleStore
             StateRecordInvalid: false,
             StateRecordProblem: null,
             StateEnabled: draft.Enabled,
-            StateMinutes: draft.Minutes);
-        string json = nextState.SerializeStateJson(scheduleBound: true, draft, newGeneration);
+            StateMinutes: draft.Minutes,
+            LastOutcomeAttemptUtc: lastOutcomeAttemptUtc,
+            DriveKey: drive,
+            StateDrive: drive);
+        string json = nextState.SerializeStateJson(scheduleBound: true, draft, newGeneration, drive);
 
         if (draft.Enabled)
         {

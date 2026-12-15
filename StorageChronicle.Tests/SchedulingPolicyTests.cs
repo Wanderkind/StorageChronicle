@@ -113,10 +113,11 @@ public sealed class SchedulingPolicyTests
         Assert.False(state.IsDue(schedule with { Enabled = false }, SignIn, SignIn.AddMinutes(65))); // never a retry while off
         Assert.Null(state.NextCheckUtc(schedule with { Enabled = false }, SignIn));
 
-        // A retry later than the regular time coalesces with the regular check.
-        var late = DiskJanitorCheckState.WithBoundRetry(schedule, SignIn, SignIn.AddMinutes(60), SignIn.AddMinutes(200),
-            "Failed: locked", anchorUtc: SignIn.AddMinutes(10));
-        Assert.Equal(SignIn.AddMinutes(120), late.NextCheckUtc(schedule, SignIn));
+        // A valid retry later than the regular time coalesces with the regular check (3-min interval, +5m retry).
+        var shortSchedule = new DiskJanitorSchedule(true, 3);
+        var late = DiskJanitorCheckState.WithBoundRetry(shortSchedule, SignIn, SignIn.AddMinutes(3), SignIn.AddMinutes(8),
+            "Failed: sharing violation", anchorUtc: SignIn);
+        Assert.Equal(SignIn.AddMinutes(6), late.NextCheckUtc(shortSchedule, SignIn));
 
         // An unbound legacy NextRetry without a bound ScheduleState retry never shortens the regular cadence.
         var unbound = new DiskJanitorCheckState(SignIn.AddMinutes(10), SignIn.AddMinutes(60), null, "Failed: locked", SignIn.AddMinutes(65));
@@ -170,7 +171,7 @@ public sealed class SchedulingPolicyTests
             (true, 30, 400, null, null, "none", 405),
             (true, 30, null, null, null, "none", 400),
             (true, 60, 120, 60, null, "none", 150),
-            (true, 60, 120, 60, 70, "valid", 150),
+            (true, 60, 120, 60, 65, "valid", 150),
             // T02 parity vectors: previous session (overdue and future-due), stale generation, unbound legacy retry, interrupted attempt.
             (true, 480, null, -60, -55, "prev-session-overdue", 1),
             (true, 480, null, -3, 2, "prev-session-future", 3),
@@ -180,6 +181,14 @@ public sealed class SchedulingPolicyTests
             (true, 480, null, 60, 65, "legacy-unbound", 65),
             (true, 480, 0, 60, null, "interrupted", 65),
             (true, 480, 0, 60, null, "interrupted", 540),
+            // R1 & R2 parity vectors: wrong deadline, missing completion, Cleaned outcome, array ordinal, uppercase ORDINAL, foreign drive, missing drive.
+            (true, 480, null, 480, 481, "r1-bad-due", 482),
+            (true, 480, null, 480, 485, "r1-no-completed", 485),
+            (true, 480, null, 480, 485, "r1-cleaned-outcome", 485),
+            (true, 480, null, 480, 485, "r1-array-ordinal", 485),
+            (true, 480, null, 480, 485, "r1-upper-ordinal", 485),
+            (true, 480, null, 480, 485, "r2-foreign-drive", 485),
+            (true, 480, null, 480, 485, "r2-missing-drive", 485),
         ];
 
         Dictionary<string, object?> BuildStore(bool enabled, int minutes, int? anchor, int? attempt, int? retry, string retryKind)
@@ -208,11 +217,16 @@ public sealed class SchedulingPolicyTests
             DateTime session = retryKind.StartsWith("prev-session", StringComparison.Ordinal) ? SignIn.AddHours(-10) : SignIn;
             DateTime attemptUtc = SignIn.AddMinutes(attempt ?? 0);
             string attemptId = "11111111111111111111111111111111";
+            string? driveTag = retryKind == "r2-foreign-drive" ? "Data" : retryKind == "r2-missing-drive" ? null : "System";
             DiskJanitorAttemptRecord attemptRec = retryKind == "interrupted"
-                ? new(attemptId, "Retry", attemptUtc, attemptUtc.AddMinutes(1), gen, SignIn, "Interrupted", 1, "Interrupted", "interrupted", false)
-                : new(attemptId, "Regular", attemptUtc, attemptUtc, retryGen, session, "Completed", 0, "Failed", "Failed: locked", true);
+                ? new(attemptId, "Retry", attemptUtc, attemptUtc.AddMinutes(1), gen, SignIn, "Interrupted", 1, "Interrupted", "interrupted", false, "System")
+                : new(attemptId, "Regular", attemptUtc,
+                    retryKind == "r1-no-completed" ? null : attemptUtc,
+                    retryGen, session, "Completed", 0,
+                    retryKind == "r1-cleaned-outcome" ? "Cleaned" : "Failed",
+                    "Failed: sharing violation", true, driveTag);
             DiskJanitorRetryRecord? retryRec = retry is { } rMin
-                ? new(SignIn.AddMinutes(rMin), 1, attemptId, retryGen, session)
+                ? new(SignIn.AddMinutes(rMin), 1, attemptId, retryGen, session, driveTag)
                 : null;
             var state = new DiskJanitorCheckState(
                 AnchorUtc: anchor is { } anc ? SignIn.AddMinutes(anc) : null,
@@ -226,8 +240,16 @@ public sealed class SchedulingPolicyTests
                 HasStateRecord: true,
                 ScheduleBound: true,
                 StateEnabled: enabled,
-                StateMinutes: minutes);
-            store["SystemScheduleState"] = state.SerializeStateJson(scheduleBound: true, schedule, gen);
+                StateMinutes: minutes,
+                LastOutcomeAttemptUtc: attemptUtc,
+                DriveKey: "System",
+                StateDrive: driveTag);
+            string json = state.SerializeStateJson(scheduleBound: true, schedule, gen, driveTag);
+            if (retryKind == "r1-array-ordinal")
+                json = json.Replace("\"ordinal\":1", "\"ordinal\":[1]");
+            else if (retryKind == "r1-upper-ordinal")
+                json = json.Replace("\"ordinal\":1", "\"ORDINAL\":1");
+            store["SystemScheduleState"] = json;
             return store;
         }
 
@@ -480,6 +502,221 @@ public sealed class SchedulingPolicyTests
         Assert.False(read.State.IsDue(read.Schedule.Schedule, SignIn, SignIn.AddMinutes(35)));
         Assert.Equal(read.Schedule.Schedule.NextCheckUtc(SignIn, anchor), read.State.NextCheckUtc(read.Schedule.Schedule, SignIn));
         Assert.Equal(SignIn.AddMinutes(90).AddSeconds(-5), read.State.NextCheckUtc(read.Schedule.Schedule, SignIn));
+    }
+
+    // ==============================================================================================
+    // T02 Follow-up Regressions (Independent review of ace0bc7: R1, R2, R4, R6)
+    // ==============================================================================================
+
+    [Fact]
+    public void R1ContradictoryOrMalformedRetriesAreRejectedWithoutBreakingRegularCadence()
+    {
+        var t0 = new DateTime(2026, 12, 14, 10, 0, 0, DateTimeKind.Utc);
+        var signIn = t0.AddDays(-1);
+        var schedule = new DiskJanitorSchedule(true, 480);
+        string validJson = DiskJanitorCheckState.WithBoundRetry(schedule, signIn, t0, t0.AddMinutes(5),
+            "Failed: transient timeout", anchorUtc: null, generation: "gen-r1", ordinal: 1, scheduleBound: true)
+            .SerializeStateJson(scheduleBound: true, schedule, "gen-r1");
+
+        // All five review mutations must be rejected without losing valid regular timing at t0 + 480m.
+        (string Name, string Json, DateTime PollAt)[] mutations =
+        [
+            ("deadline shortened to T+5s",
+                validJson.Replace(t0.AddMinutes(5).ToFileTimeUtc().ToString(System.Globalization.CultureInfo.InvariantCulture),
+                                  t0.AddSeconds(5).ToFileTimeUtc().ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                t0.AddSeconds(10)),
+            ("completedFileTimeUtc removed",
+                validJson.Replace($"\"completedFileTimeUtc\":{t0.ToFileTimeUtc()}", "\"completedFileTimeUtc\":null"),
+                t0.AddMinutes(5)),
+            ("issuing outcome changed to Cleaned",
+                validJson.Replace("\"outcome\":\"Failed\"", "\"outcome\":\"Cleaned\""),
+                t0.AddMinutes(5)),
+            ("retry ordinal replaced with array [1]",
+                validJson.Replace("\"ordinal\":1", "\"ordinal\":[1]"),
+                t0.AddMinutes(5)),
+            ("retry ordinal renamed to uppercase ORDINAL",
+                validJson.Replace("\"ordinal\":1", "\"ORDINAL\":1"),
+                t0.AddMinutes(5)),
+        ];
+
+        foreach (var (name, json, pollAt) in mutations)
+        {
+            var store = new Dictionary<string, object?>
+            {
+                ["SystemSchedule"] = "1:480",
+                ["SystemScheduleState"] = json,
+                ["SystemNextRetry"] = t0.AddSeconds(5).ToFileTimeUtc(),
+                ["SystemRetryCount"] = 1
+            };
+            var drive = DiskJanitorScheduleStore.ReadDrive("System", n => store.TryGetValue(n, out var v) ? v : null);
+            Assert.Equal(StoredScheduleState.Valid, drive.Schedule.State);
+            Assert.True(drive.State.ValidRetryFor(drive.Schedule.Schedule, signIn) is null, name);
+            Assert.False(drive.State.IsDue(drive.Schedule.Schedule, signIn, pollAt), name);
+            Assert.True(drive.State.IsDue(drive.Schedule.Schedule, signIn, t0.AddMinutes(480)), name);
+            var status = DashboardSummary.DescribeAutomaticCheck("System", drive.Schedule, signIn, drive.State, true, pollAt);
+            Assert.DoesNotContain("Retry about", status.Message);
+        }
+    }
+
+    [Fact]
+    public void R2CopiedOrTransplantedRetryCannotAuthorizeAnotherDrive()
+    {
+        var t0 = new DateTime(2026, 12, 14, 10, 0, 0, DateTimeKind.Utc);
+        var signIn = t0.AddDays(-1);
+        var schedule = new DiskJanitorSchedule(true, 480);
+        const string enrolled = "Volume0123456789abcdef";
+
+        // 1. Legacy whole-record copy: System -> Data while Data is anchored at t0.
+        var sysLegacy = DiskJanitorCheckState.WithBoundRetry(schedule, signIn, t0, t0.AddMinutes(5),
+            "Failed: timeout", anchorUtc: null, generation: "legacy:System:1:480", ordinal: 1, scheduleBound: false, drive: "System");
+        string sysLegacyJson = sysLegacy.SerializeStateJson(scheduleBound: false, schedule, "legacy:System:1:480", "System");
+        var legacyStore = new Dictionary<string, object?>
+        {
+            ["SystemSchedule"] = "1:480",
+            ["SystemScheduleState"] = sysLegacyJson,
+            ["DataSchedule"] = "1:480",
+            ["DataLastAutomaticCheck"] = t0.ToFileTimeUtc(),
+            ["DataScheduleState"] = sysLegacyJson
+        };
+        var dataLegacy = DiskJanitorScheduleStore.ReadDrive("Data", n => legacyStore.TryGetValue(n, out var v) ? v : null);
+        Assert.Null(dataLegacy.State.ValidRetryFor(dataLegacy.Schedule.Schedule, signIn));
+        Assert.False(dataLegacy.State.IsDue(dataLegacy.Schedule.Schedule, signIn, t0.AddMinutes(5)));
+        var sysCheck = DiskJanitorScheduleStore.ReadDrive("System", n => legacyStore.TryGetValue(n, out var v) ? v : null);
+        Assert.NotNull(sysCheck.State.ValidRetryFor(sysCheck.Schedule.Schedule, signIn));
+
+        // 2. Explicitly saved whole-record copy (System -> Data pauses Data) & transplanted retry alone (System -> enrolled Volume).
+        var sysBound = DiskJanitorCheckState.WithBoundRetry(schedule, signIn, t0, t0.AddMinutes(5),
+            "Failed: timeout", anchorUtc: t0.AddHours(-10), generation: "gen-sys", ordinal: 1, scheduleBound: true, drive: "System");
+        string sysBoundJson = sysBound.SerializeStateJson(scheduleBound: true, schedule, "gen-sys", "System");
+        var volOwn = new DiskJanitorCheckState(t0, null, null, null, null, "gen-vol",
+            Attempt: null, Retry: sysBound.Retry, HasStateRecord: true, ScheduleBound: true,
+            StateEnabled: true, StateMinutes: 480, DriveKey: enrolled, StateDrive: enrolled);
+        var boundStore = new Dictionary<string, object?>
+        {
+            ["SystemSchedule"] = "1:480",
+            ["SystemScheduleState"] = sysBoundJson,
+            ["DataSchedule"] = "1:480",
+            ["DataScheduleState"] = sysBoundJson,
+            [enrolled + "Schedule"] = "1:480",
+            [enrolled + "ScheduleState"] = volOwn.SerializeStateJson(scheduleBound: true, schedule, "gen-vol", enrolled)
+        };
+        var dataBound = DiskJanitorScheduleStore.ReadDrive("Data", n => boundStore.TryGetValue(n, out var v) ? v : null);
+        Assert.True(dataBound.Schedule.IsPaused);
+        Assert.False(dataBound.State.IsDue(dataBound.Schedule.Schedule, signIn, t0.AddMinutes(5)));
+        var volBound = DiskJanitorScheduleStore.ReadDrive(enrolled, n => boundStore.TryGetValue(n, out var v) ? v : null);
+        Assert.Equal(StoredScheduleState.Valid, volBound.Schedule.State);
+        Assert.Null(volBound.State.ValidRetryFor(volBound.Schedule.Schedule, signIn));
+        Assert.False(volBound.State.IsDue(volBound.Schedule.Schedule, signIn, t0.AddMinutes(5)));
+    }
+
+    [Fact]
+    public void R4OutcomeReportsTheCorrectAttemptDuringInProgressSaveAndRecovery()
+    {
+        var signIn = new DateTime(2026, 12, 13, 10, 0, 0, DateTimeKind.Utc);
+        var t1 = new DateTime(2026, 12, 14, 10, 0, 0, DateTimeKind.Utc);
+        var t2 = new DateTime(2026, 12, 14, 18, 0, 0, DateTimeKind.Utc);
+        var schedule = new DiskJanitorSchedule(true, 480);
+
+        // Check #1 completed at t1 (NoAction), then check #2 started at t2 (InProgress) under the same generation.
+        var inProgressDuringNext = new DiskJanitorCheckState(
+            AnchorUtc: t1,
+            LastAttemptUtc: t2,
+            LastSuccessUtc: t1,
+            LastOutcome: "NoAction: ok",
+            NextRetryUtc: null,
+            ScheduleGeneration: "gen-1",
+            Attempt: new("a2", "Regular", t2, null, "gen-1", signIn, "InProgress", 0, null, null, false, "System"),
+            Retry: null,
+            HasStateRecord: true,
+            ScheduleBound: true,
+            StateEnabled: true,
+            StateMinutes: 480,
+            LastOutcomeAttemptUtc: t1,
+            DriveKey: "System",
+            StateDrive: "System");
+
+        string duringText = DashboardSummary.DescribeLastCheck(inProgressDuringNext, schedule, signIn);
+        Assert.Contains("in progress or did not finish", duringText);
+        Assert.Contains(t2.ToLocalTime().ToString("g"), duringText);
+        Assert.DoesNotContain("completed.", duringText);
+
+        // Saving a newer schedule (gen-2) while a2 (gen-1) is still InProgress shows check #1 (t1 completed),
+        // never t2 as completed and never t2 as active under gen-2.
+        var afterSave = inProgressDuringNext with { ScheduleGeneration = "gen-2" };
+        string afterSaveText = DashboardSummary.DescribeLastCheck(afterSave, schedule, signIn);
+        Assert.Contains(t1.ToLocalTime().ToString("g"), afterSaveText);
+        Assert.Contains("completed.", afterSaveText);
+        Assert.DoesNotContain(t2.ToLocalTime().ToString("g"), afterSaveText);
+        Assert.DoesNotContain("in progress", afterSaveText);
+
+        // When there was no prior completed outcome before a2, gen-2 shows empty (never active or completed).
+        var afterSaveNoPrior = afterSave with { LastOutcome = null, LastOutcomeAttemptUtc = null };
+        Assert.Equal("", DashboardSummary.DescribeLastCheck(afterSaveNoPrior, schedule, signIn));
+
+        // Interrupted recovery of a2 reports t2 as interrupted, not completed.
+        var interrupted = inProgressDuringNext with
+        {
+            LastOutcome = "Interrupted: Previous scheduled check ended unexpectedly.",
+            LastOutcomeAttemptUtc = t2,
+            Attempt = inProgressDuringNext.Attempt! with
+            {
+                State = "Interrupted",
+                CompletedUtc = t2.AddMinutes(2),
+                Outcome = "Interrupted",
+                ReasonText = "Previous scheduled check ended unexpectedly."
+            }
+        };
+        string interruptedText = DashboardSummary.DescribeLastCheck(interrupted, schedule, signIn);
+        Assert.Contains("was interrupted before completing", interruptedText);
+        Assert.Contains(t2.ToLocalTime().ToString("g"), interruptedText);
+        Assert.DoesNotContain("completed.", interruptedText);
+    }
+
+    [Fact]
+    public void R6SavingLegacySchedulePreservesAttemptTimestampAndOutcomeWithoutInventingSessionOrRetry()
+    {
+        var signIn = new DateTime(2026, 12, 13, 10, 0, 0, DateTimeKind.Utc);
+        var tSuccess = new DateTime(2026, 12, 14, 4, 0, 0, DateTimeKind.Utc);
+        var tAttempt = new DateTime(2026, 12, 14, 7, 0, 0, DateTimeKind.Utc);
+        var tSave = new DateTime(2026, 12, 14, 10, 0, 0, DateTimeKind.Utc);
+
+        var store = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["SystemSchedule"] = "1:480",
+            ["SystemLastAutomaticCheck"] = tAttempt.ToFileTimeUtc(),
+            ["SystemLastAttempt"] = tAttempt.ToFileTimeUtc(),
+            ["SystemLastSuccessfulCheck"] = tSuccess.ToFileTimeUtc(),
+            ["SystemLastOutcome"] = "Failed: transient before upgrade"
+        };
+        object? Read(string name) => store.TryGetValue(name, out var v) ? v : null;
+        void Write(string name, object val, string kind) => store[name] = val;
+        void Delete(string name) => store.Remove(name);
+
+        // Save new interval, then disable, then re-enable.
+        var s1 = DiskJanitorScheduleStore.Save("System", new(true, 720), tSave, Read, Write, Delete);
+        var s2 = DiskJanitorScheduleStore.Save("System", new(false, 720), tSave.AddMinutes(1), Read, Write, Delete, s1.Generation);
+        var s3 = DiskJanitorScheduleStore.Save("System", new(true, 120), tSave.AddMinutes(2), Read, Write, Delete, s2.Generation);
+
+        var reloaded = DiskJanitorScheduleStore.ReadDrive("System", Read);
+        Assert.Equal(s3.Generation, reloaded.Generation);
+        Assert.Equal(tSave.AddMinutes(2), reloaded.State.AnchorUtc);
+        Assert.Equal(tSuccess, reloaded.State.LastSuccessUtc);
+        Assert.Equal("Failed: transient before upgrade", reloaded.State.LastOutcome);
+        Assert.Null(reloaded.State.Attempt);
+        Assert.Null(reloaded.State.Retry);
+        string text = DashboardSummary.DescribeLastCheck(reloaded.State, reloaded.Schedule.Schedule, signIn);
+        Assert.Contains(tAttempt.ToLocalTime().ToString("g"), text);
+        Assert.Contains("did not complete", text);
+        Assert.DoesNotContain("Retry about", text);
+
+        // Missing legacy history must stay empty (never fabricate history from save time).
+        var emptyStore = new Dictionary<string, object?>(StringComparer.Ordinal) { ["DataSchedule"] = "1:480" };
+        DiskJanitorScheduleStore.Save("Data", new(true, 60), tSave,
+            n => emptyStore.TryGetValue(n, out var v) ? v : null,
+            (n, v, _) => emptyStore[n] = v,
+            n => emptyStore.Remove(n));
+        var emptyReloaded = DiskJanitorScheduleStore.ReadDrive("Data", n => emptyStore.TryGetValue(n, out var v) ? v : null);
+        Assert.Equal("", DashboardSummary.DescribeLastCheck(emptyReloaded.State, emptyReloaded.Schedule.Schedule, signIn));
     }
 
     /// <summary>v0.2.1 task 4: the .NET readers use the same vectors as the launcher and dispatcher.</summary>

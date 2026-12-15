@@ -124,21 +124,35 @@ public static class DashboardSummary
     public static string DescribeLastCheck(DiskJanitorCheckState state, DiskJanitorSchedule? schedule = null, DateTime? signInUtc = null)
     {
         string text = "";
-        if (state.OutcomeName is { } outcome && state.LastAttemptUtc is { } attempt)
-            text = outcome switch
-            {
-                "NoAction" or "Cleaned" => $" Last check {attempt.ToLocalTime():g} completed.",
-                "Deferred" => $" Last check {attempt.ToLocalTime():g} was deferred: {state.LastOutcome!.Split(':', 2).ElementAtOrDefault(1)?.Trim()}",
-                "Interrupted" => $" Last check {attempt.ToLocalTime():g} was interrupted before completing.",
-                _ => $" Last check {attempt.ToLocalTime():g} did not complete ({state.LastOutcome})."
-            };
-        else if (state.Attempt is { State: "InProgress" } inProgress &&
-                 (schedule is null || string.Equals(inProgress.Generation, state.EffectiveGeneration(schedule), StringComparison.Ordinal)))
+        bool attemptMatchesCurrent = state.Attempt is { } active &&
+            (schedule is null || string.Equals(active.Generation, state.EffectiveGeneration(schedule), StringComparison.Ordinal)) &&
+            (state.DriveKey is null || active.Drive is null || string.Equals(active.Drive, state.DriveKey, StringComparison.Ordinal));
+
+        if (attemptMatchesCurrent && state.Attempt is { State: "InProgress" } inProgress)
+        {
             text = $" Last check {inProgress.StartedUtc.ToLocalTime():g} is in progress or did not finish.";
+        }
+        else if (attemptMatchesCurrent && state.Attempt is { State: "Interrupted" } interrupted)
+        {
+            text = $" Last check {interrupted.StartedUtc.ToLocalTime():g} was interrupted before completing.";
+        }
+        else if (attemptMatchesCurrent && state.Attempt is { State: "Completed", Outcome: { Length: > 0 } attemptOutcome } completed)
+        {
+            string formatted = string.IsNullOrWhiteSpace(completed.ReasonText)
+                ? attemptOutcome
+                : $"{attemptOutcome}: {completed.ReasonText}";
+            text = FormatTerminalOutcome(attemptOutcome, completed.ReasonText, formatted, completed.StartedUtc);
+        }
+        else if (state.OutcomeName is { } histOutcome && (state.LastOutcomeAttemptUtc ?? (state.HasStateRecord ? null : state.LastAttemptUtc)) is { } histAttempt)
+        {
+            string? detail = state.LastOutcome!.Split(':', 2).ElementAtOrDefault(1)?.Trim();
+            text = FormatTerminalOutcome(histOutcome, detail, state.LastOutcome!, histAttempt);
+        }
 
         DateTime? retryUtc = schedule is not null && signInUtc is not null
             ? state.ValidRetryFor(schedule, signInUtc)?.DueUtc
-            : state.Retry is { } bound && state.Attempt is { State: "Completed", RetryEligible: true } issuing && issuing.Id == bound.IssuingAttemptId
+            : state.Retry is { } bound && state.Attempt is { State: "Completed", Outcome: "Failed", RetryEligible: true, CompletedUtc: { } comp } issuing &&
+              comp >= issuing.StartedUtc && issuing.Id == bound.IssuingAttemptId
                 ? bound.DueUtc
                 : null;
         if (retryUtc is { } retry &&
@@ -146,6 +160,15 @@ public static class DashboardSummary
             text += $" Retry about {retry.ToLocalTime():t}.";
         return text;
     }
+
+    private static string FormatTerminalOutcome(string outcomeName, string? detail, string fullOutcome, DateTime attemptUtc) =>
+        outcomeName switch
+        {
+            "NoAction" or "Cleaned" => $" Last check {attemptUtc.ToLocalTime():g} completed.",
+            "Deferred" => $" Last check {attemptUtc.ToLocalTime():g} was deferred: {detail}",
+            "Interrupted" => $" Last check {attemptUtc.ToLocalTime():g} was interrupted before completing.",
+            _ => $" Last check {attemptUtc.ToLocalTime():g} did not complete ({fullOutcome})."
+        };
 
     private static AutomaticCheckStatus DescribeTiming(string drive, DiskJanitorSchedule? schedule, DateTime? signInUtc,
         DiskJanitorCheckState state, bool connected, DateTime nowUtc)
