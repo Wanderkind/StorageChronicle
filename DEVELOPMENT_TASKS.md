@@ -43,7 +43,7 @@ git diff --cached --check
 |---|---|---|---:|---|---|---|---|
 | [T01](#t01) | Retention authorization | P0 | 20–30 | — | Done | `7fb0cf7` | Passed |
 | [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Done | `86a0428` | Passed |
-| [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Done | `7bb8d69` | Pending |
+| [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Partial | `7bb8d69` | Changes requested |
 | [T04](#t04) | Readable chart and overlapping points | P1 | 60 | T03 | Ready | — | Pending |
 | [T05](#t05) | Range and navigation controls | P1 | 60 | T04 | Ready | — | Pending |
 | [T06](#t06) | Dedicated History workspace | P1 | 60 | T05 | Ready | — | Pending |
@@ -257,11 +257,31 @@ Use `scripts/tests/Test-JanitorScheduling.ps1` and `StorageChronicle.Tests/Sched
 - **Boundary** — No chart redesign, schema migration or automatic recording.
 - **Accept when** — Without restarting, resizing or switching tabs, see 26 → 27 → 28 readings and correct marker IDs. Test equal values, partial saves, stale reads and a display retry that inserts nothing.
 
-#### T03 follow-up — Independent review of `c1e9819`
+#### T03 follow-up — Independent review of `7bb8d69`
 
-**Resolved in `7bb8d69`; fresh independent review pending.** All four findings are fixed with state and WPF regressions, and every required check passed. Evidence is in [the verification record](docs/VERIFICATION_free-space-history.md) under “T03 follow-up — review findings R1–R4” and in [the handoff entry](#t03-follow-up-handoff). Two notes on the checklist below: the new WPF cases live in `scripts/tests/DashboardHistoryReviewCases.ps1` (the gate helpers are in `DashboardHistoryCases.ps1`), and “failing cases first” was met by reproducing R1 and R3 on `c1e9819` and by undoing each fix in turn, because the new state tests need types that `c1e9819` does not have. The text below is the review as issued.
+**Resume T03 with R5, then R6.** The original R1–R4 scenarios passed. R5 extends R2 to reassigned drive letters. R6 covers a configuration failure before the R4 resolver runs. Preserve the passing cases. See [the latest independent review](#t03-r5-r6-review) for evidence. T04 waits for a fresh review of both fixes.
 
-**Resume T03 with R1.** The original same-window regression passes. All four findings below require fixes and regression coverage before T04. Preserve the existing rendering path, recording scope, user selection, focus, scroll position and one-recording-at-a-time guard. See [the independent review](#t03-independent-review) for measured results.
+**R5 · Medium — Prioritize the selected drive after Windows reassigns letters**
+
+- [ ] Reproduce in the WPF sandbox with two enrolled USB profiles. A has saved mount E: and resolves to F:. B has saved mount F: and resolves to E:. Seed one reading per current mount and select E:. Hold both probes and both writes with the existing history gates. Release only `probe-E`. On `7bb8d69`, E: cannot reach its write. After releasing `probe-F`, the first write reached is `write-F`.
+- [ ] In `StorageChronicle.Core/FreeSpaceHistory.cs`, inspect the `FreeSpaceRecording` constructor, `Prioritize`, `Work` and the priority wait. A promotion based on `MountHint` currently survives resolution to the wrong drive. Track the latest selection and reevaluate priority when each verified mount resolves and when the user changes drives. A stale hint must neither reserve a write for another drive nor keep the selected drive waiting. Preserve identity checks, serialized SQLite writes and one attempt per distinct connected mount. Let the remaining work finish if the selected drive is absent or fails.
+- [ ] Add state and WPF regressions. While F: remains held, wait for `write-E`, release it and verify E:'s new SQLite row ID matches the last canvas marker, count, latest label and first table row. The request must still be active and F:'s row count unchanged. Release F: and verify exactly one new row per drive and one final announcement. Also cover a single reassignment to a letter with no matching hint and selection changes during a held lookup. Use bounded gate waits and release holds in cleanup.
+
+**R6 · Medium — Surface invalid enrolled-drive configuration before resolving mounts**
+
+- [ ] Exercise the actual file-loading path in an isolated sandbox. Start with a valid `config/drives.json` containing an Extra profile, then remove its volume identity. `DriveProfileSet.Load` rejects the file in `StorageChronicle.Core/DriveProfile.cs`. `DashboardData.Drives` in `StorageChronicle.App/DashboardViewModel.cs` catches the error and silently returns defaults. Direct calls to `RecordingCandidates.FromProfiles` and the scripted `DashboardFixture.Candidates()` branch bypass this failure.
+- [ ] Preserve strict validation. Distinguish an absent file, where normal defaults apply, from invalid or unreadable configuration. Carry the load failure through Dashboard display and `PlanRecording` to visible recording feedback. Explain that enrolled drives could not be loaded and identify any limited fallback scope. Report only verified outcomes. Never imply complete coverage, invent an unavailable-drive count, trust a rejected profile's old letter, or rewrite the file or its backup.
+- [ ] Test absent, valid, missing-identity and malformed files through the production loader with synthetic probes and temporary SQLite. Verify the warning and final feedback in WPF, including after unrelated panel refreshes. Check that invalid profiles cause no probe or insert under an unverified mount, safe recordings are counted accurately and the configuration stays byte-identical. Restore a valid fixture and verify the warning clears on a successful reload. Keep the existing valid-but-disconnected profile cases passing.
+
+**Verification and handoff**
+
+- [ ] Start with failing regressions in `StorageChronicle.Tests/DashboardTests.cs` and the sandboxed Dashboard UI suite. Preserve 26 → 27 → 28, R1–R4, the combined recovery case and duplicate protection. Update [the verification record](docs/VERIFICATION_free-space-history.md) with before/after evidence for both fixes, especially the distinction between profile loading and mount resolution.
+- [ ] Run restore, the Release build with warnings as errors, focused Dashboard tests, full solution tests, `scripts/tests/Test-DashboardUi.ps1`, affected Windows harnesses and both Git whitespace checks. Record executed counts, failures, skips, exit codes and limitations. Confirm the new WPF cases ran.
+- [ ] Commit fixes, regressions and verification evidence locally. In a separate tracker commit, update the checklist, board, implementation SHA and handoff log. Leave T03 Partial if any required check remains unverified. Otherwise mark Done with review Pending. Stop before T04.
+
+#### Completed T03 follow-up — Independent review of `c1e9819`
+
+**Original R1–R4 cases passed on `7bb8d69`.** See [the original review](#t03-independent-review), [the implementation handoff](#t03-follow-up-handoff) and [the verification record](docs/VERIFICATION_free-space-history.md). The WPF cases live in `scripts/tests/DashboardHistoryReviewCases.ps1` with gate helpers in `DashboardHistoryCases.ps1`. R1 and R3 were reproduced on `c1e9819`. The implementer also reversed each fix in turn to verify that the corresponding new tests failed.
 
 **R1 · High — An older read can falsely report recovery**
 
@@ -778,6 +798,17 @@ Independent review: Pending
   - A saved reading stays “not shown” until a read contains its row; with the 2,000-row cap and a badly wrong clock that could persist until restart.
   - Only 100% scaling; no high contrast or real screen reader.
 - **Next step** — Obtain a fresh independent review of `7bb8d69`. The next eligible assignment is [T04](#t04).
+
+<a id="t03-r5-r6-review"></a>
+
+#### 2026-12-21 · T03 follow-up independent review · Codex
+
+- **Partial / Changes requested** — Reviewed implementation `7bb8d69` at tracker commit `b1a2af0` on local `main` against `03d76e8`. This supersedes the preceding Pending review and T04 handoff. Only the tracker changed.
+- **Independent verification** — Restore and Release build with warnings as errors passed with zero warnings or errors. Dashboard tests passed 25/25, included in the full 358/358 .NET tests with zero skips. Windows PowerShell 5.1 `Test-DashboardUi.ps1` passed 356/356. Both Git whitespace checks passed. All commands exited 0. The two additional probes below exposed gaps outside those 714 checks.
+- **Passing scenarios** — Same-window 26 → 27 → 28 passed. The first recording took 103 ms in the app and the harness observed the chart change after 342 ms. R1 ignored stale successes and errors. R2 displayed C: while D: was held and vice versa. R3 recovered `m:2` while preserving the later failed attempt. R4 counted and named unavailable drives from valid profiles and avoided duplicate rows.
+- **R5 reproduced in WPF** — With E: and F: swapped since enrollment, E: was selected and its probe was released. F: reached the first write gate. E: stayed at one stored row and marker `m:1` while F: was held. After release, both drives had two rows and E: displayed `m:4`. The defect delayed the selected drive. No rows were lost or duplicated.
+- **R6 reproduced through the compiled loader** — A temporary `drives.json` with a missing Extra volume identity raised “An enrolled drive is missing its volume identity.” The Dashboard returned only default C: and D: profiles without a warning. The resolver's direct unit test cannot prove the production loader reports this condition. Verify the final user-facing behavior in WPF during the fix.
+- **Limits and next step** — Synthetic drives, isolated configuration and temporary SQLite only. Physical reconnection, high contrast and other scaling settings remain unverified. Resume [T03](#t03) with the swapped-letter gate test, then cover the real profile loader. Fix R5–R6 and request fresh independent review before T04.
 
 [repair]: docs/superpowers/plans/2026-12-12-storagechronicle-v0.2.2-repairs.md
 [chart]: docs/superpowers/plans/2026-12-15-free-space-history.md
