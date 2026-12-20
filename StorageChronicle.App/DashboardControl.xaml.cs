@@ -22,6 +22,12 @@ namespace StorageChronicle.App;
 /// after every successful read, whether or not the drive selection changed. Only Record free space now
 /// inserts a reading; refreshing, retrying the display, navigating and resizing are read-only.
 /// </para>
+/// <para>
+/// Recording works on every drive independently (<see cref="FreeSpaceRecording"/>). Each committed
+/// reading is shown as soon as it is stored, so a slow drive never delays the drive on screen. A
+/// committed reading stays "saved, not shown" until a read that started after its commit contains
+/// that row (<see cref="SavedReadingTracker"/>); reads that started earlier are ignored.
+/// </para>
 /// </summary>
 public partial class DashboardControl : UserControl
 {
@@ -30,17 +36,39 @@ public partial class DashboardControl : UserControl
     private int _version;
     private IReadOnlyList<VolumeMeasurement> _measurements = [];
     private FreeSpaceHistoryView _history = FreeSpaceHistoryView.Empty;
-    private readonly HistoryLoadTracker _historyLoads = new();
-    private RecordingResult? _lastRecording;
+    private readonly SavedReadingTracker _saves = new();
+    private readonly List<SavedReading> _recovered = [];
+    private ActiveRecording? _active;
+    private FinishedRecording? _last;
+    private string? _historyReadError;
     private bool _rebinding;
-    private bool _recording;
-    private bool _savedNotDisplayed;
     private bool _historyRefreshQueued;
     private int _viewVersion;
     private int _feedbackSequence;
+    private int _attempts;
+    private int _readsStarted, _readsApplied, _readsIgnored, _readsFailed;
     private ComparablePair? _pair;
 
     private enum HistoryRead { Refresh, AfterRecord, Retry }
+
+    /// <summary>One recording request while it runs: what has finished so far and the reads its commits started.</summary>
+    private sealed class ActiveRecording(int attempt)
+    {
+        public int Attempt { get; } = attempt;
+        public Stopwatch Watch { get; } = Stopwatch.StartNew();
+        public HashSet<DriveRecordOutcome> Seen { get; } = new(ReferenceEqualityComparer.Instance);
+        public List<DriveRecordOutcome> Finished { get; } = [];
+        public List<Task> Reloads { get; } = [];
+        public List<string> Shown { get; } = [];
+        public FreeSpaceRecording? Work { get; set; }
+        public RecordingStep? Step { get; set; }
+        public long? SelectedShownMs { get; set; }
+        public long? LastShownMs { get; set; }
+        public bool Completed { get; set; }
+    }
+
+    /// <summary>The latest finished request. <see cref="Selected"/> is fixed so later re-rendering cannot reword it.</summary>
+    private sealed record FinishedRecording(int Attempt, RecordingResult? Result, string? Failure, string? Selected, long? DisplayMs);
 
     public DashboardControl()
     {
@@ -189,52 +217,76 @@ public partial class DashboardControl : UserControl
     // ---- Free-space history: read, apply, render ------------------------------------------------
 
     /// <summary>
-    /// Reads stored history off the UI thread and shows it. Returns true when this read, or one that
-    /// started after it, is on screen. It never writes: Retry display and Refresh both end up here.
+    /// Reads stored history off the UI thread and shows it. It never writes: Retry display and Refresh
+    /// both end up here. A read that started before the latest commit is ignored whether it succeeds
+    /// or fails, so it can neither replace newer readings nor clear or raise a warning.
     /// </summary>
-    private async Task<bool> ReloadHistoryAsync(HistoryRead kind, CancellationToken token = default)
+    private async Task ReloadHistoryAsync(HistoryRead kind, CancellationToken token = default, string? fixtureError = null)
     {
         if (_repository is not { } store)
-            return false;
-        long id = _historyLoads.Begin();
+            return;
+        long id = _saves.Loads.Begin();
+        _readsStarted++;
         var janitor = TryJanitor();
         try
         {
-            var measurements = await Task.Run(() => ReadHistory(store, janitor, kind), token);
-            if (_historyLoads.TryApply(id))
+            var measurements = await Task.Run(() => ReadHistory(store, janitor, kind, fixtureError), token);
+            if (!_saves.Loads.TryApply(id))
             {
-                ApplyHistory(measurements);
-                HistoryShown();
+                _readsIgnored++; // newer readings are shown, or a reading was committed after this read began
+                return;
             }
-            return true; // otherwise newer readings are already shown
+            _readsApplied++;
+            ApplyHistory(measurements);
+            var confirmation = _saves.ReadApplied(measurements);
+            _recovered.AddRange(confirmation.Recovered);
+            if (_active is { } active && confirmation.Shown.Count > 0)
+            {
+                active.Shown.AddRange(confirmation.Shown.Select(reading => reading.Measurement.SampleId!));
+                active.LastShownMs = active.Watch.ElapsedMilliseconds;
+                if (confirmation.Shown.Any(reading => reading.Attempt == active.Attempt &&
+                    string.Equals(reading.Measurement.VolumeRoot, SeriesChoice.SelectedItem as string, StringComparison.OrdinalIgnoreCase)))
+                    active.SelectedShownMs ??= active.LastShownMs;
+            }
+            _historyReadError = null;
+            HistoryStateChanged();
         }
         catch (OperationCanceledException)
         {
-            return _historyLoads.IsShown(id);
+            _readsIgnored++;
         }
         catch (Exception ex) when (IsLoadFailure(ex))
         {
-            if (_historyLoads.IsShown(id))
-                return true; // a stale failure never hides newer readings or their feedback
-            if (_historyLoads.ShouldReportFailure(id))
+            if (!_saves.Loads.ShouldReportFailure(id))
             {
-                HistoryNoticeText.Text = $"History could not be read ({ex.Message}). " +
-                    (_history.ReadingCount > 0 ? "The readings shown are from the last successful read. " : "") +
-                    "Retry display reads the stored history again and records nothing.";
-                HistoryNoticeText.Visibility = RetryDisplayButton.Visibility = Visibility.Visible;
+                _readsIgnored++; // a stale failure never hides newer readings, their feedback or a pending warning
+                return;
             }
-            return false;
+            _readsFailed++;
+            _saves.ReadFailed();
+            _historyReadError = ex.Message;
+            HistoryStateChanged();
+        }
+        finally
+        {
+            // Lets an observer see that a read's result has been handled, including one that was ignored.
+            AutomationProperties.SetItemStatus(SeriesText, FormattableString.Invariant(
+                $"started={_readsStarted};settled={_readsApplied + _readsIgnored + _readsFailed};applied={_readsApplied};ignored={_readsIgnored};failed={_readsFailed}"));
         }
     }
 
-    private static IReadOnlyList<VolumeMeasurement> ReadHistory(SqliteSnapshotRepository store, JanitorEnvironment? janitor, HistoryRead kind)
+    private static IReadOnlyList<VolumeMeasurement> ReadHistory(SqliteSnapshotRepository store, JanitorEnvironment? janitor, HistoryRead kind, string? fixtureError)
     {
         var fixture = DashboardFixture.Load(janitor); // sandbox only; null for the installed app
-        if (fixture is not null && kind == HistoryRead.AfterRecord)
-            DashboardFixture.ThrowPendingReloadError();
+        if (fixture is not null && fixtureError is not null)
+            throw new IOException(fixtureError);
         var measurements = store.ListVolumeMeasurements();
-        if (kind == HistoryRead.Refresh && fixture is { RefreshReadDelayMs: > 0 })
-            Thread.Sleep(fixture.RefreshReadDelayMs); // deliver an already-read result late
+        if (kind == HistoryRead.Refresh && fixture is not null)
+        {
+            if (fixture.RefreshReadDelayMs > 0)
+                Thread.Sleep(fixture.RefreshReadDelayMs); // deliver an already-read result late
+            fixture.HoldRefreshRead();
+        }
         return measurements;
     }
 
@@ -261,8 +313,15 @@ public partial class DashboardControl : UserControl
 
     private void SeriesChoice_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!_rebinding)
-            ShowHistory(FreeSpaceHistory.Build(_measurements, SeriesChoice.SelectedItem as string));
+        if (_rebinding)
+            return;
+        ShowHistory(FreeSpaceHistory.Build(_measurements, SeriesChoice.SelectedItem as string));
+        if (_active is { } active)
+        {
+            // The drive now on screen no longer waits behind the drive that was selected at the start.
+            active.Work?.Prioritize(SeriesChoice.SelectedItem as string);
+            RenderFeedback();
+        }
     }
 
     /// <summary>Renders the summary, latest reading, table and chart from one view.</summary>
@@ -290,19 +349,28 @@ public partial class DashboardControl : UserControl
         DrawChart();
     }
 
-    private void HistoryShown()
+    /// <summary>
+    /// After a current read was shown or failed: the notice, the retry action and the recording feedback
+    /// are all derived again from what is committed, what is shown and which attempt stored it.
+    /// </summary>
+    private void HistoryStateChanged(bool recordingFinished = false)
     {
-        HistoryNoticeText.Visibility = Visibility.Collapsed;
-        bool retryHadFocus = RetryDisplayButton.IsKeyboardFocusWithin;
-        RetryDisplayButton.Visibility = Visibility.Collapsed;
-        if (retryHadFocus)
-            RecordButton.Focus();
-        if (_savedNotDisplayed && _lastRecording is { } saved)
+        bool unshown = _saves.NeedsRetry;
+        if (_historyReadError is { } error && !unshown)
         {
-            _savedNotDisplayed = false;
-            SetRecordFeedback(FreeSpaceRecorder.Describe(saved, SeriesChoice.SelectedItem as string) + " History reloaded.",
-                FormattableString.Invariant($"state=Displayed;saved={saved.SavedCount};attempted={saved.Attempted};afterRetry=true"));
+            HistoryNoticeText.Text = $"History could not be read ({error}). " +
+                (_history.ReadingCount > 0 ? "The readings shown are from the last successful read. " : "") +
+                "Retry display reads the stored history again and records nothing.";
+            HistoryNoticeText.Visibility = Visibility.Visible;
         }
+        else
+            HistoryNoticeText.Visibility = Visibility.Collapsed; // with a saved reading pending, the recording feedback explains it
+        bool retry = _historyReadError is not null || unshown;
+        bool retryHadFocus = RetryDisplayButton.IsKeyboardFocusWithin;
+        RetryDisplayButton.Visibility = retry ? Visibility.Visible : Visibility.Collapsed;
+        if (!retry && retryHadFocus)
+            RecordButton.Focus();
+        RenderFeedback(recordingFinished);
     }
 
     private static T? FindDescendant<T>(DependencyObject root) where T : DependencyObject
@@ -395,87 +463,104 @@ public partial class DashboardControl : UserControl
     private async void Record_Click(object sender, RoutedEventArgs e) => await RecordAsync();
 
     /// <summary>
-    /// Stores one reading per distinct connected drive, then shows the committed history. Saving and
-    /// showing are separate: a reading that was saved stays reported as saved even if the reload fails.
+    /// Stores one reading per distinct connected drive and shows each as soon as it is committed.
+    /// Saving and showing are separate: a reading that was saved stays reported as saved, under the
+    /// attempt that stored it, until a read that follows its commit shows that row.
     /// </summary>
     private async Task RecordAsync()
     {
-        if (_repository is not { } store || _recording)
+        if (_repository is not { } store || _active is not null)
             return; // one request at a time; a repeated activation never records twice
-        _recording = true;
+        var active = _active = new ActiveRecording(++_attempts);
+        _recovered.Clear();
         bool hadFocus = RecordButton.IsKeyboardFocusWithin;
         RecordButton.IsEnabled = false;
-        SetRecordFeedback("Recording free space…", "state=Recording", announce: false);
-        var watch = Stopwatch.StartNew();
+        RenderFeedback();
+        RecordingResult? result = null;
+        string? failure = null;
         try
         {
             var janitor = TryJanitor();
-            var result = await Task.Run(() => RecordNow(store, janitor));
-            _lastRecording = result;
-            if (!result.AnySaved)
-            {
-                // Nothing was stored, so the history on screen stays as it was.
-                SetRecordFeedback(FreeSpaceRecorder.Describe(result, SeriesChoice.SelectedItem as string),
-                    FormattableString.Invariant($"state=NotSaved;saved=0;attempted={result.Attempted}"));
-                return;
-            }
-
-            bool displayed = await ReloadHistoryAsync(HistoryRead.AfterRecord);
-            watch.Stop();
-            string description = FreeSpaceRecorder.Describe(result, SeriesChoice.SelectedItem as string);
-            string counts = FormattableString.Invariant($"saved={result.SavedCount};attempted={result.Attempted}");
-            if (displayed)
-            {
-                _savedNotDisplayed = false;
-                SetRecordFeedback(description, FormattableString.Invariant($"state=Displayed;{counts};displayMs={watch.ElapsedMilliseconds}"));
-            }
-            else
-            {
-                _savedNotDisplayed = true;
-                SetRecordFeedback("Saved. History could not reload. " + description +
-                    " Retry display reads the stored history again and records nothing.", $"state=SavedNotDisplayed;{counts}");
-                HistoryNoticeText.Visibility = Visibility.Collapsed; // the feedback above already explains it
-                RetryDisplayButton.Visibility = Visibility.Visible;
-            }
-            // Drive cards and the other panels follow on their own; they never delay or replace this feedback.
-            _ = RefreshAsync(includeHistory: false);
+            var plan = await Task.Run(() => PlanRecording(store, janitor));
+            active.Step = plan.Step;
+            // Outcomes arrive from worker threads in the order they finish, ahead of the completion below.
+            active.Work = new FreeSpaceRecording(plan.Candidates, plan.Probe, plan.Clock, plan.Save, SeriesChoice.SelectedItem as string,
+                outcome => Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() => DriveFinished(active, outcome))));
+            if (plan.Step is { WriteDelayMs: > 0 } slow)
+                await Task.Delay(slow.WriteDelayMs);
+            result = await active.Work.RunAsync();
+            foreach (var outcome in result.Outcomes)
+                DriveFinished(active, outcome);
+            await Task.WhenAll(active.Reloads);
+            // Every committed reading is owed a read that started after its commit and then settled.
+            for (int again = 0; again < 2 && _saves.HasUnsettled; again++)
+                await ReloadHistoryAsync(HistoryRead.AfterRecord, default, result.Outcomes.Select(outcome => active.Step?.ReloadError(outcome.VolumeRoot)).FirstOrDefault(error => error is not null));
+            if (_saves.HasUnsettled)
+                _saves.ReadFailed();
         }
         catch (Exception ex) when (IsLoadFailure(ex))
         {
-            SetRecordFeedback("Could not record free space: " + ex.Message + " The history shown is from before this attempt.", "state=Failed");
+            failure = ex.Message;
         }
         finally
         {
-            _recording = false;
+            active.Completed = true;
+            _active = null;
+            string? selected = SeriesChoice.SelectedItem as string;
+            _last = new(active.Attempt, result, result is null ? failure ?? "the recording stopped unexpectedly" : null, selected,
+                active.SelectedShownMs ?? active.LastShownMs);
+            HistoryStateChanged(recordingFinished: true);
             RecordButton.IsEnabled = true;
             // Disabling the focused button hands keyboard focus to an ancestor (the tab control). Give it
             // back, unless the user has since focused something else.
             if (hadFocus && RecordButton.IsVisible &&
                 (Keyboard.FocusedElement is not Visual focused || ReferenceEquals(focused, this) || IsDescendantOf(focused)))
                 RecordButton.Focus();
+            // Drive cards and the other panels follow on their own; they never delay or replace this feedback.
+            if (result is { AnySaved: true })
+                _ = RefreshAsync(includeHistory: false);
         }
     }
 
-    private static RecordingResult RecordNow(SqliteSnapshotRepository store, JanitorEnvironment? janitor)
+    /// <summary>One drive has its outcome. A committed reading is shown at once, without waiting for the other drives.</summary>
+    private void DriveFinished(ActiveRecording active, DriveRecordOutcome outcome)
     {
-        if (DashboardFixture.Load(janitor) is { } fixture) // sandbox only: scripted readings and clock
+        if (active.Completed || !active.Seen.Add(outcome))
+            return;
+        active.Finished.Add(outcome);
+        if (outcome is { Status: DriveRecordStatus.Saved, Saved: { } saved })
+        {
+            _saves.Committed(active.Attempt, saved);
+            active.Reloads.Add(ReloadHistoryAsync(HistoryRead.AfterRecord, default, active.Step?.ReloadError(saved.VolumeRoot)));
+        }
+        RenderFeedback();
+    }
+
+    private sealed record RecordingPlan(IReadOnlyList<RecordingCandidate> Candidates, Func<string, VolumeProbe> Probe, Func<DateTimeOffset> Clock,
+        Func<VolumeMeasurement, VolumeMeasurement> Save, RecordingStep? Step);
+
+    /// <summary>What to record and how. Each enrolled drive is looked up on its own later, so one lookup cannot stop the others.</summary>
+    private static RecordingPlan PlanRecording(SqliteSnapshotRepository store, JanitorEnvironment? janitor)
+    {
+        if (DashboardFixture.Load(janitor) is { } fixture) // sandbox only: scripted drives, readings and clock
         {
             var step = fixture.NextStep();
-            if (step.WriteDelayMs > 0)
-                Thread.Sleep(step.WriteDelayMs);
-            return FreeSpaceRecorder.Record(fixture.Mounts, step.Probe, () => step.Utc, measurement =>
-                step.WriteError(measurement.VolumeRoot) is { } error ? throw new IOException(error) : store.RecordVolumeMeasurement(measurement));
+            return new(fixture.Candidates(), step.Probe, () => step.Utc, measurement =>
+            {
+                step.BeforeWrite(measurement.VolumeRoot);
+                return step.WriteError(measurement.VolumeRoot) is { } error ? throw new IOException(error) : store.RecordVolumeMeasurement(measurement);
+            }, step);
         }
-        var mounts = janitor is null ? [DashboardData.SystemMount] : DashboardData.Drives(janitor)
-            .Select(profile => profile.Role == DriveRole.Extra ? profile.VolumeId is { } id ? VolumeIdentity.FindMount(id) : null : profile.Mount)
-            .OfType<string>().ToList();
-        return FreeSpaceRecorder.Record(mounts, mount =>
+        var candidates = janitor is null
+            ? RecordingCandidates.FromMounts([DashboardData.SystemMount])
+            : RecordingCandidates.FromProfiles(DashboardData.Drives(janitor), VolumeIdentity.FindMount);
+        return new(candidates, mount =>
         {
             var drive = new DriveInfo(mount);
             return drive.IsReady
                 ? VolumeProbe.Measured(drive.AvailableFreeSpace, drive.TotalSize)
                 : VolumeProbe.NotMeasured("not connected"); // offline is not zero
-        }, () => DateTimeOffset.UtcNow, store.RecordVolumeMeasurement);
+        }, () => DateTimeOffset.UtcNow, store.RecordVolumeMeasurement, null);
     }
 
     /// <summary>Shows the stored history again. It only reads, so it can never add a reading.</summary>
@@ -486,15 +571,46 @@ public partial class DashboardControl : UserControl
         finally { RetryDisplayButton.IsEnabled = true; }
     }
 
-    // "seq" counts finished outcomes, so an observer can tell one result from the next even when the text repeats.
-    private void SetRecordFeedback(string text, string state, bool announce = true)
+    /// <summary>
+    /// Writes the recording feedback from current state. While a request runs it reports progress and is
+    /// not announced. A finished request is announced once; afterwards the line is announced again only
+    /// when its wording changes, for example when a saved reading is finally shown.
+    /// "seq" counts announcements, so an observer can tell one result from the next even when the text repeats.
+    /// </summary>
+    private void RenderFeedback(bool finished = false)
     {
+        string Ids(IEnumerable<SavedReading> readings) => string.Join(",", readings.Select(reading => reading.Measurement.SampleId));
+        string text, state;
+        if (_active is { } active)
+        {
+            text = FreeSpaceRecorder.DescribeProgress(active.Finished, SeriesChoice.SelectedItem as string, _saves.NeedsRetry);
+            state = FormattableString.Invariant($"state=Recording;attempt={active.Attempt};finished={active.Finished.Count};") +
+                FormattableString.Invariant($"saved={active.Finished.Count(outcome => outcome.Status == DriveRecordStatus.Saved)};shown={string.Join(",", active.Shown)};unshown={Ids(_saves.Unshown)}");
+        }
+        else if (_last is { } last)
+        {
+            var unshown = _saves.Unshown;
+            string attemptText = last.Result is { } result
+                ? FreeSpaceRecorder.Describe(result, last.Selected)
+                : "Could not record free space: " + last.Failure + " The history shown is from before this attempt.";
+            text = FreeSpaceRecorder.DescribeFeedback(last.Attempt, attemptText, unshown, _recovered);
+            string outcome = last.Result is null ? "Failed"
+                : !last.Result.AnySaved ? "NotSaved"
+                : unshown.Any(reading => reading.Attempt == last.Attempt) ? "SavedNotDisplayed" : "Displayed";
+            state = FormattableString.Invariant($"state={outcome};saved={last.Result?.SavedCount ?? 0};attempted={last.Result?.Attempted ?? 0};attempt={last.Attempt}") +
+                (outcome == "Displayed" && last.DisplayMs is { } ms ? FormattableString.Invariant($";displayMs={ms}") : "") +
+                (_recovered.Any(reading => reading.Attempt == last.Attempt) ? ";afterRetry=true" : "") +
+                $";unshown={Ids(unshown)};recovered={Ids(_recovered)}";
+        }
+        else
+            return; // nothing has been recorded in this window
+        bool announce = _active is null && (finished || text != RecordFeedbackText.Text);
         if (announce)
             _feedbackSequence++;
         RecordFeedbackText.Text = text;
         AutomationProperties.SetItemStatus(RecordFeedbackText, FormattableString.Invariant($"{state};seq={_feedbackSequence}"));
         if (announce)
-            Announcer.Announce(RecordFeedbackText); // once per finished recording
+            Announcer.Announce(RecordFeedbackText);
     }
 
     private void OpenDrive_Click(object sender, RoutedEventArgs e)

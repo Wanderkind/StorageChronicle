@@ -79,8 +79,12 @@ public sealed record VolumeProbe(long? FreeBytes, long? CapacityBytes, string? U
 
 public enum DriveRecordStatus { Saved, Unavailable, Failed }
 
-/// <summary>The outcome for one drive: the stored reading, or why nothing was stored.</summary>
-public sealed record DriveRecordOutcome(string VolumeRoot, DriveRecordStatus Status, VolumeMeasurement? Saved, string? Reason);
+/// <summary>
+/// The outcome for one drive: the stored reading, or why nothing was stored. <see cref="VolumeRoot"/> is the
+/// verified mount when <see cref="Located"/> is true. For an enrolled drive that could not be found it is only
+/// the drive's display name: its previous drive letter is never used in its place.
+/// </summary>
+public sealed record DriveRecordOutcome(string VolumeRoot, DriveRecordStatus Status, VolumeMeasurement? Saved, string? Reason, bool Located = true);
 
 public sealed record RecordingResult(IReadOnlyList<DriveRecordOutcome> Outcomes)
 {
@@ -88,9 +92,200 @@ public sealed record RecordingResult(IReadOnlyList<DriveRecordOutcome> Outcomes)
     public int SavedCount => Outcomes.Count(outcome => outcome.Status == DriveRecordStatus.Saved);
     public bool AnySaved => SavedCount > 0;
 
+    /// <summary>The outcome of the drive mounted at <paramref name="volumeRoot"/>. A drive that was not found has no mount and never matches.</summary>
     public DriveRecordOutcome? For(string? volumeRoot) => volumeRoot is null ? null
-        : Outcomes.FirstOrDefault(outcome => string.Equals(outcome.VolumeRoot, volumeRoot, StringComparison.OrdinalIgnoreCase));
+        : Outcomes.FirstOrDefault(outcome => outcome.Located && string.Equals(outcome.VolumeRoot, volumeRoot, StringComparison.OrdinalIgnoreCase));
 }
+
+/// <summary>
+/// One drive to record. <see cref="ResolveMount"/> returns the verified mount, null when the drive is not
+/// connected, or throws when the lookup fails. <see cref="MountHint"/> only orders the work.
+/// </summary>
+public sealed record RecordingCandidate(string Label, string? MountHint, Func<string?> ResolveMount);
+
+public static class RecordingCandidates
+{
+    /// <summary>
+    /// Candidates for enrolled drive profiles. The system and data drives use their own mount. An added drive
+    /// is found by its volume identity each time; its stored drive letter is a hint and is never recorded in
+    /// its place. Each lookup runs by itself later, so one failing lookup cannot stop the other drives.
+    /// </summary>
+    public static IReadOnlyList<RecordingCandidate> FromProfiles(IEnumerable<DriveProfile> profiles, Func<string, string?> findMount) =>
+        profiles.Select(profile => profile.Role == DriveRole.Extra
+            ? new RecordingCandidate(SafeLabel(profile.DisplayName), NullIfBlank(profile.Mount),
+                () => profile.VolumeId is { Length: > 0 } id ? findMount(id) : throw new InvalidDataException("the drive has no stored volume identity"))
+            : new RecordingCandidate(SafeLabel(profile.Mount), profile.Mount, () => profile.Mount)).ToList();
+
+    public static IReadOnlyList<RecordingCandidate> FromMounts(IEnumerable<string> mounts) =>
+        mounts.Where(mount => !string.IsNullOrWhiteSpace(mount)).Select(mount => new RecordingCandidate(SafeLabel(mount), mount, () => mount)).ToList();
+
+    private static string? NullIfBlank(string? text) => string.IsNullOrWhiteSpace(text) ? null : text;
+
+    // A name for messages: one line, bounded, never empty.
+    private static string SafeLabel(string? name)
+    {
+        string text = new string((name ?? "").Where(ch => !char.IsControl(ch)).ToArray()).Trim();
+        if (text.Length == 0) text = "Unnamed drive";
+        return text.Length <= 40 ? text : text[..40] + "…";
+    }
+}
+
+/// <summary>
+/// One recording request: each distinct connected drive is probed and stored once. Drives are worked on
+/// independently, so a slow lookup, probe or write on one drive never delays another, and every drive
+/// reports its outcome as soon as it has one. Writes go through one gate, so the request never contends
+/// with itself for the database. The drive whose history is on screen writes first.
+/// </summary>
+public sealed class FreeSpaceRecording
+{
+    private sealed class Unit(RecordingCandidate candidate, int order)
+    {
+        public RecordingCandidate Candidate { get; } = candidate;
+        public int Order = order; // a duplicate profile listed earlier lends this drive its place in the report
+        public volatile string? Mount;
+        public DriveRecordOutcome? Outcome;
+        public bool Duplicate;
+        public bool OnScreenAtStart;
+        public TaskCompletionSource Promoted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private readonly List<Unit> _units;
+    private readonly Func<string, VolumeProbe> _probe;
+    private readonly Func<DateTimeOffset> _clock;
+    private readonly Func<VolumeMeasurement, VolumeMeasurement> _save;
+    private readonly Action<DriveRecordOutcome>? _onOutcome;
+    private readonly Dictionary<string, Unit> _claimed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private readonly TaskCompletionSource _priorityDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _priorityRemaining;
+
+    /// <param name="priorityMount">The drive whose history is on screen; its reading is stored before any other drive may write.</param>
+    /// <param name="onOutcome">Called once per drive, from a worker thread, as soon as that drive has an outcome.</param>
+    public FreeSpaceRecording(IEnumerable<RecordingCandidate> candidates, Func<string, VolumeProbe> probe, Func<DateTimeOffset> clock,
+        Func<VolumeMeasurement, VolumeMeasurement> save, string? priorityMount = null, Action<DriveRecordOutcome>? onOutcome = null)
+    {
+        _units = candidates.Select((candidate, index) => new Unit(candidate, index)).ToList();
+        _probe = probe;
+        _clock = clock;
+        _save = save;
+        _onOutcome = onOutcome;
+        foreach (var unit in _units.Where(unit => Matches(unit.Candidate.MountHint, priorityMount)))
+        {
+            _priorityRemaining++;
+            unit.OnScreenAtStart = true;
+            unit.Promoted.TrySetResult();
+        }
+        if (_priorityRemaining == 0)
+            _priorityDone.TrySetResult();
+    }
+
+    /// <summary>Lets the drive now on screen write without waiting for the drive that was on screen at the start.</summary>
+    public void Prioritize(string? mount)
+    {
+        foreach (var unit in _units.Where(unit => Matches(unit.Mount ?? unit.Candidate.MountHint, mount)))
+            unit.Promoted.TrySetResult();
+    }
+
+    /// <summary>Works on every drive at once and completes when all of them have an outcome.</summary>
+    public async Task<RecordingResult> RunAsync()
+    {
+        await Task.WhenAll(_units.Select(unit => Task.Run(() => Process(unit, concurrent: true)))).ConfigureAwait(false);
+        return Result();
+    }
+
+    /// <summary>Works on the drives one after another, in order. For callers that need a fixed sequence.</summary>
+    public RecordingResult Run()
+    {
+        foreach (var unit in _units)
+            Process(unit, concurrent: false);
+        return Result();
+    }
+
+    private RecordingResult Result() =>
+        new(_units.Where(unit => !unit.Duplicate && unit.Outcome is not null).OrderBy(unit => unit.Order).Select(unit => unit.Outcome!).ToList());
+
+
+    // "c:" and "c:\" are the drive root "C:\": one spelling per drive, so one history per drive.
+    private static string NormalizeRoot(string mount)
+    {
+        string text = mount.Trim();
+        return text.Length is 2 or 3 && char.IsAsciiLetter(text[0]) && text[1] == ':' && (text.Length == 2 || text[2] == '\\')
+            ? char.ToUpperInvariant(text[0]) + ":\\"
+            : text;
+    }
+
+    private static bool Matches(string? a, string? b) =>
+        a is not null && b is not null && string.Equals(a.TrimEnd('\\'), b.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+
+    private void Process(Unit unit, bool concurrent)
+    {
+        try
+        {
+            unit.Outcome = Work(unit, concurrent);
+            if (unit.Outcome is { } outcome)
+                _onOutcome?.Invoke(outcome);
+        }
+        finally
+        {
+            // Other drives may write once the on-screen drive has an outcome, whatever it is.
+            if (unit.OnScreenAtStart && Interlocked.Decrement(ref _priorityRemaining) == 0)
+                _priorityDone.TrySetResult();
+        }
+    }
+
+    private DriveRecordOutcome? Work(Unit unit, bool concurrent)
+    {
+        string label = unit.Candidate.Label;
+        string? mount;
+        try { mount = unit.Candidate.ResolveMount(); }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or InvalidDataException or UnauthorizedAccessException
+            or ArgumentException or InvalidOperationException)
+        {
+            return new(label, DriveRecordStatus.Unavailable, null, "could not be located: " + ex.Message, Located: false);
+        }
+        if (string.IsNullOrWhiteSpace(mount))
+            return new(label, DriveRecordStatus.Unavailable, null, "not connected", Located: false);
+        mount = NormalizeRoot(mount);
+        lock (_claimed)
+        {
+            if (_claimed.TryGetValue(mount.TrimEnd('\\'), out var owner))
+            {
+                // Another profile already covers this mount: one attempt per connected drive, reported once.
+                unit.Duplicate = true;
+                owner.Order = Math.Min(owner.Order, unit.Order);
+                return null;
+            }
+            _claimed.Add(mount.TrimEnd('\\'), unit);
+        }
+        unit.Mount = mount;
+
+        VolumeProbe reading;
+        try { reading = _probe(mount); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return new(mount, DriveRecordStatus.Unavailable, null, ex.Message);
+        }
+        if (reading.Unavailable is not null || reading.FreeBytes is not >= 0)
+            return new(mount, DriveRecordStatus.Unavailable, null, reading.Unavailable ?? "free space was not reported"); // unavailable is not zero
+        var measured = new VolumeMeasurement(mount, _clock(), reading.FreeBytes, reading.CapacityBytes, FreeSpaceRecorder.Source);
+
+        if (concurrent)
+            Task.WhenAny(_priorityDone.Task, unit.Promoted.Task).GetAwaiter().GetResult();
+        _writeGate.Wait();
+        try
+        {
+            return new(mount, DriveRecordStatus.Saved, _save(measured), null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException or InvalidOperationException)
+        {
+            return new(mount, DriveRecordStatus.Failed, null, ex.Message);
+        }
+        finally { _writeGate.Release(); }
+    }
+}
+
+/// <summary>A reading that was committed, and the recording attempt that stored it.</summary>
+public sealed record SavedReading(int Attempt, VolumeMeasurement Measurement);
 
 /// <summary>
 /// Records the current free space of each distinct connected drive once. A drive that cannot be
@@ -101,39 +296,25 @@ public static class FreeSpaceRecorder
 {
     public const string Source = "Recorded on dashboard";
 
+    /// <summary>Records the given mounts one after another. See <see cref="FreeSpaceRecording"/> for the concurrent form.</summary>
     public static RecordingResult Record(IEnumerable<string> mounts, Func<string, VolumeProbe> probe, Func<DateTimeOffset> clock,
-        Func<VolumeMeasurement, VolumeMeasurement> save)
-    {
-        var outcomes = new List<DriveRecordOutcome>();
-        foreach (string mount in mounts.Where(mount => !string.IsNullOrWhiteSpace(mount)).Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            VolumeProbe reading;
-            try { reading = probe(mount); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-            {
-                outcomes.Add(new(mount, DriveRecordStatus.Unavailable, null, ex.Message));
-                continue;
-            }
-            if (reading.Unavailable is not null || reading.FreeBytes is not >= 0)
-            {
-                outcomes.Add(new(mount, DriveRecordStatus.Unavailable, null, reading.Unavailable ?? "free space was not reported"));
-                continue;
-            }
-            try
-            {
-                var stored = save(new(mount, clock(), reading.FreeBytes, reading.CapacityBytes, Source));
-                outcomes.Add(new(mount, DriveRecordStatus.Saved, stored, null));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException or InvalidOperationException)
-            {
-                outcomes.Add(new(mount, DriveRecordStatus.Failed, null, ex.Message));
-            }
-        }
-        return new(outcomes);
-    }
+        Func<VolumeMeasurement, VolumeMeasurement> save) =>
+        new FreeSpaceRecording(RecordingCandidates.FromMounts(mounts), probe, clock, save).Run();
+
+    private static string Name(DriveRecordOutcome outcome) => outcome.Located ? Name(outcome.VolumeRoot) : outcome.VolumeRoot;
+    private static string Name(string root) => root.TrimEnd('\\').ToUpperInvariant();
+
+    /// <summary>For example "C: recorded at 14:32:08 · 18.42 GiB free".</summary>
+    public static string DescribeSaved(VolumeMeasurement saved, CultureInfo? culture = null, TimeZoneInfo? zone = null) =>
+        $"{Name(saved.VolumeRoot)} recorded at {TimeZoneInfo.ConvertTime(saved.ObservedUtc, zone ?? TimeZoneInfo.Local).ToString("HH:mm:ss", CultureInfo.InvariantCulture)} · " +
+        $"{CleanupPolicy.FormatGiB(saved.FreeBytes, culture ?? CultureInfo.CurrentCulture)} free";
+
+    private static string One(DriveRecordOutcome outcome, CultureInfo culture, TimeZoneInfo zone) => outcome.Status == DriveRecordStatus.Saved
+        ? DescribeSaved(outcome.Saved!, culture, zone)
+        : $"{Name(outcome)} was not recorded ({(outcome.Status == DriveRecordStatus.Unavailable ? "unavailable: " : "could not be saved: ")}{outcome.Reason})";
 
     /// <summary>
-    /// Persistent feedback for one recording, leading with the selected drive. For example
+    /// Persistent feedback for one finished recording, leading with the selected drive. For example
     /// "C: recorded at 14:32:08 · 18.42 GiB free · 2 of 2 drives saved."
     /// </summary>
     public static string Describe(RecordingResult result, string? selectedDrive, CultureInfo? culture = null, TimeZoneInfo? zone = null)
@@ -143,25 +324,58 @@ public static class FreeSpaceRecorder
         if (result.Attempted == 0)
             return "Nothing was recorded: no connected drive was found.";
 
-        string Name(string root) => root.TrimEnd('\\').ToUpperInvariant();
-        string One(DriveRecordOutcome outcome) => outcome.Status == DriveRecordStatus.Saved
-            ? $"{Name(outcome.VolumeRoot)} recorded at {TimeZoneInfo.ConvertTime(outcome.Saved!.ObservedUtc, zone).ToString("HH:mm:ss", CultureInfo.InvariantCulture)} · " +
-              $"{CleanupPolicy.FormatGiB(outcome.Saved.FreeBytes, culture)} free"
-            : $"{Name(outcome.VolumeRoot)} was not recorded ({(outcome.Status == DriveRecordStatus.Unavailable ? "unavailable: " : "could not be saved: ")}{outcome.Reason})";
-
         var selected = result.For(selectedDrive);
-        var parts = new List<string>();
-        if (selected is not null)
-            parts.Add(One(selected));
         string total = $"{result.SavedCount:N0} of {result.Attempted:N0} drives saved";
         // Other drives are named whenever they explain the total: every failure, and every save when the selected drive has none.
         var others = result.Outcomes.Where(outcome => !ReferenceEquals(outcome, selected) &&
-            (outcome.Status != DriveRecordStatus.Saved || selected is not { Status: DriveRecordStatus.Saved })).Select(One).ToList();
-        string text = (parts.Count > 0 ? parts[0] + " · " : "") + total + "." + (others.Count > 0 ? " " + string.Join(". ", others) + "." : "");
+            (outcome.Status != DriveRecordStatus.Saved || selected is not { Status: DriveRecordStatus.Saved })).Select(outcome => One(outcome, culture, zone)).ToList();
+        string text = (selected is not null ? One(selected, culture, zone) + " · " : "") + total + "." + (others.Count > 0 ? " " + string.Join(". ", others) + "." : "");
         if (!result.AnySaved)
             text = "Nothing was recorded. " + text + " The history shown is from before this attempt.";
         else if (selected is null && selectedDrive is not null)
             text += $" {Name(selectedDrive)} was not part of this recording.";
+        return text;
+    }
+
+    /// <summary>Feedback while a recording is still running: what each finished drive did, and that others are pending.</summary>
+    public static string DescribeProgress(IReadOnlyList<DriveRecordOutcome> finished, string? selectedDrive, bool notShown = false,
+        CultureInfo? culture = null, TimeZoneInfo? zone = null)
+    {
+        culture ??= CultureInfo.CurrentCulture;
+        zone ??= TimeZoneInfo.Local;
+        if (finished.Count == 0)
+            return "Recording free space…";
+        var ordered = finished.OrderByDescending(outcome => outcome.Located && selectedDrive is not null &&
+            string.Equals(outcome.VolumeRoot, selectedDrive, StringComparison.OrdinalIgnoreCase)).Select(outcome => One(outcome, culture, zone));
+        return string.Join(". ", ordered) + "." + (notShown ? " A saved reading is not shown yet because history could not reload." : "") +
+            " Still recording other drives…";
+    }
+
+    /// <summary>
+    /// The whole feedback line: the latest attempt (<paramref name="attemptText"/>, from <see cref="Describe"/>
+    /// or a failure message), readings that are saved but could not be shown, and readings from earlier
+    /// attempts that have just been shown. A failed attempt stays a failure even when an earlier attempt's
+    /// reading is recovered, and a recovered reading is always named with its own time and value.
+    /// </summary>
+    public static string DescribeFeedback(int attempt, string attemptText, IReadOnlyList<SavedReading> unshown,
+        IReadOnlyList<SavedReading> recovered, CultureInfo? culture = null, TimeZoneInfo? zone = null)
+    {
+        culture ??= CultureInfo.CurrentCulture;
+        zone ??= TimeZoneInfo.Local;
+        string List(IEnumerable<SavedReading> readings) => string.Join("; ", readings.Select(reading => DescribeSaved(reading.Measurement, culture, zone)));
+        string text = attemptText;
+        if (unshown.Any(reading => reading.Attempt == attempt))
+            text = "Saved. History could not reload. " + text;
+        else if (recovered.Any(reading => reading.Attempt == attempt))
+            text += " History reloaded.";
+        var earlierUnshown = unshown.Where(reading => reading.Attempt != attempt).ToList();
+        if (earlierUnshown.Count > 0)
+            text += " Saved earlier and not shown yet: " + List(earlierUnshown) + ".";
+        var earlierRecovered = recovered.Where(reading => reading.Attempt != attempt).ToList();
+        if (earlierRecovered.Count > 0)
+            text += " Now shown from an earlier recording: " + List(earlierRecovered) + ".";
+        if (unshown.Count > 0)
+            text += " Retry display reads the stored history again and records nothing.";
         return text;
     }
 }
@@ -169,19 +383,28 @@ public static class FreeSpaceRecorder
 /// <summary>
 /// Orders overlapping history reads. Each read takes a number when it starts. A result is shown only
 /// if it is newer than what is already shown, so a slow earlier read can never replace newer data,
-/// and a failure is reported only if no newer read has started or been shown.
+/// and a failure is reported only if no newer read has started or been shown. When a reading is
+/// committed, every read that started before it becomes obsolete: neither its result nor its error
+/// may change the screen, even if the read that follows the commit fails.
 /// </summary>
 public sealed class HistoryLoadTracker
 {
     private long _started;
     private long _applied;
+    private long _obsoleteThrough;
 
     public long Begin() => ++_started;
+
+    /// <summary>A reading was committed: every read started so far predates it.</summary>
+    public void Commit() => _obsoleteThrough = _started;
+
+    /// <summary>True when the read started before the latest commit.</summary>
+    public bool IsObsolete(long id) => id <= _obsoleteThrough;
 
     /// <summary>True when this read's result may be shown; it then becomes the shown result.</summary>
     public bool TryApply(long id)
     {
-        if (id <= _applied) return false;
+        if (id <= _applied || IsObsolete(id)) return false;
         _applied = id;
         return true;
     }
@@ -189,6 +412,72 @@ public sealed class HistoryLoadTracker
     /// <summary>True when data from this read, or from a read started after it, is on screen.</summary>
     public bool IsShown(long id) => _applied >= id;
 
-    /// <summary>A failed read matters only when it is the newest read and nothing newer is shown.</summary>
-    public bool ShouldReportFailure(long id) => id == _started && id > _applied;
+    /// <summary>A failed read matters only when it is the newest read, nothing newer is shown and no commit followed it.</summary>
+    public bool ShouldReportFailure(long id) => id == _started && id > _applied && !IsObsolete(id);
+}
+
+/// <summary>What one applied history read confirmed: every pending reading it shows, and those shown only now after an earlier read had failed.</summary>
+public sealed record ReadConfirmation(IReadOnlyList<SavedReading> Shown, IReadOnlyList<SavedReading> Recovered);
+
+/// <summary>
+/// Tracks readings that are committed but not yet confirmed on screen. A reading is confirmed only
+/// when a current history read contains its row identity for its drive; until then it stays pending,
+/// and once a current read has failed, the warning and the retry action stay. Each reading keeps the
+/// attempt that stored it, so a later attempt, whether it fails or succeeds, can never take over or
+/// discard an earlier unresolved save.
+/// </summary>
+public sealed class SavedReadingTracker
+{
+    private sealed class Entry(SavedReading reading)
+    {
+        public SavedReading Reading { get; } = reading;
+        public bool ReadFailed;
+    }
+
+    private readonly List<Entry> _pending = [];
+
+    public HistoryLoadTracker Loads { get; } = new();
+
+    /// <summary>Committed readings no read has confirmed on screen yet.</summary>
+    public IReadOnlyList<SavedReading> Pending => _pending.Select(entry => entry.Reading).ToList();
+
+    /// <summary>Committed readings that a current read has failed to show.</summary>
+    public IReadOnlyList<SavedReading> Unshown => _pending.Where(entry => entry.ReadFailed).Select(entry => entry.Reading).ToList();
+
+    /// <summary>True when a current read has failed and committed readings are still not shown.</summary>
+    public bool NeedsRetry => _pending.Any(entry => entry.ReadFailed);
+
+    /// <summary>True while a committed reading has neither been shown nor had a current read fail: a read is still owed.</summary>
+    public bool HasUnsettled => _pending.Any(entry => !entry.ReadFailed);
+
+    /// <summary>A reading was committed. Reads that started earlier can no longer be shown or reported.</summary>
+    public void Committed(int attempt, VolumeMeasurement saved)
+    {
+        Loads.Commit();
+        if (saved.SampleId is not null && _pending.All(entry => entry.Reading.Measurement.SampleId != saved.SampleId))
+            _pending.Add(new(new(attempt, saved)));
+    }
+
+    /// <summary>
+    /// A current read was applied. Confirms the pending readings it contains, by row identity and drive.
+    /// A pending reading the read does not contain stays exactly as it was.
+    /// </summary>
+    public ReadConfirmation ReadApplied(IReadOnlyList<VolumeMeasurement> shown)
+    {
+        var ids = shown.Where(item => item.SampleId is not null).Select(item => (item.SampleId!, item.VolumeRoot.ToUpperInvariant())).ToHashSet();
+        var confirmed = _pending.Where(entry => ids.Contains((entry.Reading.Measurement.SampleId!, entry.Reading.Measurement.VolumeRoot.ToUpperInvariant()))).ToList();
+        foreach (var entry in confirmed)
+            _pending.Remove(entry);
+        // A successful current read that lacks a committed row has not shown it either.
+        foreach (var entry in _pending)
+            entry.ReadFailed = true;
+        return new(confirmed.Select(entry => entry.Reading).ToList(), confirmed.Where(entry => entry.ReadFailed).Select(entry => entry.Reading).ToList());
+    }
+
+    /// <summary>A current read failed: every reading pending now needs the retry action.</summary>
+    public void ReadFailed()
+    {
+        foreach (var entry in _pending)
+            entry.ReadFailed = true;
+    }
 }

@@ -120,8 +120,10 @@ function Invoke-HistoryRecord($Window, [int]$TimeoutSeconds = 20) {
     throw 'The recording did not finish in time.'
 }
 
-function Write-HistoryFixture([string]$Sandbox, [string[]]$Mounts, $Steps, [int]$RefreshReadDelayMs = 0) {
+# $Drives, when given, replaces $Mounts: entries with a name, lookup or lookupError are enrolled added drives.
+function Write-HistoryFixture([string]$Sandbox, [string[]]$Mounts, $Steps, [int]$RefreshReadDelayMs = 0, $Drives = $null) {
     $document = [ordered]@{ mounts = $Mounts; refreshReadDelayMs = $RefreshReadDelayMs; steps = @($Steps) }
+    if ($Drives) { $document['drives'] = @($Drives) }
     [IO.File]::WriteAllText((Join-Path $Sandbox 'dashboard-fixture.json'), ($document | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
 }
 
@@ -129,6 +131,56 @@ function New-HistoryStep([DateTimeOffset]$Utc, [hashtable]$Drives, [int]$WriteDe
     $step = [ordered]@{ utc = $Utc.ToString('O', $HistoryInvariant); writeDelayMs = $WriteDelayMs; drives = $Drives }
     if ($ReloadError) { $step['reloadError'] = $ReloadError }
     return $step
+}
+
+# Gates: while <sandbox>\dashboard-gates\NAME.hold exists, the app waits at that point after writing NAME.reached.
+# Ordering is therefore observed, never timed. Points: resolve-X, probe-X, write-X (drive letter X) and refresh-read.
+function Get-HistoryGatePath([string]$Sandbox, [string]$Name, [string]$Kind) { Join-Path (Join-Path $Sandbox 'dashboard-gates') "$Name.$Kind" }
+
+function Set-HistoryGate([string]$Sandbox, [string]$Name, [string]$FailWith) {
+    $null = New-Item -ItemType Directory -Force -Path (Join-Path $Sandbox 'dashboard-gates')
+    foreach ($kind in 'reached', 'fail') { Remove-Item -LiteralPath (Get-HistoryGatePath $Sandbox $Name $kind) -Force -ErrorAction SilentlyContinue }
+    if ($FailWith) { [IO.File]::WriteAllText((Get-HistoryGatePath $Sandbox $Name 'fail'), $FailWith) }
+    [IO.File]::WriteAllText((Get-HistoryGatePath $Sandbox $Name 'hold'), 'hold')
+}
+
+function Wait-HistoryGate([string]$Sandbox, [string]$Name, [int]$Seconds = 30) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    while (-not (Test-Path -LiteralPath (Get-HistoryGatePath $Sandbox $Name 'reached'))) {
+        if ([DateTime]::UtcNow -gt $deadline) { throw "The app never reached the '$Name' gate." }
+        Start-Sleep -Milliseconds 25
+    }
+}
+
+function Test-HistoryGateReached([string]$Sandbox, [string]$Name) { Test-Path -LiteralPath (Get-HistoryGatePath $Sandbox $Name 'reached') }
+
+function Clear-HistoryGate([string]$Sandbox, [string]$Name) { Remove-Item -LiteralPath (Get-HistoryGatePath $Sandbox $Name 'hold') -Force }
+
+# Waits until a condition on live window state holds. Used only for state the app is certain to reach.
+function Wait-History([scriptblock]$Condition, [string]$What, [int]$Seconds = 30) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    while (-not (& $Condition)) {
+        if ([DateTime]::UtcNow -gt $deadline) { throw "Timed out waiting for: $What" }
+        Start-Sleep -Milliseconds 25
+    }
+}
+
+# History reads the dashboard has finished handling, including reads whose result was ignored.
+function Get-HistoryReads($Window) { Get-HistoryStatus $Window 'SeriesText' }
+
+function Get-HistoryFeedback($Window) {
+    $element = FindId $Window 'RecordFeedbackText'
+    return [pscustomobject]@{ Text = $element.Current.Name; Status = (Get-HistoryStatus $Window 'RecordFeedbackText'); Raw = $element.Current.ItemStatus }
+}
+
+function Invoke-HistoryButton($Window, [string]$Id) { (FindId $Window $Id).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() }
+
+function Get-HistoryMaxRow([string]$Database, [string]$Volume) {
+    return [string](Read-SqliteFixture $Database "SELECT coalesce(max(id), 0) FROM volume_measurements WHERE volume_root='$Volume'")[0]
+}
+
+function New-HistorySeed([string]$Volume, [DateTimeOffset]$Utc, [long]$Free, [long]$Capacity) {
+    "INSERT INTO volume_measurements (volume_root, observed_utc, free_bytes, capacity_bytes, source) VALUES ('$Volume', '{0}', $Free, $Capacity, 'Recorded on dashboard');" -f $Utc.ToString('O', $HistoryInvariant)
 }
 
 function Format-HistoryLocal([DateTimeOffset]$Utc) { $Utc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss', $HistoryInvariant) }

@@ -419,6 +419,18 @@ try {
     . (Join-Path $PSScriptRoot 'DashboardHistoryCases.ps1')
     Invoke-RecordSameDriveUpdatesHistoryWithoutRestart
     Invoke-RecordFirstReadingOnOneDrive
+    # T03 review findings R1-R4. Each case has its own sandbox; a case that throws is reported and the rest still run.
+    . (Join-Path $PSScriptRoot 'DashboardHistoryReviewCases.ps1')
+    foreach ($case in @(
+            { Invoke-StaleReadCannotResolvePendingSave 'success' }, { Invoke-StaleReadCannotResolvePendingSave 'error' },
+            { Invoke-SelectedDriveShownBeforeSlowDrive }, { Invoke-RetryDisplayKeepsAttemptIdentity },
+            { Invoke-UnavailableEnrolledDrivesAreNamed }, { Invoke-StaleSlowAndFailedReloadTogether })) {
+        try { & $case }
+        catch {
+            $failures++
+            Write-Host "FAIL T03 review case {$("$case".Trim())} :: $($_.Exception.Message) $($_.InvocationInfo.PositionMessage)"
+        }
+    }
 } catch {
     $failures++
     Write-Host "FAIL T03 history harness :: $($_.Exception.Message) $($_.InvocationInfo.PositionMessage)"

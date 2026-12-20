@@ -121,3 +121,227 @@ These were defects in the new harness, not in the app. Each was kept, diagnosed 
 - **2,000-row cap:** `ListVolumeMeasurements` still limits the combined history across drives to 2,000 rows (plan section 3).
 - **Real drives:** the WPF cases use scripted readings. The real `DriveInfo` path is exercised only by the baseline reproduction and by code review.
 - **Database busy:** a busy database is simulated by an injected write failure, not by a competing writer in the UI test.
+
+## T03 follow-up — review findings R1–R4
+
+| Item | Value |
+|---|---|
+| Starting commit | `03d76e8` on `main` (review of implementation `c1e9819`, recorded after tracker commit `aface23`) |
+| Tested commit | The T03 follow-up implementation commit that adds this section (SHA on the T03 row of `DEVELOPMENT_TASKS.md`). The checks ran on a working tree identical to it. |
+| Environment | Windows 11, .NET SDK 10.0.403, Windows PowerShell 5.1, 100% display scaling |
+| Baseline at `03d76e8` | Dashboard .NET tests 14, full solution 347, Dashboard UI 158, layout 42, Snapshot manager UI 74, enrolled-drive UI 8 |
+
+The independent review of `c1e9819` found four defects. All four are fixed here. Where this section and the section above differ, this section describes the current behaviour.
+
+### Resolution matrix
+
+| Finding | Root cause in `c1e9819` | Fix | Evidence |
+|---|---|---|---|
+| R1 stale refresh falsely reports recovery | `HistoryLoadTracker` only compared read numbers. A read that started before a commit could still be applied when the read after the commit failed, and `HistoryShown` then cleared the warning without checking what the read contained. | A commit makes every earlier read obsolete (result and error). A saved reading is confirmed only by a read that contains its row ID for its drive. | State tests; WPF cases `R1 stale success` and `R1 stale error` (32 checks); mutations M1 and M2 |
+| R2 slow secondary drive delays the selected history | `RecordAsync` awaited `RecordNow` for every drive before the single reload, and `FreeSpaceRecorder.Record` worked through the drives one after another. | Drives are worked on independently; the drive on screen writes first; every commit is shown at once; one final feedback when all drives are done. | State tests with gates; WPF case `R2` (5 scenarios); mutation M3 |
+| R3 Retry display reports the wrong attempt | One `_lastRecording` and one `_savedNotDisplayed` flag. A later attempt overwrote the first while the flag still referred to the earlier save. | Each unshown reading keeps the attempt that stored it. The feedback is derived from the latest attempt plus the unshown and recovered readings. | State tests; WPF case `R3` (7 attempts); mutation M5 |
+| R4 disconnected added drives disappear | The mount list was built with `.OfType<string>()`, which dropped a drive whose lookup returned nothing, and a throwing lookup ended the list construction for every drive. | `RecordingCandidates.FromProfiles` resolves each profile on its own inside the recording; an unavailable drive keeps its name and reason. | State tests over the production resolver; WPF case `R4`; mutation M4 |
+
+### R1 — stale reads cannot resolve a pending save
+
+**Before (`c1e9819`, sandbox, one stored C: reading, a refresh held after reading it, then one recording whose reload fails):**
+
+| Moment | Feedback | Chart | Retry display | C: rows |
+|---|---|---|---|---|
+| After the save with a failed reload | `Saved. History could not reload. …` `state=SavedNotDisplayed` | `markers=1;latest=m:1` | offered | 2 |
+| After the older refresh returned | `C: recorded at 19:00:00 · 30.00 GiB free · 1 of 1 drives saved. History reloaded.` `state=Displayed;afterRetry=true` | `markers=1;latest=m:1` | **hidden** | 2 |
+
+The window claimed the history was reloaded while it still drew one of two stored readings and no longer offered a way to show the second.
+
+**Change.**
+
+- `HistoryLoadTracker.Commit()` marks every read started so far as obsolete. `TryApply` refuses an obsolete read and `ShouldReportFailure` ignores its error, even when the read that followed the commit failed.
+- `SavedReadingTracker` holds each committed reading until an applied read contains that sample ID for that drive. Only then is it confirmed. A read without the row confirms nothing.
+- `ReloadHistoryAsync` no longer returns "shown". The notice, the Retry display button and the feedback are all derived from the tracker in `HistoryStateChanged`, so an obsolete callback has nothing it can change.
+- Retry display still only reads.
+- The unit test `DelayedAndOutOfOrderReadsNeverReplaceNewerHistory` asserted `TryApply(older)` after a newer failure. That remains correct when no commit lies between the two reads, and the comment now says so. The case with a commit in between is covered by the new tests, which assert the opposite.
+
+**After (run 6 of the harness, identical for the stale success and the stale error):**
+
+```
+reads started=3;settled=3;applied=1;ignored=1;failed=1
+feedback state=SavedNotDisplayed;saved=1;attempted=1;attempt=1;unshown=m:2;recovered=;seq=1
+chart view=1;drive=C:\;markers=1;latest=m:1      stored C: rows 2
+```
+
+The released read is counted as ignored. It is neither applied nor reported. The feedback text, its item status and its announcement count are byte-identical before and after the release, Retry display stays offered and no other notice appears. Retry display then shows `markers=2;latest=m:2`, the latest label, the count and the table row for the 10:00:00 UTC reading of 32212254720 bytes, with exactly two rows stored, and the feedback becomes `… 1 of 1 drives saved. History reloaded.` with `recovered=m:2` and one new announcement.
+
+### R2 — the selected drive is shown before slower drives finish
+
+**Before.** The review measured the C: commit at 199 ms, the chart still at one reading at 3,449 ms, and the update at about 8,185 ms, because the display waited for every drive. With the drives put back in sequence (mutation M3) the three new state tests fail by timing out on their gates.
+
+**Change.**
+
+- `FreeSpaceRecording` runs lookup, probe and write for each drive on its own worker. A slow drive blocks only itself.
+- Writes go through one gate, so a request never contends with itself for SQLite. The drive on screen takes the gate first; other drives wait for its outcome, whatever that outcome is. If the selection changes during the request, the newly selected drive no longer waits (`Prioritize`).
+- Each drive reports its outcome as soon as it has one. A committed reading is registered and reread at once, so the screen only ever shows rows that SQLite returned.
+- While the request runs the feedback line reports progress, for example `C: recorded at 19:00:00 · 30.00 GiB free. Still recording other drives…`. It is not announced. One final line is announced when every drive has finished.
+- The Record button stays disabled until the whole request has finished, including its reads.
+- Drive cards and the other panels still refresh afterwards on their own.
+- Each located drive root is stored under one spelling (`d:\` and `D:` become `D:\`), and a second profile that resolves to the same mount is not recorded again.
+
+**Sandbox synchronisation.** In sandbox mode the fixture has named gates: `resolve-X`, `probe-X` and `write-X` for drive letter X, and `refresh-read`. While `dashboard-gates\NAME.hold` exists, the app writes `NAME.reached` at that point and waits until the hold file is removed. The harness waits for the `reached` file, checks the window and the database, and only then removes the hold. No assertion depends on how long anything takes.
+
+**After (run 6):**
+
+```
+while D: is held: chart view=2;drive=C:\;markers=4;latest=m:6   newest stored C: row m:6   D: rows 2 (unchanged)
+                  feedback state=Recording;attempt=1;finished=1;saved=1;shown=m:6;unshown=;seq=0
+while C: is held: chart view=5;drive=D:\;markers=4;latest=m:8   newest stored D: row m:8   C: rows 4 (unchanged)
+                  feedback state=Recording;attempt=2;finished=1;saved=1;shown=m:8;unshown=;seq=1
+```
+
+| Scenario | Checked while the other drive is still held | After release |
+|---|---|---|
+| C: selected, D: write held | C: count 4, table row, latest label and marker `m:6`; D: rows unchanged; Record disabled; a repeated activation refused | `2 of 2 drives saved`, announced once; one row per drive; focus back on Record |
+| D: selected, C: write held (C: is first in the list) | D: count 4 and marker `m:8`; C: rows unchanged | `D: recorded at … 2 of 2 drives saved`; C: shows 5 when selected |
+| Selection changed during recording (C: probe held) | Nothing stored at first; after selecting D:, D: count 5 and its new marker; C: rows unchanged | Selection stays D:; C: shows 6 afterwards |
+| Slow drive finally fails (D: write held, then fails) | C: count 7 shown first | `1 of 2 drives saved. D: was not recorded (could not be saved: …)`; D: rows unchanged |
+| Slow lookup of an added drive (`resolve-E` held) | C: and D: stored and C: shown; `finished=2`; E: has no row | `3 of 3 drives saved`; E: has one row |
+
+Across the five requests every drive stored exactly one row per request it took part in (C: 8, D: 6, E: 1) and no duplicate exists.
+
+Record-to-display latency with two fast drives, over the harness runs of this work: 101–126 ms inside the app from the click to the selected drive's reading on screen, 377–454 ms until the harness observed the changed chart. In `c1e9819` the same figure was 237–275 ms.
+
+### R3 — Retry display keeps the attempt identity
+
+**Before (`c1e9819`, attempt A saved with a failed reload, attempt B failed to write, then Retry display):**
+
+```
+feedback 'Nothing was recorded. C: was not recorded (could not be saved: database is locked (fixture)) · 0 of 1 drives saved.
+          The history shown is from before this attempt. History reloaded.'
+status   state=Displayed;saved=0;attempted=1;afterRetry=true      chart markers=2;latest=m:2
+```
+
+A failed write was reported with `state=Displayed`, and nothing named the reading that had been recovered.
+
+**Change.** `SavedReading` pairs a committed measurement with the number of the attempt that stored it. `FreeSpaceRecorder.DescribeFeedback` builds the line from three things: the latest attempt's own outcome, readings a current read failed to show, and readings shown only now. "Saved. History could not reload." and "History reloaded." are used only for readings of the latest attempt. Readings of earlier attempts are listed under "Saved earlier and not shown yet:" and "Now shown from an earlier recording:", each with its own time and value. A later attempt adds to the unshown readings and can never replace or discard them. Retry display reads only.
+
+**After (run 6, same sequence):**
+
+```
+feedback state=NotSaved;saved=0;attempted=1;attempt=2;unshown=;recovered=m:2;seq=3
+chart    view=2;drive=C:\;markers=2;latest=m:2;latestUtc=2026-11-26T10:00:00.0000000Z;latestBytes=32212254720      stored rows 2
+text     Nothing was recorded. C: was not recorded (could not be saved: database is locked (fixture)) · 0 of 1 drives saved.
+         The history shown is from before this attempt. Now shown from an earlier recording: C: recorded at 19:00:00 · 30.00 GiB free.
+```
+
+The case continues through seven attempts in one window:
+
+| Attempts | Checked |
+|---|---|
+| A saved and unshown, B fails to write | B is `NotSaved`; A stays listed as `m:2` with its time and value; Retry display offered |
+| Retry display | Marker, timestamp and bytes are A's; B is still a failure; one announcement; no row inserted |
+| C and D both saved and unshown | `unshown=m:3,m:4`; D leads, C is listed as saved earlier |
+| E cannot be measured | E is `NotSaved`; both earlier saves still listed |
+| Retry display | 4 markers; both readings named; E is still a failure; 4 rows stored |
+| F saved and unshown, then G saved and shown | G is `Displayed`; F is named separately as shown from an earlier recording; Retry display hidden; 6 rows stored |
+
+### R4 — unavailable added drives are named and isolated
+
+**Before.** In `RecordNow` the mounts came from `DashboardData.Drives(janitor).Select(… VolumeIdentity.FindMount(id) …).OfType<string>()`. A disconnected added drive (lookup returns nothing) vanished from the attempt and from the totals. A lookup that threw `Win32Exception` ended the whole recording before any drive was read. The scripted fixture supplied mounts directly, so no test reached this code.
+
+**Change.** `RecordingCandidates.FromProfiles(profiles, findMount)` is the resolver the installed app uses, with `VolumeIdentity.FindMount` passed in. It produces one candidate per enrolled profile and performs no lookup itself. `FreeSpaceRecording` resolves each candidate separately:
+
+- A lookup that returns nothing gives `<name> was not recorded (unavailable: not connected)`.
+- A lookup that throws, or a profile without a stored volume identity, gives `… (unavailable: could not be located: <reason>)`.
+- Such a drive is counted in the total and reported under its display name, limited to one line of 40 characters. Its stored drive letter is never probed, recorded or used to match the selected drive.
+- The other drives are recorded regardless of the order in which lookups fail.
+- Two profiles that resolve to the same mount produce one attempt and one row.
+- `VolumeIdentity.FindMount` is unchanged, so a mount is still accepted only when the volume identity matches.
+
+The sandbox fixture now describes drives as profiles and goes through `FromProfiles` as well, with a scripted lookup in place of the volume query.
+
+**After (run 6).** Drives in order: C:, "Fixture USB" (lookup throws `Win32Exception` 5), D:, "Fixture backup" (lookup finds nothing), "Fixture twin" (lookup returns `d:\`). A reading of one byte is scripted for each old letter E:, F: and G: and must never be stored.
+
+```
+feedback Displayed   saved=2 attempted=4   rows C:=3 D:=2 total=5 other=0
+text     C: recorded at 19:00:00 · 30.00 GiB free · 2 of 4 drives saved. Fixture USB was not recorded (unavailable: could not be located: <system message>).
+         Fixture backup was not recorded (unavailable: not connected).
+```
+
+A second request with D: also unavailable reports `1 of 4 drives saved` and lists the USB drive, D: and the backup drive in drive order. D: keeps 2 rows, 6 rows are stored in total and no row holds a fabricated value.
+
+### Combined sequence
+
+`Invoke-StaleSlowAndFailedReloadTogether` holds a refresh that has read the old rows, starts a recording with the D: write held, and fails the read after the C: commit.
+
+| Step | Result |
+|---|---|
+| C: committed, its read fails, D: held | `state=Recording`; progress says a saved reading is not shown yet; Retry display offered; 2 markers; C: 3 rows, D: 1 row |
+| Stale refresh released | Ignored; feedback, status and chart byte-identical; Retry display still offered |
+| Retry display clicked while the request runs | C: shown with 3 markers (`shown=m:4`); still `Recording`; nothing announced; no row inserted |
+| D: released | One final line: `C: recorded at … 2 of 2 drives saved. History reloaded.`, announced once; one row per drive |
+| Next attempt fails every write | Only its own failure is reported; nothing earlier is mentioned; chart and rows unchanged |
+
+### Table rows and assistive technology
+
+Showing each commit separately means the table can be rebuilt twice in quick succession. That exposed a defect in the table: its rows were records, so two rows with identical text compared as equal. WPF matches automation peers to rows by equality, and after two fast rebuilds it reused cell peers of rows that no longer existed. Those cells then read as blank to UI Automation (seen once as two failed table checks in the existing slow-refresh step). `SeriesRow` is now a class, so every row is its own identity. The existing table checks passed on every run after that change.
+
+### New regression tests
+
+.NET, in `DashboardTests.cs` (11 test cases, 25 Dashboard tests in total):
+
+- `AReadThatPredatesACommitIsObsoleteEvenWhenTheNewerReadFails`
+- `AStaleReadCannotResolveAPendingSave`
+- `RetryDisplayRecoversTheAttemptThatSavedNotTheOneThatFailed`
+- `ALaterSuccessfulReadConfirmsEarlierPendingSavesToo`
+- `TheOnScreenDriveIsStoredBeforeASlowDriveIsReleased` (C: on screen with D: slow, and D: on screen with C: slow)
+- `ASlowDriveThatFailsDoesNotAffectTheDriveAlreadyStored`
+- `ChangingTheOnScreenDriveLetsItWriteWithoutWaitingForTheFirstOne`
+- `UnavailableEnrolledDrivesAreNamedAndNeverStopTheOthers` (sequential and concurrent)
+- `ProgressFeedbackLeadsWithTheSelectedDriveAndSaysWorkIsPending`
+
+WPF, in `scripts/tests/DashboardHistoryReviewCases.ps1`, run by `Test-DashboardUi.ps1` (198 new checks): `Invoke-StaleReadCannotResolvePendingSave` (success and error), `Invoke-SelectedDriveShownBeforeSlowDrive`, `Invoke-RetryDisplayKeepsAttemptIdentity`, `Invoke-UnavailableEnrolledDrivesAreNamed`, `Invoke-StaleSlowAndFailedReloadTogether`.
+
+**Order of work.** R1 and R3 were reproduced on `c1e9819` before any change (tables above). The new state tests were written against the new types, so they could not be compiled against `c1e9819`. Instead each fix was undone in turn in the finished code:
+
+| Mutation | Tests that then fail |
+|---|---|
+| M1: a commit does not invalidate earlier reads | `AReadThatPredatesACommit…`, `AStaleReadCannotResolveAPendingSave` |
+| M2: any applied read confirms every pending save | `AStaleReadCannotResolveAPendingSave` |
+| M3: drives recorded one after another | `TheOnScreenDriveIsStoredBeforeASlowDriveIsReleased` (D: on screen), `ASlowDriveThatFails…`, `ChangingTheOnScreenDrive…` |
+| M4: a throwing lookup is not isolated | `UnavailableEnrolledDrivesAreNamedAndNeverStopTheOthers` (both forms) |
+| M5: a recovered reading is credited to the latest attempt | `RetryDisplayRecoversTheAttemptThatSavedNotTheOneThatFailed` |
+
+All 25 pass again with the fixes restored. The WPF cases were not run against `c1e9819`: that build has no gates, so they could only time out.
+
+The 26 → 27 → 28 case is unchanged and still passes with the rendered marker identities checked against the stored row IDs (`m:26` → `m:31` → `m:33`), as do the focus, scroll position, expander, selection, partial save, hidden chart and read-only checks. No existing assertion was weakened or removed, and no scenario is skipped.
+
+### Test results
+
+| Check | Result | Exit code |
+|---|---|---|
+| `dotnet restore StorageChronicle.slnx` | Restored; NuGet auditing was enabled and reported nothing | 0 |
+| `dotnet build StorageChronicle.slnx -c Release --no-restore -warnaserror` | 0 warnings, 0 errors | 0 |
+| `dotnet test … --filter FullyQualifiedName~Dashboard` | 25 of 25 passed, 0 skipped (14 existing, 11 new) | 0 |
+| `dotnet test StorageChronicle.slnx -c Release --no-build` | 358 of 358 passed, 0 skipped (347 before, 11 new) | 0 |
+| `git diff --check`, `git diff --cached --check` | Clean | 0 |
+| `scripts/tests/Test-DashboardUi.ps1` | 356 of 356 passed (158 existing, 198 new) on six consecutive runs of 211–229 s | 0 |
+| `scripts/tests/Test-JanitorLayout.ps1` | 42 of 42 measurements | 0 |
+| `scripts/tests/Test-SnapshotManagerUi.ps1` | 74 of 74 | 0 |
+| `scripts/tests/Test-EnrolledDriveUi.ps1` | 8 of 8 | 0 |
+
+The scheduling, lifecycle and end-to-end engine harnesses were not rerun: this work changes no engine or scheduling code.
+
+Failures seen while writing the new cases, all in the harness and all fixed before the runs above:
+
+- A scratch runner passed its case filter as one string, so nothing ran.
+- A case variable named `$a` shadowed the harness's `$A` (PowerShell variables are case-insensitive), which broke element lookup in that case.
+- A check used a case-insensitive `[EFG]:` pattern that matched the word "unavailable:".
+
+One app defect was found the same way: the first state test of the resolver showed that a profile without a volume identity threw an exception the per-drive isolation did not catch. It is now reported as "could not be located".
+
+### Limits and remaining risks
+
+- **Real volumes.** Lookup failures are scripted. `VolumeIdentity.FindMount` and `DriveInfo` were not exercised against a real disconnected USB drive.
+- **A hung selected drive.** Other drives wait to write until the drive on screen has an outcome or the selection changes. The selected drive is never delayed, but a selected drive that takes very long to answer holds the other drives' writes for that time.
+- **Unshown reading and the 2,000-row cap.** A saved reading stays "not shown" until a read contains its row. If the row could never be returned (for example a reading older than 2,000 newer rows), the notice would stay until restart. Recorded readings carry the current time, so this needs a badly wrong clock. The cap itself belongs to plan section 3.
+- **Slow SQLite writes.** Writes are serialised and the selected drive goes first. A database that is slow for every write still delays every drive.
+- **Scaling and accessibility.** Only 100% scaling was available. High contrast and a real screen reader were not checked; the blank-cell defect was found and verified through UI Automation only.
+- **Marker check.** Marker identity comes from the shapes on the WPF canvas, not from a pixel comparison.

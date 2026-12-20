@@ -9,7 +9,19 @@ internal sealed record DriveCard(
     string Key, string Title, string Space, double UsedPercent, bool SpaceKnown, string SpaceSource,
     string Reclaimable, string LastRun, bool Attention, string Automatic, bool CanOpen);
 
-internal sealed record SeriesRow(string Time, string Free, string Capacity, string Source);
+/// <summary>
+/// One reading in the history table. Deliberately not a record: two readings can show identical text
+/// (same second, same value), and WPF matches automation peers to rows by equality. Rows that compare
+/// equal across two renders make the table reuse cell peers of rows that no longer exist, which then
+/// read as blank to assistive technology. Each row is therefore its own identity.
+/// </summary>
+internal sealed class SeriesRow(string time, string free, string capacity, string source)
+{
+    public string Time { get; } = time;
+    public string Free { get; } = free;
+    public string Capacity { get; } = capacity;
+    public string Source { get; } = source;
+}
 
 internal sealed record GrowthRow(string Folder, string Growth, string Note);
 
