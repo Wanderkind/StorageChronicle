@@ -103,7 +103,11 @@ internal static class DashboardData
             reclaimable, lastRun, attention, automatic, true);
     }
 
-    public static IReadOnlyList<SeriesRow> Rows(FreeSpaceSeries series) => series.Points.Reverse()
-        .Select(point => new SeriesRow(point.ObservedUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture) + (point.GapBefore ? "  (after a gap)" : ""),
+    /// <summary>Local time with seconds, so readings taken in the same minute stay distinguishable.</summary>
+    public static string LocalTime(DateTimeOffset time) => time.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+
+    /// <summary>Table rows, newest first, from the same view the chart and summary use.</summary>
+    public static IReadOnlyList<SeriesRow> Rows(FreeSpaceHistoryView view) => view.NewestFirst
+        .Select(point => new SeriesRow(LocalTime(point.ObservedUtc) + (point.GapBefore ? "  (after a gap)" : ""),
             Format(point.FreeBytes), Format(point.CapacityBytes), point.Source)).ToList();
 }

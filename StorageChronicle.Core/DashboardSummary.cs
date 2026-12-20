@@ -1,10 +1,13 @@
 namespace StorageChronicle.Core;
 
 /// <summary>A time-stamped free-space observation of one volume. Null free space means it was not measured.</summary>
-public sealed record VolumeMeasurement(string VolumeRoot, DateTimeOffset ObservedUtc, long? FreeBytes, long? CapacityBytes, string Source);
+/// <remarks>SampleId identifies the stored row: "m:&lt;row&gt;" for a recorded reading, "s:&lt;snapshot&gt;:start" or ":end" for a snapshot.</remarks>
+public sealed record VolumeMeasurement(string VolumeRoot, DateTimeOffset ObservedUtc, long? FreeBytes, long? CapacityBytes, string Source,
+    string? SampleId = null);
 
 /// <summary>One plotted point; a gap before it means the series must not be drawn as continuous.</summary>
-public sealed record FreeSpacePoint(DateTimeOffset ObservedUtc, long FreeBytes, long? CapacityBytes, string Source, bool GapBefore);
+public sealed record FreeSpacePoint(DateTimeOffset ObservedUtc, long FreeBytes, long? CapacityBytes, string Source, bool GapBefore,
+    string? SampleId = null);
 
 public sealed record FreeSpaceSeries(string VolumeRoot, IReadOnlyList<FreeSpacePoint> Points, int MissingMeasurements)
 {
@@ -40,7 +43,8 @@ public static class DashboardSummary
     public static FreeSpaceSeries BuildSeries(string volumeRoot, IEnumerable<VolumeMeasurement> measurements)
     {
         var all = measurements.Where(item => string.Equals(item.VolumeRoot, volumeRoot, StringComparison.OrdinalIgnoreCase)).ToList();
-        var valid = all.Where(item => item.FreeBytes is >= 0).OrderBy(item => item.ObservedUtc).ToList();
+        // Identical timestamps keep a deterministic order, so the newest reading is always the same row.
+        var valid = all.Where(item => item.FreeBytes is >= 0).Order(Comparer<VolumeMeasurement>.Create(FreeSpaceHistory.Compare)).ToList();
         var spacings = valid.Zip(valid.Skip(1), (a, b) => (b.ObservedUtc - a.ObservedUtc).TotalMinutes).Where(minutes => minutes > 0).Order().ToList();
         double median = spacings.Count == 0 ? 0 : spacings[spacings.Count / 2];
         double threshold = Math.Max(2 * 24 * 60, median * GapFactor);
@@ -49,7 +53,7 @@ public static class DashboardSummary
         foreach (var item in valid)
         {
             bool gap = previous is { } last && (item.ObservedUtc - last).TotalMinutes > threshold;
-            points.Add(new(item.ObservedUtc, item.FreeBytes!.Value, item.CapacityBytes, item.Source, gap));
+            points.Add(new(item.ObservedUtc, item.FreeBytes!.Value, item.CapacityBytes, item.Source, gap, item.SampleId));
             previous = item.ObservedUtc;
         }
         return new(volumeRoot, points, all.Count - valid.Count);

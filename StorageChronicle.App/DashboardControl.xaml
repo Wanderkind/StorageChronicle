@@ -1,6 +1,7 @@
 <UserControl x:Class="StorageChronicle.App.DashboardControl"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:StorageChronicle.App">
     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
         <StackPanel Margin="8">
             <DockPanel Margin="0,0,0,8">
@@ -51,12 +52,20 @@
                         <Label Content="_Drive" Target="{Binding ElementName=SeriesChoice}" Padding="0,3,6,3"/>
                         <ComboBox x:Name="SeriesChoice" MinWidth="120" SelectionChanged="SeriesChoice_SelectionChanged"/>
                         <Button x:Name="RecordButton" Content="Record free space now" Padding="10,2" Margin="12,0,0,0" Click="Record_Click"
-                                ToolTip="Store the current free space of each connected drive as a dated reading"/>
+                                ToolTip="Store the current free space of every connected drive as a dated reading. The Drive list only chooses which history is shown."/>
+                        <Button x:Name="RetryDisplayButton" Content="Retry _display" Padding="10,2" Margin="8,0,0,0" Visibility="Collapsed"
+                                Click="RetryDisplay_Click"
+                                ToolTip="Read the stored history again. This only reads; it never records a new reading."/>
                     </WrapPanel>
-                    <TextBlock x:Name="SeriesText" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                    <TextBlock x:Name="RecordFeedbackText" TextWrapping="Wrap" Margin="0,0,0,4" AutomationProperties.LiveSetting="Polite"
+                               Text="Record free space now stores one reading for every connected drive. The Drive list only chooses which history is shown."/>
+                    <TextBlock x:Name="HistoryNoticeText" TextWrapping="Wrap" Margin="0,0,0,4" Visibility="Collapsed"
+                               AutomationProperties.LiveSetting="Polite"/>
+                    <TextBlock x:Name="SeriesText" TextWrapping="Wrap" Margin="0,0,0,2"/>
+                    <TextBlock x:Name="LatestReadingText" TextWrapping="Wrap" Margin="0,0,0,4" Visibility="Collapsed"/>
                     <Border BorderThickness="1" Height="190" BorderBrush="{DynamicResource {x:Static SystemColors.ActiveBorderBrushKey}}">
-                        <Canvas x:Name="ChartCanvas" ClipToBounds="True" SizeChanged="Chart_SizeChanged"
-                                AutomationProperties.Name="Free-space chart; the same readings are in the table below"/>
+                        <local:ChartSurface x:Name="ChartCanvas" ClipToBounds="True" SizeChanged="Chart_SizeChanged"
+                                            AutomationProperties.Name="Free-space chart; the same readings are in the table below"/>
                     </Border>
                     <Expander x:Name="ReadingsExpander" Header="Readings _table" Margin="0,6,0,0">
                         <DataGrid x:Name="SeriesGrid" AutoGenerateColumns="False" IsReadOnly="True" MaxHeight="220" HeadersVisibility="Column"

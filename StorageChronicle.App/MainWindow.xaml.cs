@@ -91,6 +91,7 @@ public partial class MainWindow : Window
             ApplyChoices(choices);
             ApplyShadowChoices(shadows);
             StatusText.Text = "Snapshot history updated.";
+            Dashboard.RequestHistoryRefresh(); // removed snapshots take their free-space readings with them
         }
         catch (Exception ex)
         {
@@ -317,6 +318,7 @@ public partial class MainWindow : Window
             // Listing snapshots counts every file per snapshot, which can take a
             // while on a large database; keep the window responsive meanwhile.
             StatusText.Text = $"Saved snapshot #{saved.Id}. Refreshing snapshot list …";
+            Dashboard.RequestHistoryRefresh(); // the snapshot's start and end readings are stored now
             string refreshNote = "";
             try
             {
@@ -337,6 +339,7 @@ public partial class MainWindow : Window
                 });
                 if (retention is { Committed: true })
                 {
+                    Dashboard.RequestHistoryRefresh();
                     refreshNote += " " + retention.Message;
                     ApplyChoices(await Task.Run(() => LoadChoices(store)));
                 }

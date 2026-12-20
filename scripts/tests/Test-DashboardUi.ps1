@@ -3,7 +3,8 @@
 Dashboard UI test in an isolated sandbox with a temporary database. Checks that the app opens on
 the dashboard without scanning, previewing or cleaning, that panels describe missing evidence,
 that two scans fill the free-space readings table, and that the Compare link selects the right
-snapshot pair without running the comparison. Exit code = failures.
+snapshot pair without running the comparison. It then runs the same-window recording cases in
+DashboardHistoryCases.ps1 (RecordSameDriveUpdatesHistoryWithoutRestart). Exit code = failures.
 #>
 [CmdletBinding()]
 param([string]$AppPath, [string]$ScreenshotDirectory)
@@ -410,6 +411,17 @@ try {
 } finally {
     if ($process -and -not $process.HasExited) { $process.CloseMainWindow() | Out-Null; if (-not $process.WaitForExit(5000)) { $process.Kill() } }
     if ([IO.Directory]::Exists($sandbox)) { Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# T03: a recorded reading appears in the same window. Runs in its own sandboxes with scripted readings,
+# and in its own try block so that an earlier harness error can never skip it silently.
+try {
+    . (Join-Path $PSScriptRoot 'DashboardHistoryCases.ps1')
+    Invoke-RecordSameDriveUpdatesHistoryWithoutRestart
+    Invoke-RecordFirstReadingOnOneDrive
+} catch {
+    $failures++
+    Write-Host "FAIL T03 history harness :: $($_.Exception.Message) $($_.InvocationInfo.PositionMessage)"
 }
 Write-Host "Dashboard UI checks failed: $failures"
 exit $failures

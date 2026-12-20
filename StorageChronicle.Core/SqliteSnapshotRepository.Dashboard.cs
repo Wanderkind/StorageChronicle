@@ -26,21 +26,26 @@ public sealed partial class SqliteSnapshotRepository
         command.ExecuteNonQuery();
     }
 
-    /// <summary>Records an explicit free-space reading (for example a dashboard refresh).</summary>
-    public void RecordVolumeMeasurement(VolumeMeasurement measurement)
+    /// <summary>
+    /// Records an explicit free-space reading and returns it as stored, with its row identity
+    /// ("m:&lt;row&gt;"). The insert is committed when this returns.
+    /// </summary>
+    public VolumeMeasurement RecordVolumeMeasurement(VolumeMeasurement measurement)
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
         command.CommandText = """
             INSERT INTO volume_measurements (volume_root, observed_utc, free_bytes, capacity_bytes, source)
             VALUES ($volume, $time, $free, $capacity, $source);
+            SELECT last_insert_rowid();
             """;
         command.Parameters.AddWithValue("$volume", measurement.VolumeRoot);
         command.Parameters.AddWithValue("$time", Stamp(measurement.ObservedUtc));
         command.Parameters.AddWithValue("$free", DbValue(measurement.FreeBytes));
         command.Parameters.AddWithValue("$capacity", DbValue(measurement.CapacityBytes));
         command.Parameters.AddWithValue("$source", measurement.Source);
-        command.ExecuteNonQuery();
+        long row = Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture);
+        return measurement with { ObservedUtc = measurement.ObservedUtc.ToUniversalTime(), SampleId = "m:" + row.ToString(CultureInfo.InvariantCulture) };
     }
 
     /// <summary>
@@ -52,19 +57,21 @@ public sealed partial class SqliteSnapshotRepository
         using var connection = Open();
         using var command = connection.CreateCommand();
         command.CommandText = """
-            SELECT volume_root, started_utc, free_bytes_before, volume_capacity_bytes, 'Snapshot #' || id || ' start' FROM snapshots
+            SELECT volume_root, started_utc, free_bytes_before, volume_capacity_bytes, 'Snapshot #' || id || ' start', 's:' || id || ':start', 0, id FROM snapshots
             UNION ALL
-            SELECT volume_root, finished_utc, free_bytes_after, volume_capacity_bytes, 'Snapshot #' || id || ' end' FROM snapshots
+            SELECT volume_root, finished_utc, free_bytes_after, volume_capacity_bytes, 'Snapshot #' || id || ' end', 's:' || id || ':end', 1, id FROM snapshots
             UNION ALL
-            SELECT volume_root, observed_utc, free_bytes, capacity_bytes, source FROM volume_measurements
-            ORDER BY 2 DESC LIMIT $limit;
+            SELECT volume_root, observed_utc, free_bytes, capacity_bytes, source, 'm:' || id, 2, id FROM volume_measurements
+            ORDER BY 2 DESC, 7 DESC, 8 DESC LIMIT $limit;
             """;
         command.Parameters.AddWithValue("$limit", limit);
         using var reader = command.ExecuteReader();
         var results = new List<VolumeMeasurement>();
         while (reader.Read())
-            results.Add(new(reader.GetString(0), Parse(reader.GetString(1)), ReadNullableInt64(reader, 2), ReadNullableInt64(reader, 3), reader.GetString(4)));
-        results.Reverse();
+            results.Add(new(reader.GetString(0), Parse(reader.GetString(1)), ReadNullableInt64(reader, 2), ReadNullableInt64(reader, 3), reader.GetString(4),
+                reader.GetString(5)));
+        // Stored text sorts chronologically only when every timestamp has the same shape, so order the parsed times.
+        results.Sort(FreeSpaceHistory.Compare);
         return results;
     }
 
