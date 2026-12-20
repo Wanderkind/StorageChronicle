@@ -43,7 +43,7 @@ git diff --cached --check
 |---|---|---|---:|---|---|---|---|
 | [T01](#t01) | Retention authorization | P0 | 20–30 | — | Done | `7fb0cf7` | Passed |
 | [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Done | `86a0428` | Passed |
-| [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Ready | — | Pending |
+| [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Done | `c1e9819` | Pending |
 | [T04](#t04) | Readable chart and overlapping points | P1 | 60 | T03 | Ready | — | Pending |
 | [T05](#t05) | Range and navigation controls | P1 | 60 | T04 | Ready | — | Pending |
 | [T06](#t06) | Dedicated History workspace | P1 | 60 | T05 | Ready | — | Pending |
@@ -671,6 +671,37 @@ Independent review: Pending
   - A single text element can exceed the 300-character outcome limit.
   - A 0.2.1 identical save on a schedule already saved by the new app keeps a pending retry, as the README warns.
 - **Limits and next step** — No live registry, task, installed application or personal data was touched. Physical sign-in, power loss and live Task Scheduler recovery remain unverified. The next assignment is [T03 — Immediate history refresh](#t03).
+
+#### 2026-12-20 · T03 · Claude
+
+- **Done / Pending independent review** — Started on `main` at `2ae39f4`. Implementation, regressions and documentation are in `c1e9819`. T04 was not started.
+- **Root cause** — The reading was always stored; the window did not redraw. `RefreshAsync` replaced the drive list and restored the same selection, and the summary, table and chart were built only from `SeriesChoice_SelectionChanged`. WPF raises no such event when an equal item stays selected. On `2ae39f4`, a sandbox with 26 seeded C: readings showed "26 reading(s)" after one click while the database held 27, and 27 after a restart. Putting the old logic back under the new regression reproduced `markers=26;latest=m:26` with row `m:31` stored. The success message was also overwritten at once by the refresh.
+- **Changes** — `StorageChronicle.App/DashboardControl.xaml(.cs)`:
+  - `ApplyHistory` and `ShowHistory` are the single render path from one immutable view, and run even when the selection is unchanged.
+  - Saving and showing are separate; only the history is reread after commit.
+  - Feedback beside the button names each drive's outcome and stays visible.
+  - A read-only **Retry display** appears when a saved reading could not be reloaded.
+  - One recording runs at a time, and keyboard focus returns to the button.
+- **Supporting files** —
+  - `StorageChronicle.Core/FreeSpaceHistory.cs`: view, recorder with per-drive outcomes, feedback text and `HistoryLoadTracker`.
+  - `SqliteSnapshotRepository.Dashboard.cs` and `DashboardSummary.cs`: row identity and deterministic order.
+  - `ChartSurface.cs`: chart automation element whose state is read back from the canvas.
+  - `DashboardFixture.cs`: sandbox-only scripted readings, clock and faults.
+  - `MainWindow.xaml.cs`: history reread after snapshot saves and history removal.
+  - `DashboardViewModel.cs`, `README.md`, `docs/VERIFICATION_free-space-history.md`.
+- **Regressions** — `scripts/tests/DashboardHistoryCases.ps1` (`RecordSameDriveUpdatesHistoryWithoutRestart`, `RecordFirstReadingOnOneDrive`), run by `Test-DashboardUi.ps1`, with `SqliteFixture.ps1` for seeding and row counts. Eight new state tests in `StorageChronicle.Tests/DashboardTests.cs`. No existing assertion was weakened.
+- **Same-window evidence** — C: stayed selected with an unchanged drive list. 26 → 27 → 28 readings appeared without any further interaction. The rendered last marker went `m:26` → `m:31` (40.50 GiB, moved) → `m:33` (same value 0.4 s later, new identity). Summary, latest label, first table row, marker and database count agreed at every step. Latency was 237–275 ms in the app and 376–428 ms as observed by the harness.
+- **Other cases covered** — D: selected, partial save, every write failing, saved-then-reload-failure with Retry display inserting nothing, a stale slow refresh, repeated activation, read-only display actions, a hidden and reopened dashboard, restart without duplicates, one drive from an empty history, a real zero and an unavailable reading.
+- **Verification** — Restore with NuGet auditing disabled. Release build with warnings as errors: 0 warnings, 0 errors. `--filter FullyQualifiedName~Dashboard` 14/14. Full solution 347/347 with 0 skipped; TRX confirms 347 executed (339 + 8). `Test-DashboardUi.ps1` 158/158 (41 + 117) on four consecutive final runs, exit 0. Layout 42/42, Snapshot manager UI 74/74, enrolled-drive UI 8/8. Both Git whitespace checks exited 0. Scheduling, lifecycle and end-to-end were not rerun; no engine code changed.
+- **Harness problems fixed during verification** — One earlier Dashboard run failed 8 checks: the extra clicks outlasted a 1.5 s scripted write under load, so the last click legitimately recorded again. The write now takes 6 s and the test asserts the clicks arrived while it was running. Also fixed: a non-ASCII literal misread by Windows PowerShell 5.1, a scroll measurement disturbed by reading table cells, and an app-start helper that could leave a process behind.
+- **Limits and risks** —
+  - Only 100% scaling was available. High contrast, a screen reader and other scaling factors were not checked.
+  - Marker identity is read from the canvas shapes, not from screen pixels.
+  - Same-value readings in the same second share a pixel in the chart (plan section 2).
+  - The 2,000-row combined history cap remains (plan section 3).
+  - The WPF cases use scripted readings; the real `DriveInfo` path was exercised only by the baseline reproduction.
+  - The readings table now shows local time as `yyyy-MM-dd HH:mm:ss`.
+- **Next step** — Obtain a fresh independent review of `c1e9819`. The next eligible assignment is [T04](#t04).
 
 [repair]: docs/superpowers/plans/2026-12-12-storagechronicle-v0.2.2-repairs.md
 [chart]: docs/superpowers/plans/2026-12-15-free-space-history.md
