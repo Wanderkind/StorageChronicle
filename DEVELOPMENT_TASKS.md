@@ -43,7 +43,7 @@ git diff --cached --check
 |---|---|---|---:|---|---|---|---|
 | [T01](#t01) | Retention authorization | P0 | 20–30 | — | Done | `7fb0cf7` | Passed |
 | [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Done | `86a0428` | Passed |
-| [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Done | `c1e9819` | Pending |
+| [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Partial | `c1e9819` | Changes requested |
 | [T04](#t04) | Readable chart and overlapping points | P1 | 60 | T03 | Ready | — | Pending |
 | [T05](#t05) | Range and navigation controls | P1 | 60 | T04 | Ready | — | Pending |
 | [T06](#t06) | Dedicated History workspace | P1 | 60 | T05 | Ready | — | Pending |
@@ -256,6 +256,40 @@ Use `scripts/tests/Test-JanitorScheduling.ps1` and `StorageChronicle.Tests/Sched
 - **Deliver** — Trace recording through SQLite and WPF. Explicitly update the selected series, marker, count and table after commit. Separate save feedback from reload errors.
 - **Boundary** — No chart redesign, schema migration or automatic recording.
 - **Accept when** — Without restarting, resizing or switching tabs, see 26 → 27 → 28 readings and correct marker IDs. Test equal values, partial saves, stale reads and a display retry that inserts nothing.
+
+#### T03 follow-up — Independent review of `c1e9819`
+
+**Resume T03 with R1.** The original same-window regression passes. All four findings below require fixes and regression coverage before T04. Preserve the existing rendering path, recording scope, user selection, focus, scroll position and one-recording-at-a-time guard. See [the independent review](#t03-independent-review) for measured results.
+
+**R1 · High — An older read can falsely report recovery**
+
+- [ ] Reproduce in the sandbox with one C: reading. Hold a Refresh result after it has read that row. Record a second reading, let the insert commit, then fail the post-save reload. Verify that **Retry display** appears. Release the older result. The current app displays “History reloaded.” and hides Retry while SQLite has two rows and the canvas still shows only `m:1`.
+- [ ] Fix `HistoryLoadTracker` in `StorageChronicle.Core/FreeSpaceHistory.cs` and `ReloadHistoryAsync` / `HistoryShown` in `StorageChronicle.App/DashboardControl.xaml.cs`. Invalidate pre-commit results and errors when a save commits, even if the newer read fails. Only clear pending recovery when a current read confirms the committed sample ID for the correct drive. Preserve the warning and retry action until then.
+- [ ] Extend `DelayedAndOutOfOrderReadsNeverReplaceNewerHistory` in `StorageChronicle.Tests/DashboardTests.cs`. Its `TryApply(older)` assertion currently permits an older result after a newer failure. Distinguish ordinary overlapping reads from a read that predates a commit. In WPF, release both stale success and stale error callbacks. Neither may clear or replace the warning. Retry must show the second marker, label, count and table row with exactly two rows still stored.
+
+**R2 · High — A slow secondary drive delays the selected drive**
+
+- [ ] Give C: and D: one reading each, select C: and hold D:'s write open after C: commits. In `DashboardControl.xaml.cs`, `RecordAsync` awaits all of `RecordNow` before reloading. `FreeSpaceRecorder.Record` processes mounts sequentially. The selected drive can also be delayed when it comes last in the list.
+- [ ] Make the selected drive's committed result available to the UI immediately, independently of slower probes, writes and unrelated panels. Use the verified stored sample and reconcile with SQLite, or an equivalent safe path. Keep I/O off the UI thread. Show remaining work as pending and finalize the per-drive totals once. Prevent duplicate activation until the whole request finishes.
+- [ ] Use a controllable per-drive delay in the sandbox. Assert the new marker ID, summary, count and table **before releasing the slow drive**. Repeat with D: selected and C: delayed, then change selection during recording. Keep the user's current selection, update the correct series and verify one row per successful drive even if the slow drive fails.
+
+**R3 · Medium — Retry display can report the wrong attempt**
+
+- [ ] Save attempt A and fail its reload. Let attempt B fail every write, then click **Retry display**. The chart recovers A but the feedback reports B's failure followed by “History reloaded.” Automation reports `state=Displayed` with `saved=0`.
+- [ ] In `RecordAsync` and `HistoryShown`, keep the pending committed outcome, drive and sample IDs together. Currently `_lastRecording` is overwritten while `_savedNotDisplayed` still refers to A. Keep B's failure distinct from A's recovery. A later failed attempt must never discard an unresolved successful save.
+- [ ] Verify the recovered marker, timestamp, bytes and feedback all identify A. B must remain a failed write. Assert no additional insert on retry, no false success for B and no duplicate recording announcement.
+
+**R4 · Medium — Additional drives can disappear from the results**
+
+- [ ] Test the production profile-to-mount resolution path in `RecordNow` using an injected resolver. For an enrolled Extra drive, `VolumeIdentity.FindMount` may return null or throw a `Win32Exception`. The current `.OfType<string>()` drops missing mounts, and an exception during list construction can prevent other drives from being recorded. The scripted mount list bypasses this step.
+- [ ] Resolve profiles individually. Retain a safe display name and reason for each unavailable or failed lookup. Continue with the remaining drives, deduplicate connected mounts and preserve volume identity checks. Never substitute a disconnected drive's old letter or store a fabricated zero.
+- [ ] With C:, D: and a synthetic enrolled USB drive, exercise a missing mount, a throwing resolver and a duplicate mount. Verify that C: and D: each save once, the skipped USB is named with its reason, totals account for the skipped profile and no duplicate or unavailable reading is inserted.
+
+**Verification and handoff**
+
+- [ ] Add failing cases first. Use isolated SQLite, synthetic profiles and deterministic synchronization in `scripts/tests/DashboardHistoryCases.ps1`. Keep the existing 26 → 27 → 28 regression and verify actual canvas markers against stored row IDs. Avoid timing thresholds tied to one machine.
+- [ ] Run the Release build with warnings as errors, focused Dashboard tests, full solution tests, `scripts/tests/Test-DashboardUi.ps1`, other affected Windows harnesses and both Git whitespace checks. Record actual discovery, counts, skips, failures and exit codes. Update `docs/VERIFICATION_free-space-history.md` with before/after evidence and limits.
+- [ ] Commit the implementation and regressions locally, then update this card, board and handoff log in a separate commit. Leave review Pending for a fresh independent review. Keep T03 Partial if any required check remains unverified. Stop before T04.
 
 ### T04
 
@@ -702,6 +736,18 @@ Independent review: Pending
   - The WPF cases use scripted readings; the real `DriveInfo` path was exercised only by the baseline reproduction.
   - The readings table now shows local time as `yyyy-MM-dd HH:mm:ss`.
 - **Next step** — Obtain a fresh independent review of `c1e9819`. The next eligible assignment is [T04](#t04).
+
+<a id="t03-independent-review"></a>
+
+#### 2026-12-20 · T03 independent review · Codex
+
+- **Partial / Changes requested** — Reviewed implementation `c1e9819` at tracker commit `aface23` on local `main` against `2ae39f4`. This supersedes the preceding Pending review and T04 handoff. The original same-window defect is fixed in the normal case.
+- **Independent verification** — Restore with NuGet auditing disabled and Release build with warnings as errors passed with zero warnings or errors. Dashboard tests passed 14/14, full solution 347/347 with zero skips, and Windows PowerShell 5.1 Dashboard UI 158/158. Both Git whitespace checks passed. The existing suite passed despite the three additional failures below.
+- **Same-window evidence** — C: stayed selected through 26 → 27 → 28 readings. The last marker changed from `m:26` to `m:31` and then `m:33` at the same value. The first recording took 302 ms in the app and the harness observed the chart change after 545 ms.
+- **R1 and R3 reproduced** — A delayed pre-commit refresh hid Retry and reported recovery with two stored rows and one marker. In a separate sequence, a failed write replaced the outcome of an earlier pending save. Retry recovered the saved point but reported zero saves.
+- **R2 reproduced** — With a delayed D: insert in temporary SQLite, C: had two rows by 199 ms and still showed one marker at 3,449 ms. The app reported display at 8,185 ms after waiting for D:. These timings document the observed order only.
+- **R4 found by inspection** — The production Extra-drive lookup drops missing mounts and can abort the batch on a lookup error. The sandbox's scripted drive list bypasses this lookup. No physical disconnect was tested.
+- **Next step** — Resume [T03](#t03) with the combined stale-refresh and failed-reload regression. Fix R1–R4 and request fresh independent review before T04. This review used synthetic data and isolated UI probes. Only the tracker changed.
 
 [repair]: docs/superpowers/plans/2026-12-12-storagechronicle-v0.2.2-repairs.md
 [chart]: docs/superpowers/plans/2026-12-15-free-space-history.md
