@@ -726,8 +726,11 @@ public sealed class DashboardTests : IDisposable
         public FreeSpaceRecording Recording { get; }
         public Task<RecordingResult> Running { get; private set; } = Task.FromResult(new RecordingResult([]));
 
+        private int _writers;
+        public int MaxConcurrentWrites;
+
         public GatedRecording(SqliteSnapshotRepository store, IEnumerable<DriveProfile> profiles, Func<string, string?> find, string? selected,
-            IEnumerable<string> hold, Func<string, VolumeProbe>? probe = null)
+            IEnumerable<string> hold, Func<string, VolumeProbe>? probe = null, Func<string, string?>? writeError = null)
         {
             foreach (string point in hold)
                 _held.Add(point);
@@ -742,11 +745,25 @@ public sealed class DashboardTests : IDisposable
                 () => Base.AddDays(80),
                 measurement =>
                 {
-                    Pass("write-" + measurement.VolumeRoot[..1]);
-                    Written.Enqueue(measurement.VolumeRoot);
-                    return store.RecordVolumeMeasurement(measurement);
+                    // Counted for the whole time a drive holds the turn, including while it is held at its gate.
+                    int now = Interlocked.Increment(ref _writers);
+                    int seen;
+                    while (now > (seen = Volatile.Read(ref MaxConcurrentWrites)) && Interlocked.CompareExchange(ref MaxConcurrentWrites, now, seen) != seen) { }
+                    try
+                    {
+                        Pass("write-" + measurement.VolumeRoot[..1]);
+                        if (writeError?.Invoke(measurement.VolumeRoot) is { } error)
+                            throw new IOException(error);
+                        Written.Enqueue(measurement.VolumeRoot);
+                        return store.RecordVolumeMeasurement(measurement);
+                    }
+                    finally { Interlocked.Decrement(ref _writers); }
                 },
-                selected, outcome => { Outcomes.Enqueue(outcome); Event("done-" + outcome.VolumeRoot[..1]).Set(); });
+                selected, outcome => { Outcomes.Enqueue(outcome); Event("done-" + outcome.VolumeRoot[..1]).Set(); })
+            {
+                // "ready-X": drive X has its reading and waits for its turn. "writing-X": it was given the turn.
+                Trace = (stage, mount) => Event(stage + "-" + mount[..1] + ":reached").Set(),
+            };
         }
 
         private ManualResetEventSlim Event(string name) => _events.GetOrAdd(name, _ => new ManualResetEventSlim());
@@ -939,8 +956,9 @@ public sealed class DashboardTests : IDisposable
         return usb;
     }
 
+    /// <summary>Every file in the folder by name (case-insensitive) with its exact bytes, so any file added, changed or removed shows up.</summary>
     private static Dictionary<string, string> Snapshot(string folder) =>
-        Directory.GetFiles(folder).ToDictionary(Path.GetFileName, path => Convert.ToHexString(File.ReadAllBytes(path)), StringComparer.OrdinalIgnoreCase)!;
+        new DirectoryInfo(folder).GetFiles().ToDictionary(file => file.Name, file => Convert.ToHexString(File.ReadAllBytes(file.FullName)), StringComparer.OrdinalIgnoreCase);
 
     [Fact]
     public void AnAbsentSettingsFileGivesTheDefaultsWithoutAWarning()
@@ -1094,5 +1112,263 @@ public sealed class DashboardTests : IDisposable
         Assert.Equal("C: recorded at 00:00:00 · 40.00 GiB free · 2 of 3 drives saved. Fixture USB was not recorded (unavailable: not connected).",
             FreeSpaceRecorder.Describe(result, "C:\\", Invariant, TimeZoneInfo.Utc));
         Assert.Equal(0, Count(store, "E:\\"));
+    }
+
+    // ---- T03 review finding R8: the latest selection decides who gets the next write ---------------
+
+    /// <summary>Drives that are each their own profile, found at their own letter: E:, F:, G: ...</summary>
+    private static (DriveProfile[] Profiles, Func<string, string?> Find) Drives(params char[] letters) =>
+        (letters.Select(letter => Usb("USB " + letter, letter + ":\\", new string(char.ToLowerInvariant(letter), 4))).ToArray(),
+            id => char.ToUpperInvariant(id[11]) + ":\\");
+
+    private static void AssertEachWrittenOnce(GatedRecording run, SqliteSnapshotRepository store, RecordingResult result, params char[] letters)
+    {
+        Assert.Equal(1, run.MaxConcurrentWrites);                        // writes never overlap
+        Assert.Equal(letters.Length, result.SavedCount);
+        Assert.Equal(letters.Length, run.Written.Count);                 // nobody wrote twice
+        foreach (char letter in letters)
+            Assert.Equal(1, Count(store, letter + ":\\"));
+    }
+
+    /// <summary>
+    /// R8, the review's sequence. E: is on screen and finishes. F: is inside its write. G: becomes ready and
+    /// waits behind F:. Only then is Z: selected, and Z: becomes ready too. When F: finishes, the next write
+    /// must go to Z:, although G: has been waiting longer.
+    /// </summary>
+    [Fact]
+    public async Task ADriveSelectedAfterAnotherWasQueuedStillGetsTheNextWrite()
+    {
+        var store = new SqliteSnapshotRepository(Path.Combine(_root.FullName, "queued.db"));
+        var (profiles, find) = Drives('E', 'F', 'G', 'Z');
+        using var run = new GatedRecording(store, profiles, find, "E:\\", ["write-F", "probe-G", "write-G", "probe-Z", "write-Z"]);
+        run.Start();
+        Assert.True(run.Done("E"));                    // the drive on screen is stored
+        Assert.True(run.Reached("write-F"));           // F: holds the turn
+        Assert.True(run.Reached("probe-G"));
+        Assert.True(run.Reached("probe-Z"));
+        run.Release("probe-G");
+        Assert.True(run.Reached("ready-G"));           // G: waits behind F:
+        run.Recording.Prioritize("Z:\\");              // the user selects Z:
+        run.Release("probe-Z");
+        Assert.True(run.Reached("ready-Z"));           // Z: waits too, after G:
+        run.Release("write-F");
+        Assert.True(run.Reached("write-Z"), "the newly selected drive must get the next write");
+        Assert.False(run.HasReached("writing-G"));     // G: has not been given the turn
+        Assert.Equal(0, Count(store, "G:\\"));
+        run.Release("write-Z");
+        Assert.True(run.Done("Z"));
+        Assert.Equal((1L, 0L), (Count(store, "Z:\\"), Count(store, "G:\\")));
+        var latest = FreeSpaceHistory.Build(store.ListVolumeMeasurements(), "Z:\\").Latest!;
+        Assert.Equal(run.Outcomes.Single(outcome => outcome.VolumeRoot == "Z:\\").Saved!.SampleId, latest.SampleId);
+        Assert.False(run.Running.IsCompleted);         // G: is still to come
+        Assert.True(run.Reached("write-G"));
+        run.Release("write-G");
+        var result = await run.Running.WaitAsync(GateWait);
+        Assert.Equal(["E:\\", "F:\\", "Z:\\", "G:\\"], run.Written);
+        AssertEachWrittenOnce(run, store, result, 'E', 'F', 'G', 'Z');
+    }
+
+    /// <summary>R8: with several drives already waiting, the last of several quick selections decides, then the rest follow in order.</summary>
+    [Fact]
+    public async Task TheLastOfSeveralSelectionsDecidesAmongDrivesAlreadyWaiting()
+    {
+        var store = new SqliteSnapshotRepository(Path.Combine(_root.FullName, "several-queued.db"));
+        var (profiles, find) = Drives('F', 'G', 'H', 'Z');
+        using var run = new GatedRecording(store, profiles, find, null, ["write-F", "probe-G", "probe-H", "probe-Z"]);
+        run.Start();
+        Assert.True(run.Reached("write-F"));           // with nothing selected F: takes the turn and is held in it
+        foreach (string probe in new[] { "probe-G", "probe-H", "probe-Z" })
+            Assert.True(run.Reached(probe));
+        run.Release("probe-G", "probe-H", "probe-Z");
+        foreach (string ready in new[] { "ready-G", "ready-H", "ready-Z" })
+            Assert.True(run.Reached(ready));           // all three wait behind F:
+        foreach (string selection in new[] { "G:\\", "Z:\\", "F:\\", "G:\\", "H:\\" })
+            run.Recording.Prioritize(selection);       // the user ends on H:
+        run.Release("write-F");
+        var result = await run.Running.WaitAsync(GateWait);
+        Assert.Equal(["F:\\", "H:\\", "G:\\", "Z:\\"], run.Written);   // H: first, then the others in drive order
+        AssertEachWrittenOnce(run, store, result, 'F', 'G', 'H', 'Z');
+    }
+
+    /// <summary>R8: going back to a drive that has already finished holds nobody; the waiting drives follow in drive order.</summary>
+    [Fact]
+    public async Task SelectingADriveThatHasAlreadyFinishedHoldsNobody()
+    {
+        var store = new SqliteSnapshotRepository(Path.Combine(_root.FullName, "back.db"));
+        var (profiles, find) = Drives('E', 'F', 'G', 'Z');
+        using var run = new GatedRecording(store, profiles, find, "E:\\", ["write-F", "probe-G", "probe-Z"]);
+        run.Start();
+        Assert.True(run.Done("E"));
+        Assert.True(run.Reached("write-F"));
+        run.Release("probe-G", "probe-Z");
+        Assert.True(run.Reached("ready-G"));
+        Assert.True(run.Reached("ready-Z"));
+        run.Recording.Prioritize("Z:\\");
+        run.Recording.Prioritize("E:\\");              // back to E:, which finished long ago
+        run.Release("write-F");
+        var result = await run.Running.WaitAsync(GateWait);
+        Assert.Equal(["E:\\", "F:\\", "G:\\", "Z:\\"], run.Written);
+        AssertEachWrittenOnce(run, store, result, 'E', 'F', 'G', 'Z');
+    }
+
+    /// <summary>
+    /// R8: the selection moves to a drive that then turns out to be unavailable, or whose lookup fails, or
+    /// that is not there at all, or to nothing. The drive that was waiting writes once that is known, never before.
+    /// </summary>
+    [Theory]
+    [InlineData("cannot be measured")]
+    [InlineData("lookup fails")]
+    [InlineData("not connected")]
+    [InlineData("nothing selected")]
+    public async Task AWaitingDriveFollowsASelectionThatCannotBeRecorded(string why)
+    {
+        var store = new SqliteSnapshotRepository(Path.Combine(_root.FullName, $"queued-{why.Replace(' ', '-')}.db"));
+        var (profiles, find) = Drives('F', 'G', 'Z');
+        string? Find(string id) => !id.Contains("zzzz") ? find(id) : why switch
+        {
+            "lookup fails" => throw new System.ComponentModel.Win32Exception(5),
+            "not connected" => null,
+            _ => "Z:\\",
+        };
+        using var run = new GatedRecording(store, profiles, Find, "F:\\", ["write-F", "probe-G", "resolve-zzzz", "probe-Z"],
+            mount => mount == "Z:\\" && why == "cannot be measured" ? VolumeProbe.NotMeasured("the device is not ready") : VolumeProbe.Measured(40 * GiB, 500 * GiB));
+        run.Start();
+        Assert.True(run.Reached("write-F"));
+        Assert.True(run.Reached("resolve-zzzz"));
+        run.Release("probe-G");
+        Assert.True(run.Reached("ready-G"));           // G: waits behind F:
+        run.Recording.Prioritize(why == "nothing selected" ? null : "Z:\\");
+        run.Release("write-F");
+        Assert.True(run.Done("F"));
+        if (why == "nothing selected")
+            Assert.True(run.Done("G"));                // nothing is on screen, so G: need not wait for Z:
+        else
+            Assert.False(run.HasReached("writing-G")); // Z: could still be the drive on screen
+        run.Release("resolve-zzzz", "probe-Z");
+        var result = await run.Running.WaitAsync(GateWait);
+        Assert.Equal((1L, 1L), (Count(store, "F:\\"), Count(store, "G:\\")));
+        Assert.Equal(1, run.MaxConcurrentWrites);
+        Assert.Equal(3, result.Attempted);
+        Assert.Equal(why == "nothing selected" ? 3 : 2, result.SavedCount);
+        if (why != "nothing selected")
+        {
+            Assert.Equal(0, Count(store, "Z:\\"));
+            var order = run.Outcomes.ToList();
+            Assert.True(order.FindIndex(outcome => outcome.Status == DriveRecordStatus.Unavailable) < order.FindIndex(outcome => outcome.VolumeRoot == "G:\\"),
+                "G: wrote before the selected drive's outcome was known");
+        }
+    }
+
+    /// <summary>R8: when the drive holding the turn fails its write, the turn still passes to the selected drive, then to the rest.</summary>
+    [Fact]
+    public async Task AFailedWriteStillPassesTheTurnToTheSelectedDrive()
+    {
+        var store = new SqliteSnapshotRepository(Path.Combine(_root.FullName, "writer-fails.db"));
+        var (profiles, find) = Drives('F', 'G', 'Z');
+        using var run = new GatedRecording(store, profiles, find, null, ["write-F", "probe-G", "probe-Z"],
+            writeError: mount => mount == "F:\\" ? "database is locked" : null);
+        run.Start();
+        Assert.True(run.Reached("write-F"));
+        run.Release("probe-G", "probe-Z");
+        Assert.True(run.Reached("ready-G"));
+        Assert.True(run.Reached("ready-Z"));
+        run.Recording.Prioritize("Z:\\");
+        run.Release("write-F");
+        var result = await run.Running.WaitAsync(GateWait);
+        Assert.Equal(["Z:\\", "G:\\"], run.Written);
+        Assert.Equal((3, 2), (result.Attempted, result.SavedCount));
+        Assert.Equal(DriveRecordStatus.Failed, result.For("F:\\")!.Status);
+        Assert.Equal((0L, 1L, 1L), (Count(store, "F:\\"), Count(store, "G:\\"), Count(store, "Z:\\")));
+        Assert.Equal(1, run.MaxConcurrentWrites);
+    }
+
+    /// <summary>R8: two profiles at the newly selected mount still give one write, and it is the next one.</summary>
+    [Fact]
+    public async Task DuplicateProfilesAtTheNewlySelectedMountGetTheNextWriteOnce()
+    {
+        var store = new SqliteSnapshotRepository(Path.Combine(_root.FullName, "queued-twin.db"));
+        var (profiles, find) = Drives('F', 'G', 'Z');
+        var twin = Usb("USB twin", "Q:\\", "tttt");
+        using var run = new GatedRecording(store, [.. profiles, twin], id => id.Contains("tttt") ? "z:\\" : find(id), null, ["write-F", "probe-G", "probe-Z"]);
+        run.Start();
+        Assert.True(run.Reached("write-F"));
+        run.Release("probe-G");
+        Assert.True(run.Reached("ready-G"));
+        run.Recording.Prioritize("z:");                // spelled differently from the stored root
+        run.Release("probe-Z");
+        Assert.True(run.Reached("ready-Z"));
+        run.Release("write-F");
+        var result = await run.Running.WaitAsync(GateWait);
+        Assert.Equal(["F:\\", "Z:\\", "G:\\"], run.Written);
+        Assert.Equal((3, 3), (result.Attempted, result.SavedCount));
+        Assert.Equal(1, CountAnyCase(store, "Z:\\"));
+        Assert.Single(run.Probed, mount => mount == "Z:\\");
+        Assert.DoesNotContain("Q:\\", run.Probed);
+        Assert.Equal(1, run.MaxConcurrentWrites);
+    }
+
+    /// <summary>
+    /// R8: no deadlock, starvation or lost wake-up. Many requests, each with eight drives, random slow, failing
+    /// and missing drives and a second thread changing the selection the whole time. Every request must finish,
+    /// write each recordable drive exactly once and never let two writes overlap.
+    /// </summary>
+    [Fact]
+    public async Task EveryDriveIsWrittenOnceHoweverTheSelectionMoves()
+    {
+        var store = new SqliteSnapshotRepository(Path.Combine(_root.FullName, "storm.db"));
+        char[] letters = ['E', 'F', 'G', 'H', 'I', 'J', 'K', 'L'];
+        string[] selections = [.. letters.Select(letter => letter + ":\\"), "Z:\\"];
+        var (profiles, find) = Drives(letters);
+        var random = new Random(20261221);
+        long expected = 0;
+        for (int round = 0; round < 150; round++)
+        {
+            char missing = letters[random.Next(letters.Length)];
+            char failing = letters[random.Next(letters.Length)];
+            int seed = random.Next();
+            int writers = 0, overlap = 0;
+            var written = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var recording = new FreeSpaceRecording(
+                RecordingCandidates.FromProfiles(profiles, id => { var mount = find(id)!; Thread.SpinWait(seed % 2000); return mount[0] == missing ? null : mount; }),
+                mount => { if (mount[0] % 3 == seed % 3) Thread.Yield(); return VolumeProbe.Measured(40 * GiB, 500 * GiB); },
+                () => Base.AddDays(100).AddSeconds(round),
+                measurement =>
+                {
+                    if (Interlocked.Increment(ref writers) > 1) Interlocked.Exchange(ref overlap, 1);
+                    try
+                    {
+                        if (measurement.VolumeRoot[0] == failing) throw new IOException("disk I/O error");
+                        written.Enqueue(measurement.VolumeRoot);
+                        return store.RecordVolumeMeasurement(measurement);
+                    }
+                    finally { Interlocked.Decrement(ref writers); }
+                },
+                selections[random.Next(selections.Length)]);
+            using var stop = new CancellationTokenSource();
+            var chooser = Task.Run(() =>
+            {
+                var choose = new Random(seed);
+                while (!stop.IsCancellationRequested)
+                {
+                    recording.Prioritize(choose.Next(10) == 0 ? null : selections[choose.Next(selections.Length)]);
+                    Thread.Yield(); // thousands of changes per request, without monopolising the lock on a busy machine
+                }
+            });
+            RecordingResult result;
+            try { result = await recording.RunAsync().WaitAsync(TimeSpan.FromSeconds(60)); } // a deadlock or lost wake-up fails here
+            finally
+            {
+                stop.Cancel();
+                await chooser;
+            }
+            int recordable = letters.Count(letter => letter != missing && letter != failing);
+            Assert.Equal(0, overlap);
+            Assert.Equal(letters.Length, result.Attempted);
+            Assert.Equal(recordable, result.SavedCount);
+            Assert.Equal(recordable, written.Count);
+            Assert.Equal(recordable, written.Distinct().Count());
+            expected += recordable;
+        }
+        Assert.Equal(expected, letters.Sum(letter => Count(store, letter + ":\\")));
     }
 }

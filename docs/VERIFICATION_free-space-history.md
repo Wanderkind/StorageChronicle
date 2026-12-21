@@ -521,3 +521,141 @@ Problems met on the way, none in the product:
 - **Drive cards.** A lookup that throws while the cards are built still replaces all cards with a visible "Drives unavailable" message. That is not silent, and it was not changed here.
 - **Unreadable settings** were reproduced with an exclusive file lock and with a folder in place of the file. Access-control failures were not reproduced.
 - **Scaling and accessibility.** Only 100% scaling; no high contrast or real screen reader.
+
+## T03 follow-up 3 — review findings R7–R8
+
+| Item | Value |
+|---|---|
+| Starting commit | `5a4fc0c` on `main` (third review of implementation `6ef1426`, tracker `62ca85f`) |
+| Tested commit | The T03 implementation commit that adds this section (SHA on the T03 row of `DEVELOPMENT_TASKS.md`). The checks ran on a working tree identical to it. |
+| Environment | Windows 11, .NET SDK 10.0.403, Windows PowerShell 5.1, 100% display scaling |
+| Baseline at `5a4fc0c` | Dashboard .NET tests 50, full solution 383, Dashboard UI 448, layout 42, Snapshot manager UI 74, enrolled-drive UI 8 |
+
+The third review confirmed R1–R6 and found two more defects. Both are fixed here. Where this section and the sections above differ, this section describes the current behaviour.
+
+**A correction to the previous section.** It reported a Release build with warnings as errors as clean. That build was incremental: it did not recompile the test project after the last test edit, so it never saw the warning that a fresh compilation turns into an error. Every build reported in this section used `--no-incremental`.
+
+### Resolution matrix
+
+| Finding | Root cause in `6ef1426` | Fix | Evidence |
+|---|---|---|---|
+| R7 fresh Release build fails | `Snapshot(string folder)` in `DashboardTests.cs` passed `Path.GetFileName` straight to `ToDictionary`. Its return type is `string?`, so the inferred key type was nullable and the compiler reported CS8714; the trailing `!` applied to the dictionary, not to its key type. | The key comes from `FileInfo.Name`, which is never null. Same inventory, comparer and byte comparison. Nullable analysis and warnings as errors unchanged. | Fresh strict build: exit 1 with CS8714 before, exit 0 with 0 warnings after |
+| R8 queued writers ignore a later selection | Eligibility was checked under the monitor, but the write slot was a `SemaphoreSlim` taken afterwards. Once a drive passed the check it sat in the semaphore's queue, and a later selection change could not take that place away. | The semaphore is gone. A single write turn is granted under the same lock that holds the selection, at the moment it becomes free, from the state at that moment. | 10 new state tests; WPF case with three scenarios; before/after probe 3/3 G: vs 3/3 Z: |
+
+### R7 — fresh compilation
+
+Commands, run separately on SDK 10.0.403:
+
+```
+dotnet restore StorageChronicle.slnx
+dotnet build StorageChronicle.slnx -c Release --no-restore -warnaserror --no-incremental
+```
+
+| Code | Result | Exit code |
+|---|---|---|
+| `5a4fc0c` (`6ef1426` sources) | `DashboardTests.cs(943,9): error CS8714` — `string?` cannot be the `TKey` of `ToDictionary` | 1 |
+| Fixed | 0 warnings, 0 errors | 0 |
+
+The fixed `Snapshot` still lists every file of the folder with `DirectoryInfo.GetFiles`, keys them by name with `StringComparer.OrdinalIgnoreCase` and compares their exact bytes, so a file that is added, changed or removed still fails the tests that use it. No other `ToDictionary` over `Path.GetFileName` exists in the solution, and the fresh build reports no other nullable warning.
+
+### R8 — the latest selection decides the next write
+
+**Before (`6ef1426`, sandbox, four drives E:, F:, G:, Z: with one stored reading each, E: selected).** `write-F`, `probe-G`, `write-G`, `probe-Z` and `write-Z` held. After E: was stored and F: was inside its write, `probe-G` was released, Z: was selected, `probe-Z` was released, and then `write-F` was released. The reviewed build cannot report when a drive starts waiting, so this probe allowed 1.5 s after each release for that.
+
+```
+reviewed build, run 1-3: next write after F: went to G: | rows F:=2 G:=1 Z:=1 | selected Z:\ | chart drive=Z:\;markers=1;latest=m:4
+fixed build,    run 1-3: next write after F: went to Z: | rows F:=2 G:=1 Z:=1 | selected Z:\ | chart drive=Z:\;markers=1;latest=m:4
+```
+
+(The rows are counted while the next writer is held at its own write gate, so no new G: or Z: row exists yet in either build.)
+
+At state level, the new tests were first run against the reviewed write path with only tracing added. In five runs, 3, 3, 4, 3 and 3 of the 10 new test cases failed; the review's four-drive sequence failed in 3 of 5 runs and "the last of several selections decides" in 5 of 5. All 10 pass on the fix.
+
+**Change (`StorageChronicle.Core/FreeSpaceHistory.cs`, `FreeSpaceRecording`).**
+
+- The `SemaphoreSlim` write gate is replaced by one write turn, `_writing`, guarded by the same lock (`_turns`) as the selection, the verified mounts and each drive's progress.
+- A drive that has its reading marks itself waiting and, under that lock, waits until `MayWrite` says the turn is free and it is the one to take it. It takes the turn in the same step. There is no queue position to hold on to.
+- `MayWrite`, evaluated afresh on every wake-up:
+  1. If a drive holds the turn, nobody else gets it. A write that has begun always finishes.
+  2. If the drive on screen (verified mount equal to the current selection) has no outcome yet, only it may take the turn, and as soon as it is waiting.
+  3. If something is selected but no verified mount matches it yet and a lookup is still out, nobody takes the turn: that lookup may yet be the drive on screen.
+  4. Otherwise, the waiting drive earliest in drive order takes it.
+- The turn is given back in a `finally`, whatever the write did, and every waiting drive is woken.
+- Every state change that can alter the answer (a drive starts waiting, a lookup answers, a drive finishes, the turn is returned, the selection changes) happens under the lock and wakes all waiters with `Monitor.PulseAll`, so no wake-up is lost and nobody acts on a stale selection.
+- No drive holds the turn while waiting for another drive. A drive waiting for its turn holds nothing.
+- Unchanged: identity verification, case-insensitive deduplication, one attempt and one row per distinct connected drive, outcome reporting before anyone else is let through, one final announcement per request, and Record re-enabled in a `finally`.
+- New diagnostic `Trace` hook ("ready", "writing", "written"), reported in the order the steps take effect. The installed app does not set it. In the sandbox the fixture writes it to `dashboard-fixture.log`, which is how the WPF case observes that a drive is queued instead of guessing.
+
+**Invariants and why they hold.**
+
+| Invariant | Why it holds |
+|---|---|
+| SQLite writes are serialised | `_writing` is set and cleared only under the lock, and `MayWrite` refuses while it is set. Every state test counts overlapping writes; the maximum is 1 everywhere. |
+| The latest selection decides the next write | The decision is taken when the turn is granted, from `_selected` as it is then, under the same lock that `Prioritize` takes. |
+| An in-flight write finishes | Rule 1. |
+| No stale priority | Nothing is decided ahead of time; a waiting drive re-evaluates on every wake-up. |
+| A selected drive that fails, is unavailable or absent does not block the rest | It gets an outcome (rule 2 ends), or its lookup answers with nothing (rule 3 ends), or nothing ever matches and every lookup has answered (rule 3 ends). |
+| No starvation | The waiting set shrinks by one each time the turn is returned; with no preferred drive pending, rule 4 always names a waiting drive. |
+| No deadlock | The lock is never held during a probe, lookup or write, and no drive waits while holding the turn. |
+
+### New regression tests
+
+.NET, in `DashboardTests.cs` (10 new test cases, 60 Dashboard tests in total). Each holds and releases lookups, probes and writes through events with bounded waits, observes "ready" (queued) and "writing" (given the turn) through the trace, counts overlapping writes, and releases every hold on disposal:
+
+| Required coverage | Test |
+|---|---|
+| The review's four-drive sequence; a selection after another drive queued | `ADriveSelectedAfterAnotherWasQueuedStillGetsTheNextWrite` |
+| Several already-queued drives; rapid consecutive selections | `TheLastOfSeveralSelectionsDecidesAmongDrivesAlreadyWaiting` |
+| Back to a previously selected drive that has already finished | `SelectingADriveThatHasAlreadyFinishedHoldsNobody` |
+| To a drive that cannot be measured, whose lookup throws, that is not connected; to nothing | `AWaitingDriveFollowsASelectionThatCannotBeRecorded` (4 cases) |
+| The drive holding the turn fails its write | `AFailedWriteStillPassesTheTurnToTheSelectedDrive` |
+| Two profiles at the newly selected mount, spelled differently | `DuplicateProfilesAtTheNewlySelectedMountGetTheNextWriteOnce` |
+| Every remaining drive completes; no deadlock, starvation, overlap or duplicate | `EveryDriveIsWrittenOnceHoweverTheSelectionMoves`: 150 requests of eight drives with random missing and failing drives and a second thread changing the selection continuously |
+
+WPF, `Invoke-QueuedWritersFollowLatestSelection` in `scripts/tests/DashboardHistoryDriveCases.ps1`, run by `Test-DashboardUi.ps1` (33 checks). It waits for "ready G:\" and "ready Z:\" in the fixture log before releasing F:, so the queue state is established, not assumed. Three scenarios in one window:
+
+1. The review's sequence (above). Before G: is released it checks: F: has committed; the next "writing" entry is Z:; Z: has exactly one new row; Z:'s count, latest label, first table row and rendered marker equal that row; the Z: selection is kept; G: has no new row; the request is still running; a repeated activation is refused. After release: one new row per drive, no duplicate, `4 of 4 drives saved`, one announcement, Record enabled.
+2. The selection moves to Z:, which then cannot be measured. G:, already waiting, is not given the turn until Z:'s outcome is known; then everything finishes with `3 of 4 drives saved` and the Z: failure named.
+3. The selection moves to Q:, which has history but is not recorded. Nobody waits for it: `4 of 4 drives saved … Q: was not part of this recording.`
+
+**After (each of the three full Dashboard UI runs printed the same evidence line while G: was held):**
+
+```
+chart view=5;drive=Z:\;markers=2;latest=m:8      newest stored Z: row m:8      rows E:=2 F:=2 G:=1 Z:=2
+turns: E: F: Z: G:
+feedback state=Recording;attempt=1;finished=3;saved=3;shown=m:6,m:7,m:8;unshown=;seq=0
+```
+
+The rendered last Z: marker is `m:8`, the row SQLite holds for Z:'s new reading. G: still has only its seeded row, the request is still running and nothing has been announced. The write turn went E:, F:, Z:, G:.
+
+### Test results
+
+| Check | Result | Exit code |
+|---|---|---|
+| `dotnet --version` | 10.0.403 | 0 |
+| `dotnet restore StorageChronicle.slnx` | All projects up to date; NuGet auditing enabled | 0 |
+| `dotnet build StorageChronicle.slnx -c Release --no-restore -warnaserror --no-incremental` | 0 warnings, 0 errors | 0 |
+| `dotnet test … --filter FullyQualifiedName~Dashboard` | One test assembly discovered; 60 of 60 passed, 0 skipped (50 existing, 10 new) | 0 |
+| `dotnet test StorageChronicle.slnx -c Release --no-build` | One test assembly discovered; 393 of 393 passed, 0 skipped (383 before, 10 new) | 0 |
+| `git diff --check`, `git diff --cached --check` | Clean | 0 |
+| `scripts/tests/Test-DashboardUi.ps1`, three full runs | 481 of 481 each (448 existing, 33 new) | 0 |
+| R5, R6 and R8 WPF cases alone, five repeats | 125 of 125 each (92 + 33) | 0 |
+| R8 before/after probe, three runs per build | Reviewed build: next write to G: 3 of 3. Fixed build: to Z: 3 of 3 | 0 |
+| R8 state tests on the reviewed write path, five runs | 3, 3, 4, 3 and 3 of 10 failed | 1 |
+| `scripts/tests/Test-JanitorLayout.ps1` | 42 of 42 measurements | 0 |
+| `scripts/tests/Test-SnapshotManagerUi.ps1` | 74 of 74 | 0 |
+| `scripts/tests/Test-EnrolledDriveUi.ps1` | 8 of 8 | 0 |
+
+The new WPF case ran in every full Dashboard run: each log contains its checks and its evidence line. The R1–R6 cases, the 26 → 27 → 28 case with markers `m:26` → `m:31` → `m:33`, and the focus check with its foreground diagnostics are unchanged and passed in every run. No existing assertion was weakened or removed, and nothing is skipped. The scheduling, lifecycle and end-to-end engine harnesses were not rerun: this work changes no engine or scheduling code.
+
+### Disturbances while verifying
+
+During part of this work the computer was heavily used by other programs: CPU at 100% for minutes at a time from unrelated builds and test runs, and an automation tool that sends real mouse and keyboard input was active. Three runs of the new WPF case at that time gave one pass, one run in which the drive selection changed from Z: to Q: in the middle of a request (8 failed checks, all consequences of that selection change), and one run in which the sandboxed app window never appeared (harness timeout). The Dashboard-filtered .NET run took 3 min 51 s instead of about 45 s. None of these reproduced once the load had gone; the results above were all taken afterwards. The selection change could not have come from the app: Q: is selected only by the case's own third scenario, which had not started. It is consistent with stray input reaching the combo box, and it is the same kind of foreground interference that explains the earlier one-off focus failure.
+
+### Limits and remaining risks
+
+- **Real volumes.** Lookups, probes, letters and write failures are scripted. No physical drive was unplugged, remounted or hung.
+- **A selected drive that hangs.** Other drives wait for the on-screen drive's outcome unless the selection changes, as before. A probe or write that never returns keeps the request open and Record disabled.
+- **Order among the remaining drives** is drive order, not arrival order. That is deliberate (deterministic and starvation-free) and is visible only in which of two non-selected drives writes first.
+- **Trace hook.** It runs under the recording's lock. The sandbox fixture writes to a file there; the installed app sets no trace.
+- **Scaling and accessibility.** Only 100% scaling; no high contrast or real screen reader.

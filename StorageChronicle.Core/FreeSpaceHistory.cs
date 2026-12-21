@@ -132,14 +132,23 @@ public static class RecordingCandidates
 
 /// <summary>
 /// One recording request: each distinct connected drive is probed and stored once. Drives are worked on
-/// independently, so a slow lookup, probe or write on one drive never delays the drive on screen, and every
-/// drive reports its outcome as soon as it has one. Writes go through one gate, so the request never
-/// contends with itself for the database.
+/// independently, so a slow lookup or probe on one drive never delays the drive on screen, and every
+/// drive reports its outcome as soon as it has one.
 /// <para>
-/// The drive on screen writes first. Which drive that is, is decided only by verified mounts: a drive is
-/// "on screen" when the mount its lookup returned equals the current selection. Another drive may write
-/// once the on-screen drive has an outcome (whatever it is), or once every lookup has answered and none
-/// of them is the selected drive. The selection can change at any time; every waiting drive then looks again.
+/// Writes are serialised by one write turn, so the request never contends with itself for the database.
+/// A drive that has its reading waits until it is given the turn, writes, and gives the turn back. The
+/// turn is given under one lock, at the moment it becomes free, from the state as it is then: no drive
+/// holds a place in a queue, so nothing decided earlier can outlive a change of selection, and no drive
+/// holds the turn while it waits for another drive.
+/// </para>
+/// <para>
+/// Who gets a free turn (<see cref="MayWrite"/>): the drive on screen, if it is waiting. Which drive that
+/// is, is decided only by verified mounts: a drive is "on screen" when the mount its lookup returned
+/// equals the current selection. While the on-screen drive has no outcome yet, no other drive is given
+/// the turn. Once it has an outcome (whatever it is), or once every lookup has answered and none of them
+/// is the selected drive, or when nothing is selected, the waiting drives are given the turn in drive
+/// order. A write that has begun always finishes. The selection can change at any time; every waiting
+/// drive then looks again.
 /// </para>
 /// </summary>
 public sealed class FreeSpaceRecording
@@ -150,6 +159,7 @@ public sealed class FreeSpaceRecording
         public int Order = order;     // a duplicate profile listed earlier lends this drive its place in the report
         public string? Mount;         // the verified mount; null until resolved, and for a drive that was not found or is a duplicate
         public bool Resolved;         // the lookup has answered, one way or the other
+        public bool Waiting;          // it has its reading and waits to be given the write turn
         public bool Finished;         // the drive has its outcome
         public bool Duplicate;
         public DriveRecordOutcome? Outcome;
@@ -161,9 +171,17 @@ public sealed class FreeSpaceRecording
     private readonly Func<VolumeMeasurement, VolumeMeasurement> _save;
     private readonly Action<DriveRecordOutcome>? _onOutcome;
     private readonly Dictionary<string, Unit> _claimed = new(StringComparer.OrdinalIgnoreCase);
-    private readonly SemaphoreSlim _writeGate = new(1, 1);
-    private readonly object _turns = new(); // guards the fields of every Unit, _claimed and _selected
+    private readonly object _turns = new(); // guards the fields of every Unit, _claimed, _selected and _writing
     private string? _selected;
+    private Unit? _writing;                 // the drive that holds the write turn; null when the turn is free
+
+    /// <summary>
+    /// Diagnostics for tests and the sandbox: called with a stage and a verified mount. "ready": the drive has
+    /// its reading and now waits for its turn to write. "writing": it has been given the turn. "written": it
+    /// has given the turn back. "ready" and "writing" are reported in the order in which they take effect.
+    /// The callback must not call back into this object.
+    /// </summary>
+    public Action<string, string>? Trace { get; init; }
 
     /// <param name="priorityMount">The drive whose history is on screen; its reading is stored before any other drive may write.</param>
     /// <param name="onOutcome">Called once per drive, from a worker thread, as soon as that drive has an outcome.</param>
@@ -243,15 +261,19 @@ public sealed class FreeSpaceRecording
         }
     }
 
-    // Call with _turns held. True when this drive may take the write gate now.
+    // Call with _turns held. True when the write turn is free and this waiting drive is the one to get it,
+    // judged from the selection and the verified mounts as they are now.
     private bool MayWrite(Unit unit)
     {
-        if (_selected is null || Matches(unit.Mount, _selected))
-            return true;
-        var onScreen = _units.FirstOrDefault(other => Matches(other.Mount, _selected));
-        return onScreen is not null
-            ? onScreen.Finished                          // the drive on screen has its outcome, whatever it is
-            : _units.All(other => other.Resolved);       // no lookup is left that could still turn out to be it
+        if (_writing is not null)
+            return false;                                // a write that has begun always finishes first
+        var onScreen = _selected is null ? null : _units.FirstOrDefault(other => Matches(other.Mount, _selected));
+        if (onScreen is { Finished: false })
+            return ReferenceEquals(onScreen, unit);      // only the drive on screen, as soon as it is waiting
+        if (_selected is not null && onScreen is null && !_units.All(other => other.Resolved))
+            return false;                                // a lookup still out could turn out to be the drive on screen
+        // Nothing on screen is still to come: the waiting drives take the turn in drive order.
+        return ReferenceEquals(unit, _units.Where(other => other.Waiting).MinBy(other => other.Order));
     }
 
     private DriveRecordOutcome? Work(Unit unit, bool concurrent)
@@ -293,15 +315,18 @@ public sealed class FreeSpaceRecording
             return new(mount, DriveRecordStatus.Unavailable, null, reading.Unavailable ?? "free space was not reported"); // unavailable is not zero
         var measured = new VolumeMeasurement(mount, _clock(), reading.FreeBytes, reading.CapacityBytes, FreeSpaceRecorder.Source);
 
-        if (concurrent)
+        // Wait for the write turn and take it in one step, so the decision is always made from the latest state.
+        lock (_turns)
         {
-            lock (_turns)
-            {
-                while (!MayWrite(unit))
-                    Monitor.Wait(_turns);
-            }
+            unit.Waiting = true;
+            Trace?.Invoke("ready", mount);
+            Monitor.PulseAll(_turns);                    // a drive earlier in drive order may now be the one to go
+            while (concurrent ? !MayWrite(unit) : _writing is not null)
+                Monitor.Wait(_turns);
+            unit.Waiting = false;
+            _writing = unit;
+            Trace?.Invoke("writing", mount);
         }
-        _writeGate.Wait();
         try
         {
             return new(mount, DriveRecordStatus.Saved, _save(measured), null);
@@ -310,7 +335,16 @@ public sealed class FreeSpaceRecording
         {
             return new(mount, DriveRecordStatus.Failed, null, ex.Message);
         }
-        finally { _writeGate.Release(); }
+        finally
+        {
+            // Give the turn back whatever the write did, and let every waiting drive look again.
+            lock (_turns)
+            {
+                _writing = null;
+                Monitor.PulseAll(_turns);
+            }
+            Trace?.Invoke("written", mount);
+        }
     }
 }
 

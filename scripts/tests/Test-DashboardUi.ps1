@@ -427,7 +427,9 @@ try {
             { Invoke-SelectedDriveShownBeforeSlowDrive }, { Invoke-RetryDisplayKeepsAttemptIdentity },
             { Invoke-UnavailableEnrolledDrivesAreNamed }, { Invoke-StaleSlowAndFailedReloadTogether },
             # T03 review findings R5-R6.
-            { Invoke-ReassignedDriveLettersKeepPriority }, { Invoke-DriveSettingsFailuresAreVisible })) {
+            { Invoke-ReassignedDriveLettersKeepPriority }, { Invoke-DriveSettingsFailuresAreVisible },
+            # T03 review finding R8.
+            { Invoke-QueuedWritersFollowLatestSelection })) {
         try { & $case }
         catch {
             $failures++

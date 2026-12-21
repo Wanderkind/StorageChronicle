@@ -19,7 +19,9 @@ namespace StorageChronicle.App;
 /// </para>
 /// <para>
 /// Every scripted lookup, probe and write is appended to dashboard-fixture.log in the sandbox root,
-/// so a test can show that a drive was never touched.
+/// so a test can show that a drive was never touched. The log also records when a drive starts
+/// waiting for the write turn ("ready"), is given it ("writing") and gives it back ("written"),
+/// in the order in which that happens, so a test can wait for a drive to be queued instead of guessing.
 /// </para>
 /// <para>
 /// Gates make ordering observable instead of timed. While dashboard-gates\NAME.hold exists, the
@@ -54,6 +56,9 @@ internal sealed class DashboardFixture
 
     /// <summary>True when the drives come from the sandbox's drives.json through the installed app's loader.</summary>
     public bool UsesDriveSettings => _document.UseDriveSettings;
+
+    /// <summary>Records a stage of the write turn for one drive; see <see cref="FreeSpaceRecording.Trace"/>.</summary>
+    public void Trace(string stage, string mount) => Log(stage + " " + mount);
 
     private void Log(string line)
     {

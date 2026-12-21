@@ -518,7 +518,8 @@ public partial class DashboardControl : UserControl
             }
             // Outcomes arrive from worker threads in the order they finish, ahead of the completion below.
             active.Work = new FreeSpaceRecording(plan.Candidates, plan.Probe, plan.Clock, plan.Save, SeriesChoice.SelectedItem as string,
-                outcome => Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() => DriveFinished(active, outcome))));
+                outcome => Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() => DriveFinished(active, outcome))))
+            { Trace = plan.Trace };
             if (plan.Step is { WriteDelayMs: > 0 } slow)
                 await Task.Delay(slow.WriteDelayMs);
             result = await active.Work.RunAsync();
@@ -570,7 +571,7 @@ public partial class DashboardControl : UserControl
     }
 
     private sealed record RecordingPlan(IReadOnlyList<RecordingCandidate> Candidates, Func<string, VolumeProbe> Probe, Func<DateTimeOffset> Clock,
-        Func<VolumeMeasurement, VolumeMeasurement> Save, RecordingStep? Step, DriveProfileLoad? Settings);
+        Func<VolumeMeasurement, VolumeMeasurement> Save, RecordingStep? Step, DriveProfileLoad? Settings, Action<string, string>? Trace = null);
 
     /// <summary>
     /// What to record and how. The enrolled drives come from the settings file through the same loader as
@@ -599,7 +600,7 @@ public partial class DashboardControl : UserControl
             {
                 step.BeforeWrite(measurement.VolumeRoot);
                 return step.WriteError(measurement.VolumeRoot) is { } error ? throw new IOException(error) : store.RecordVolumeMeasurement(measurement);
-            }, step, settings);
+            }, step, settings, fixture!.Trace);
         }
         return new(candidates, mount =>
         {

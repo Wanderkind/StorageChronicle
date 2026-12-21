@@ -1,7 +1,8 @@
 #Requires -Version 5.1
 <#
-T03 review findings R5-R6: recording priority after Windows reassigns drive letters, and enrolled
-drive settings that cannot be loaded. Dot-sourced by Test-DashboardUi.ps1 after
+T03 review findings R5-R6 and R8: recording priority after Windows reassigns drive letters, enrolled
+drive settings that cannot be loaded, and drives already waiting to write when the selection changes.
+Dot-sourced by Test-DashboardUi.ps1 after
 DashboardHistoryCases.ps1 and DashboardHistoryReviewCases.ps1, whose helpers it uses.
 
 Every case runs in its own New-JanitorSandbox sandbox with a temporary database. Drive lookups,
@@ -370,6 +371,149 @@ function Invoke-DriveSettingsFailuresAreVisible {
             [int](Read-SqliteFixture $database 'SELECT count(*) FROM volume_measurements WHERE free_bytes <= 2')[0] -eq 0 -and (Rows $driveC) -eq 8 -and (Rows $driveE) -eq 2) "C=$(Rows $driveC) E=$(Rows $driveE)"
     } finally {
         if ($lock) { $lock.Dispose() }
+        Stop-HistoryApp $app
+        if ([IO.Directory]::Exists($sandbox)) { Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# R8. Drives already waiting for the write turn follow a later change of selection. The fixture log
+# records "ready X:\" when a drive starts waiting and "writing X:\" when it is given the turn, in the
+# order in which that happens, so the case waits for a drive to be queued instead of assuming it.
+function Get-HistoryLogCount([string]$Sandbox, [string]$Line) { @(Get-HistoryFixtureLog $Sandbox | Where-Object { $_ -eq $Line }).Count }
+
+function Wait-HistoryLog([string]$Sandbox, [string]$Line, [int]$Count, [int]$Seconds = 30) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    while ((Get-HistoryLogCount $Sandbox $Line) -lt $Count) {
+        if ([DateTime]::UtcNow -gt $deadline) { throw "The fixture log never showed '$Line' $Count time(s)." }
+        Start-Sleep -Milliseconds 25
+    }
+}
+
+function Invoke-QueuedWritersFollowLatestSelection {
+    $driveE = 'E:\'; $driveF = 'F:\'; $driveG = 'G:\'; $driveZ = 'Z:\'; $driveQ = 'Q:\'
+    $sandbox = & (Join-Path $PSScriptRoot 'New-JanitorSandbox.ps1')
+    $database = Join-Path $sandbox 'snapshots.db'
+    $app = $null
+    try {
+        $app = Start-HistoryApp $sandbox
+        Stop-HistoryApp $app
+        $t = [DateTimeOffset]::new(2026, 11, 26, 10, 0, 0, [TimeSpan]::Zero)
+        $cap = 64 * $HistoryGiB
+        # One stored reading per drive. Q: has history but is not among the drives that are recorded.
+        Invoke-SqliteFixture $database @(
+            (New-HistorySeed $driveE $t.AddDays(-1) (40 * $HistoryGiB) $cap), (New-HistorySeed $driveF $t.AddDays(-1) (41 * $HistoryGiB) $cap),
+            (New-HistorySeed $driveG $t.AddDays(-1) (42 * $HistoryGiB) $cap), (New-HistorySeed $driveZ $t.AddDays(-1) (43 * $HistoryGiB) $cap),
+            (New-HistorySeed $driveQ $t.AddDays(-1) (44 * $HistoryGiB) $cap))
+        function Step([int]$Index, [hashtable]$LastDrive) {
+            $reading = if ($LastDrive) { $LastDrive } else { @{ free = (53 + $Index) * $HistoryGiB; capacity = $cap } }
+            New-HistoryStep $t.AddHours($Index) @{ 'E:\' = @{ free = (50 + $Index) * $HistoryGiB; capacity = $cap }; 'F:\' = @{ free = (51 + $Index) * $HistoryGiB; capacity = $cap }
+                'G:\' = @{ free = (52 + $Index) * $HistoryGiB; capacity = $cap }; 'Z:\' = $reading }
+        }
+        $steps = @((Step 0), (Step 1 @{ unavailable = 'the device is not ready' }), (Step 2))
+        Write-HistoryFixture $sandbox @($driveE, $driveF, $driveG, $driveZ) $steps
+        $app = Start-HistoryApp $sandbox
+        $window = $app.Window
+        Open-HistoryReadings $window
+        $record = FindId $window 'RecordButton'
+        $invoke = $record.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
+        function Rows([string]$Drive) { Get-HistoryRows $database $Drive }
+        function Feedback([string]$Key) { (Get-HistoryStatus $window 'RecordFeedbackText')[$Key] }
+        function Turns([string]$Stage, [string]$Drive) { Get-HistoryLogCount $sandbox "$Stage $Drive" }
+        function Start-Recording([string[]]$Gates) {
+            foreach ($gate in $Gates) { Set-HistoryGate $sandbox $gate }
+            $state = [pscustomobject]@{ Seq = [int](Feedback 'seq'); E = (Rows $driveE); F = (Rows $driveF); G = (Rows $driveG); Z = (Rows $driveZ)
+                ReadyG = (Turns 'ready' $driveG); ReadyZ = (Turns 'ready' $driveZ); WritingG = (Turns 'writing' $driveG); WritingZ = (Turns 'writing' $driveZ) }
+            $invoke.Invoke()
+            return $state
+        }
+        # E: is on screen: it is stored and shown, then F: takes the turn and is held inside its write.
+        function Wait-FirstDriveThenHeldWriter($State) {
+            Wait-History { (Rows $driveE) -eq $State.E + 1 -and (Feedback 'shown') -eq "m:$(Get-HistoryMaxRow $database $driveE)" } 'the committed E: reading to be shown'
+            Wait-HistoryGate $sandbox 'write-F'
+        }
+
+        # 1. The review's sequence. G: is queued behind F: before Z: is selected; Z: must still get the next write.
+        Select-HistoryDrive $window $driveE
+        $run = Start-Recording @('write-F', 'probe-G', 'write-G', 'probe-Z', 'write-Z')
+        Wait-FirstDriveThenHeldWriter $run
+        $null = Test-HistoryView $window 'R8: E: shown first' $driveE 2 $t (50 * $HistoryGiB) $database
+        Wait-HistoryGate $sandbox 'probe-G'
+        Wait-HistoryGate $sandbox 'probe-Z'
+        Clear-HistoryGate $sandbox 'probe-G'
+        Wait-HistoryLog $sandbox "ready $driveG" ($run.ReadyG + 1)
+        Check 'R8: G: is waiting for the write turn behind F:, which is inside its write' ((Turns 'ready' $driveG) -eq $run.ReadyG + 1 -and (Turns 'writing' $driveG) -eq $run.WritingG -and
+            (Rows $driveF) -eq $run.F -and (Test-Path -LiteralPath (Get-HistoryGatePath $sandbox 'write-F' 'hold')))
+        Select-HistoryDrive $window $driveZ
+        Clear-HistoryGate $sandbox 'probe-Z'
+        Wait-HistoryLog $sandbox "ready $driveZ" ($run.ReadyZ + 1)
+        Check 'R8: Z:, selected after G: was queued, is waiting too and F: still holds the turn' ((Turns 'writing' $driveZ) -eq $run.WritingZ -and (Turns 'writing' $driveG) -eq $run.WritingG -and
+            (Rows $driveF) -eq $run.F -and (Rows $driveZ) -eq $run.Z -and (Rows $driveG) -eq $run.G)
+        Clear-HistoryGate $sandbox 'write-F'
+        Wait-HistoryGate $sandbox 'write-Z'
+        Wait-History { (Rows $driveF) -eq $run.F + 1 } 'the F: write to be committed'
+        Check 'R8: when F: finished, the next write went to Z:, not to G:' ((Turns 'writing' $driveZ) -eq $run.WritingZ + 1 -and (Turns 'writing' $driveG) -eq $run.WritingG -and
+            -not (Test-HistoryGateReached $sandbox 'write-G') -and (Rows $driveG) -eq $run.G) "writing Z=$(Turns 'writing' $driveZ) G=$(Turns 'writing' $driveG)"
+        Clear-HistoryGate $sandbox 'write-Z'
+        Wait-History { (Rows $driveZ) -eq $run.Z + 1 -and @((Feedback 'shown') -split ',') -contains "m:$(Get-HistoryMaxRow $database $driveZ)" } 'the committed Z: reading to be shown'
+        Wait-HistoryGate $sandbox 'write-G'
+        $null = Test-HistoryView $window 'R8: Z: shown while G: is held' $driveZ 2 $t (53 * $HistoryGiB) $database
+        $during = Get-HistoryFeedback $window
+        $refused = $false
+        try { $invoke.Invoke() } catch { $refused = $true }
+        Check 'R8: Z: has exactly one new row, G: has none and the request is still running' ((Rows $driveZ) -eq $run.Z + 1 -and (Rows $driveG) -eq $run.G -and
+            $during.Status['state'] -eq 'Recording' -and $during.Status['finished'] -eq '3' -and [int]$during.Status['seq'] -eq $run.Seq) $during.Raw
+        Check 'R8: a repeated activation is refused while the request runs' ((-not $record.Current.IsEnabled) -and $refused)
+        $order = @(Get-HistoryFixtureLog $sandbox | Where-Object { $_ -like 'writing *' })
+        Check 'R8: the write turn went E:, F:, Z:, G:' (($order -join ', ') -eq "writing $driveE, writing $driveF, writing $driveZ, writing $driveG") ($order -join ', ')
+        Write-Host ("R8 evidence while G: is held: chart {0}; newest stored Z: row m:{1}; rows E:={2} F:={3} G:={4} Z:={5}; turns: {6}; feedback {7}." -f
+            ((FindId $window 'ChartCanvas').Current.ItemStatus -replace ';latestUtc.*', ''), (Get-HistoryMaxRow $database $driveZ), (Rows $driveE), (Rows $driveF), (Rows $driveG), (Rows $driveZ),
+            (($order | ForEach-Object { $_.Substring(8, 2) }) -join ' '), $during.Raw)
+        Clear-HistoryGate $sandbox 'write-G'
+        Wait-History { [int](Feedback 'seq') -gt $run.Seq } 'the recording to finish'
+        $final = Get-HistoryFeedback $window
+        Check 'R8: one final feedback with the right counts, and Record works again' ($final.Status['state'] -eq 'Displayed' -and $final.Status['saved'] -eq '4' -and $final.Status['attempted'] -eq '4' -and
+            [int]$final.Status['seq'] -eq $run.Seq + 1 -and $record.Current.IsEnabled -and
+            $final.Text -eq "$(Format-HistorySaved $driveZ $t (53 * $HistoryGiB)) $HistoryDot 4 of 4 drives saved.") "$($final.Text) | $($final.Raw)"
+        Check 'R8: every drive has exactly one new reading and the selection is still Z:' ((Rows $driveE) -eq $run.E + 1 -and (Rows $driveF) -eq $run.F + 1 -and (Rows $driveG) -eq $run.G + 1 -and
+            (Rows $driveZ) -eq $run.Z + 1 -and (Get-SelectedHistoryDrive $window) -eq $driveZ) "E=$(Rows $driveE) F=$(Rows $driveF) G=$(Rows $driveG) Z=$(Rows $driveZ)"
+        $null = Test-HistoryView $window 'R8: Z: after the request finished' $driveZ 2 $t (53 * $HistoryGiB) $database
+
+        # 2. The selection moves to a drive that then cannot be measured. G:, already waiting, writes only once that is known.
+        Select-HistoryDrive $window $driveE
+        $run = Start-Recording @('write-F', 'probe-G', 'probe-Z')
+        Wait-FirstDriveThenHeldWriter $run
+        Clear-HistoryGate $sandbox 'probe-G'
+        Wait-HistoryLog $sandbox "ready $driveG" ($run.ReadyG + 1)
+        Select-HistoryDrive $window $driveZ
+        Clear-HistoryGate $sandbox 'write-F'
+        Wait-History { (Rows $driveF) -eq $run.F + 1 -and (Feedback 'finished') -eq '2' } 'the F: write to be committed and reported'
+        Check 'R8 failing selection: G: is not given the turn while the selected drive has no outcome' ((Turns 'writing' $driveG) -eq $run.WritingG -and (Rows $driveG) -eq $run.G -and
+            (Feedback 'state') -eq 'Recording' -and (Test-Path -LiteralPath (Get-HistoryGatePath $sandbox 'probe-Z' 'hold')))
+        Clear-HistoryGate $sandbox 'probe-Z'
+        Wait-History { [int](Feedback 'seq') -gt $run.Seq } 'the recording to finish'
+        $failed = Get-HistoryFeedback $window
+        Check 'R8 failing selection: the other drives finish and every outcome is named once' ($failed.Status['saved'] -eq '3' -and $failed.Status['attempted'] -eq '4' -and
+            [int]$failed.Status['seq'] -eq $run.Seq + 1 -and $record.Current.IsEnabled -and (Rows $driveG) -eq $run.G + 1 -and (Rows $driveZ) -eq $run.Z -and
+            $failed.Text -eq "Z: was not recorded (unavailable: the device is not ready) $HistoryDot 3 of 4 drives saved. $(Format-HistorySaved $driveE $t.AddHours(1) (51 * $HistoryGiB)). $(Format-HistorySaved $driveF $t.AddHours(1) (52 * $HistoryGiB)). $(Format-HistorySaved $driveG $t.AddHours(1) (53 * $HistoryGiB)).") "$($failed.Text) | $($failed.Raw)"
+
+        # 3. The selection moves to Q:, which has history but is not recorded at all. Nobody waits for it.
+        Select-HistoryDrive $window $driveE
+        $run = Start-Recording @('write-F', 'probe-G')
+        Wait-FirstDriveThenHeldWriter $run
+        Clear-HistoryGate $sandbox 'probe-G'
+        Wait-HistoryLog $sandbox "ready $driveG" ($run.ReadyG + 1)
+        Select-HistoryDrive $window $driveQ
+        Clear-HistoryGate $sandbox 'write-F'
+        Wait-History { [int](Feedback 'seq') -gt $run.Seq } 'the recording to finish'
+        $absent = Get-HistoryFeedback $window
+        Check 'R8 absent selection: all four drives finish and the feedback says Q: was not recorded' ($absent.Status['saved'] -eq '4' -and $absent.Status['attempted'] -eq '4' -and
+            [int]$absent.Status['seq'] -eq $run.Seq + 1 -and $record.Current.IsEnabled -and $absent.Text.StartsWith('4 of 4 drives saved. ') -and
+            $absent.Text.EndsWith(' Q: was not part of this recording.') -and (Get-SelectedHistoryDrive $window) -eq $driveQ) "$($absent.Text) | $($absent.Raw)"
+        $duplicates = [int](Read-SqliteFixture $database 'SELECT count(*) FROM (SELECT volume_root, observed_utc FROM volume_measurements GROUP BY 1, 2 HAVING count(*) > 1)')[0]
+        Check 'R8: three requests stored one row per recorded drive, with no duplicate and nothing for Q:' ((Rows $driveE) -eq 4 -and (Rows $driveF) -eq 4 -and (Rows $driveG) -eq 4 -and
+            (Rows $driveZ) -eq 3 -and (Rows $driveQ) -eq 1 -and $duplicates -eq 0 -and (Get-HistoryTotalRows $database) -eq 16) "E=$(Rows $driveE) F=$(Rows $driveF) G=$(Rows $driveG) Z=$(Rows $driveZ) Q=$(Rows $driveQ) duplicates=$duplicates"
+    } finally {
+        Remove-HistoryGates $sandbox   # never leave the app waiting at a gate, also when a check throws
         Stop-HistoryApp $app
         if ([IO.Directory]::Exists($sandbox)) { Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue }
     }
