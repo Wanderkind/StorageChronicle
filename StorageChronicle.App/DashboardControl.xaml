@@ -12,6 +12,9 @@
             </DockPanel>
 
             <GroupBox Header="Drives" Padding="6" Margin="0,0,0,8">
+              <StackPanel>
+                <TextBlock x:Name="DriveSettingsWarningText" TextWrapping="Wrap" Margin="0,0,0,8" FontWeight="SemiBold" Visibility="Collapsed"
+                           AutomationProperties.LiveSetting="Assertive"/>
                 <ItemsControl x:Name="DrivesList" Focusable="False" AutomationProperties.Name="Drives">
                     <ItemsControl.ItemsPanel>
                         <ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate>
@@ -44,6 +47,7 @@
                         </DataTemplate>
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
+              </StackPanel>
             </GroupBox>
 
             <GroupBox Header="Free-space history" Padding="6" Margin="0,0,0,8">

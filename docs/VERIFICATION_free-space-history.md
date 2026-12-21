@@ -345,3 +345,179 @@ One app defect was found the same way: the first state test of the resolver show
 - **Slow SQLite writes.** Writes are serialised and the selected drive goes first. A database that is slow for every write still delays every drive.
 - **Scaling and accessibility.** Only 100% scaling was available. High contrast and a real screen reader were not checked; the blank-cell defect was found and verified through UI Automation only.
 - **Marker check.** Marker identity comes from the shapes on the WPF canvas, not from a pixel comparison.
+
+## T03 follow-up 2 — review findings R5–R6
+
+| Item | Value |
+|---|---|
+| Starting commit | `646c792` on `main` (second review of implementation `7bb8d69`, tracker `b1a2af0`) |
+| Tested commit | The T03 implementation commit that adds this section (SHA on the T03 row of `DEVELOPMENT_TASKS.md`). The checks ran on a working tree identical to it. |
+| Environment | Windows 11, .NET SDK 10.0.403, Windows PowerShell 5.1, 100% display scaling, system drive C:, a D: drive present |
+| Baseline at `646c792` | Dashboard .NET tests 25, full solution 358, Dashboard UI 356, layout 42, Snapshot manager UI 74, enrolled-drive UI 8 |
+
+The second review confirmed R1–R4 and found two more defects outside the existing suite. Both are fixed here. Where this section and the sections above differ, this section describes the current behaviour.
+
+### Resolution matrix
+
+| Finding | Root cause in `7bb8d69` | Fix | Evidence |
+|---|---|---|---|
+| R5 reassigned drive letters break recording priority | Priority was granted in the `FreeSpaceRecording` constructor from each candidate's `MountHint`, the letter stored at enrollment, before any lookup had run. The promotion then stayed with that drive wherever it resolved, and the drive really at the selected letter waited behind it. | Priority is decided only from verified mounts and the latest selection, and is looked at again whenever a lookup answers, a drive finishes or the selection changes. `MountHint` no longer exists. | 10 state test cases, 6 of which fail on `7bb8d69`; WPF case with 7 scenarios, which fails on a build of `7bb8d69` |
+| R6 invalid drive profiles silently disappear | `DashboardData.Drives` caught every error from `DriveProfileSet.Load` and returned the default C: and D: profiles as if no settings existed. The check for a missing volume identity in `RecordingCandidates.FromProfiles` was never reached, because the file had already been rejected as a whole. | `DriveProfileSource.Load` returns the defaults together with the reason. The dashboard shows a warning, and every recording made meanwhile states its limited coverage. | 15 state test cases over a real temporary `drives.json`; WPF case over the sandbox's own `config\drives.json` |
+
+### R5 — priority follows the drive that is really at the selected letter
+
+**Before.**
+
+- State level, on the code of `7bb8d69`: 6 of the 10 new test cases failed. `AReassignedLetterGivesPriorityToTheDriveNowAtThatLetter` failed with "the drive now at E: must reach its write while F: is held". The others that failed were the unmentioned letter, the selection made during a held lookup, the latest selection with several probes pending, the duplicate profiles and the "not enrolled" selection.
+- WPF, new case against a build of `7bb8d69`: `The app never reached the 'write-E' gate.` With USB A (enrolled E:, now F:) and USB B (enrolled F:, now E:), E: selected and only `probe-E` released, the drive at E: could not write, as the review found.
+
+**Change (`StorageChronicle.Core/FreeSpaceHistory.cs`).**
+
+- `RecordingCandidate` no longer carries a mount hint. A candidate has a label and a lookup, nothing else, so no code can use the enrollment letter by mistake.
+- `FreeSpaceRecording` keeps the latest selection (`Prioritize`) and, per drive, whether its lookup has answered, its verified mount and whether it has an outcome.
+- A drive is "on screen" only when the mount its lookup returned equals the current selection. It never waits.
+- Another drive may write when the on-screen drive has an outcome, whatever that outcome is, or when every lookup has answered and none of them is the selected drive, or when nothing is selected.
+- Every waiting drive looks again whenever a lookup answers, a drive finishes or the selection changes. The on-screen drive's outcome is reported before any waiting drive is let through.
+- Unchanged: `VolumeIdentity.FindMount` and its identity check, case-insensitive deduplication of mounts, one write gate, one attempt and one row per distinct connected drive, and one final announcement per request.
+
+No drive waits for all lookups before the selected drive is processed. Only drives that are *not* on screen can wait for a lookup, and only while the selected drive has not been identified.
+
+**After (swapped letters, run 1 of the harness).**
+
+```
+while F: is held: chart view=3;drive=E:\;markers=2;latest=m:5   newest stored E: row m:5   E: rows 2   F: rows 1 (unchanged)
+                  feedback state=Recording;attempt=1;finished=1;saved=1;shown=m:5;unshown=;seq=0
+```
+
+Sequence, each step waited for through a gate: both probes and both writes held; `probe-E` released; `write-E` reached while `write-F` is not and neither drive has a new row; `write-E` released; E: shows count 2, the latest label, the first table row and marker `m:5`, equal to the newest stored E: row; F: still has one row, the request is still running and a repeated activation is refused; F: released; one final line `E: recorded at … · 2 of 2 drives saved.`, announced once; exactly one new row per drive.
+
+| Scenario | Checked |
+|---|---|
+| Swapped letters, E: selected | As above |
+| Drive moved to G:, a letter no profile mentions; G: selected | G: is stored and shown first; C: reaches its write only afterwards; the enrollment letter E: is never probed or recorded |
+| Selection moved to F: while the lookup that resolves to F: is held | F: is shown first once the lookup answers; C:, selected at the start, waits; the selection is kept |
+| Three probes pending, selection moved C: → F: → E: | E:, the last selection, is shown first although C: and F: answered earlier; one row per drive |
+| Selected drive cannot be measured | The other drive is recorded after that outcome; both outcomes named; `1 of 2 drives saved` |
+| Selected drive cannot be located | Nothing waits for it; the other drive is recorded; its old letter is neither probed nor recorded |
+| Two profiles resolve to the selected mount (`F:\` and `f:\`) | One attempt, first, one row under one spelling; `2 of 2 drives saved` |
+
+The normal C: and D: priority and the repeated-activation guard are covered by the unchanged R2 case, which still passes.
+
+### R6 — unusable drive settings are reported, not hidden
+
+**Before (build of `7bb8d69`, sandbox `config\drives.json` with an enrolled drive whose volume identity was removed):**
+
+```
+drive cards = Open C: in DiskJanitor | Open D: in DiskJanitor     warning element present = False     any text about settings = ''
+```
+
+**Change.**
+
+- `DriveProfileSource.Load` (`StorageChronicle.Core/DriveProfile.cs`) calls `DriveProfileSet.Load` unchanged. Validation is exactly as strict as before.
+  - No file, or no settings folder yet: the defaults (the system drive, and D: when present) and no failure. This is the normal state before a drive is enrolled.
+  - A file that loads: its profiles.
+  - A file that exists but is invalid, corrupt or unreadable: the same defaults plus the reason. Nothing from the rejected file is used: no profile, no drive letter and no count of enrolled drives.
+- `DashboardData.Drives` returns that result. The drive cards and the recording both use it, so they cannot disagree.
+- A warning above the drive cards, `DriveSettingsWarningText`, gives the reason and the remaining scope: `Enrolled drive settings could not be loaded: <reason> Only C: and D: can be shown and recorded until drives.json can be read again. The settings file has not been changed.` It is announced when it appears or changes.
+- Only a settings load changes the warning, and only a newer load than the one shown. Refreshing other panels, a failing panel or an older load finishing late can neither erase nor bring back the warning.
+- A recording made under a failed load appends to its final line: `Enrolled drives were not recorded: their settings could not be loaded. This recording covered only C: and D:.` Its count is the count of what was really attempted, and its status carries `coverage=limited`.
+- The app reads the settings only. It does not repair, rewrite, back up or delete `drives.json` or `drives.json.bak` on this path.
+- The next successful load, by Refresh or by a recording, clears the warning.
+
+The sandbox fixture has a new mode, `useDriveSettings`, in which the drives are not scripted. They come from the sandbox's own `config\drives.json` through `DashboardData.Drives`, and only the volume query is scripted, by display name. Every scripted lookup, probe and write is logged to `dashboard-fixture.log`, so a test can show that a drive was never touched.
+
+**After (run 1 of the harness, same damaged file):**
+
+```
+warning  Enrolled drive settings could not be loaded: An enrolled drive is missing its volume identity. Only C: and D: can be shown and
+         recorded until drives.json can be read again. The settings file has not been changed.
+feedback C: recorded at 22:00:00 · 33.00 GiB free · 2 of 2 drives saved. Enrolled drives were not recorded: their settings could not be
+         loaded. This recording covered only C: and D:.
+status   state=Displayed;saved=2;attempted=2;attempt=4;displayMs=48;unshown=;recovered=;coverage=limited;seq=4
+```
+
+One WPF case walks through the settings states in a single window:
+
+| Settings | Checked |
+|---|---|
+| Absent | No warning; the default drives are recorded with `coverage=full`; nothing is created in the settings folder |
+| Valid, enrolled drive connected at E: | No warning; `3 of 3 drives saved`; one E: row; one lookup |
+| Valid, enrolled drive disconnected | No warning; `2 of 3 drives saved. Fixture USB was not recorded (unavailable: not connected).`; E: not probed |
+| Enrolled drive without a volume identity | Warning with that reason; recording `2 of 2 drives saved` plus the coverage note; the rejected profile is neither looked up nor probed and E: stores nothing; the warning survives the panel refresh after the recording, Refresh, and leaving and reopening the dashboard; settings and backup byte-identical (SHA-256) |
+| Malformed JSON | Warning with "The DiskJanitor drive profiles are unreadable. Enrolled drives are paused."; file unchanged |
+| Unsupported version | Warning with "Unsupported DiskJanitor drive profile version." |
+| Valid but held open exclusively by another program | Warning; recording limited and says so; E: neither probed nor stored |
+| Readable again | The warning stays until the settings are loaded again; the next recording loads them, the warning clears, `3 of 3 drives saved`, `coverage=full` |
+
+At the end both files have the hashes they had when written by the test, no value of two bytes or less is stored (the sentinel scripted for E: while it must not be used), and C: has exactly one row per recording.
+
+The state tests (`UnusableSettingsAreReportedAndNeverSilentlyReplacedByDefaults`) write valid settings with the production writer, including a verified backup, then damage the file in 11 ways: missing identity, blank identity, malformed JSON, empty file, unknown property, unsupported version, no profile list, wrong role, invalid mount, duplicate key and JSON `null`. For each they check the exact reason, the defaults, that no enrolled profile and no E: mount survives, the warning and note texts, that every file in the folder is byte-identical afterwards, that a recording under that load probes only C: and D:, and that restoring the valid text clears the failure. Separate tests cover an absent file and folder, valid settings, a file locked by another handle, a folder where the file should be, and valid settings with a disconnected drive.
+
+### New regression tests
+
+.NET, in `DashboardTests.cs` (25 new test cases, 50 Dashboard tests in total):
+
+- R5: `AReassignedLetterGivesPriorityToTheDriveNowAtThatLetter`, `ADriveAtALetterNoProfileMentionsStillGoesFirstWhenSelected`, `ASelectionMadeDuringAHeldLookupIsHonouredWhenTheLookupFinishes`, `TheLatestSelectionWinsWhileSeveralProbesArePending`, `TheOtherDrivesFinishWhenTheSelectedDriveCannotBeRecorded` (4 cases), `DuplicateProfilesAtTheSelectedMountAreRecordedOnceAndFirst`, `WithNoSelectionNoDriveWaitsForAnother`.
+- R6: `AnAbsentSettingsFileGivesTheDefaultsWithoutAWarning`, `ValidSettingsLoadEveryEnrolledDriveWithoutAWarning`, `UnusableSettingsAreReportedAndNeverSilentlyReplacedByDefaults` (11 cases), `SettingsThatCannotBeReadAreReportedUntilTheyCanBeReadAgain`, `ValidSettingsWithADisconnectedDriveLoadCleanlyAndNameTheDrive`.
+
+The R5 tests hold and release every lookup, probe and write through events with bounded waits, and release everything on disposal.
+
+WPF, in `scripts/tests/DashboardHistoryDriveCases.ps1`, run by `Test-DashboardUi.ps1` (92 new checks): `Invoke-ReassignedDriveLettersKeepPriority` and `Invoke-DriveSettingsFailuresAreVisible`. Gate waits are bounded at 30 s in the harness and 3 minutes in the app, and each case removes its hold files in cleanup.
+
+**Order of work.** The R5 state tests were written and run against the code of `7bb8d69` first (6 failed), then the fix was made. The R5 WPF case uses only fixture features that `7bb8d69` already had, so it was also run against a build of that commit, where it fails at the first gate. The R6 tests need the new loader type, so the defect was reproduced on the old build instead (above). Three further mutations of the finished code were checked:
+
+| Mutation | Result |
+|---|---|
+| M6: any drive may write at once (no priority) | 10 Dashboard test cases fail, including the earlier R2 tests |
+| M7: a load failure is swallowed | 12 fail: all 11 `UnusableSettings…` cases and the locked-file test |
+| M8: a profile from the rejected file is kept in the fallback | The same 12 fail |
+
+All 50 pass with the fixes restored. No existing assertion was weakened or removed, and no scenario is skipped.
+
+### Earlier guarantees
+
+The existing cases are unchanged and ran in every Dashboard UI run below: 26 → 27 → 28 with marker identities `m:26` → `m:31` → `m:33` checked against stored rows, identical values in the same second, stale success and stale error, read-only Retry display, recovery under the right attempt, several unresolved outcomes, partial saves, the selected drive shown before a slow drive, one request at a time, focus and scroll position, the hidden and reopened dashboard, table rows readable through UI Automation, duplicate mounts, and no writes from display actions.
+
+### Test results
+
+| Check | Result | Exit code |
+|---|---|---|
+| `dotnet restore StorageChronicle.slnx` | Up to date; NuGet auditing was enabled and reported nothing | 0 |
+| `dotnet build StorageChronicle.slnx -c Release --no-restore -warnaserror` | 0 warnings, 0 errors | 0 |
+| `dotnet test … --filter FullyQualifiedName~Dashboard` | 50 of 50 passed, 0 skipped (25 existing, 25 new) | 0 |
+| `dotnet test StorageChronicle.slnx -c Release --no-build` | 383 of 383 passed, 0 skipped (358 before, 25 new) | 0 |
+| `git diff --check`, `git diff --cached --check` | Clean | 0 |
+| `scripts/tests/Test-DashboardUi.ps1`, six full runs | 448 of 448 (356 existing, 92 new) on five runs; 447 of 448 on one run (below) | 0 five times, 1 once |
+| R5 and R6 WPF cases alone, five repeats | 92 of 92 each time | 0 |
+| Same-window 26 → 27 → 28 case alone, ten repeats | 100 of 100 each time | 0 |
+| `scripts/tests/Test-JanitorLayout.ps1` | 42 of 42 measurements | 0 |
+| `scripts/tests/Test-SnapshotManagerUi.ps1` | 74 of 74 | 0 |
+| `scripts/tests/Test-EnrolledDriveUi.ps1` | 8 of 8 | 0 |
+
+Both new WPF cases ran in every full run: the log of each run contains their checks and the `R5 evidence` line.
+
+**One failed check, not explained.** In the second full Dashboard run the existing check "Record 27: keyboard focus, the expander and the scroll position are kept" failed with `focus=False` (expander and scroll position were as expected, and every other check of that step passed). It did not recur in the four full runs and ten single-case repeats that followed, 1 failure in 17 executions of that check on this code.
+
+- Keyboard focus is reported only for the foreground window. A direct experiment on a sandboxed app confirmed that: with another window in front the Record button reported `focus=False`, and `focus=True` again when the app's window was back in front.
+- The computer was in interactive use during these runs, so the app's window may not have been in the foreground at that moment. The failed run did not record that, so this explanation is likely but not proven.
+- The check now reports, when it fails, whether the button had focus before the click and whether the app's window was in the foreground before and after. Its assertion is unchanged.
+- The focus logic in the app was not changed by R5 or R6. The same guarantee is also asserted in the R2 case ("keyboard focus is back on Record"), which passed in all six runs.
+
+The scheduling, lifecycle and end-to-end engine harnesses were not rerun: this work changes no engine or scheduling code.
+
+Problems met on the way, none in the product:
+
+- One test's gate name was built from the wrong characters of the volume identity, so four test cases failed for the wrong reason on the first run. Fixed before the before/after comparison was taken.
+- A scratch script (not in the repository) declared a string parameter named `$App` and then assigned the started application to `$app`. The app object became a string, the script failed in cleanup and left one sandboxed app process running, which also kept the shell waiting. I stopped that one process by its ID and removed its sandbox folder. The harness itself was not affected.
+- The app's item status for the settings state was first put on the drive list, which has no automation peer. It is on the status line now.
+
+### Limits and remaining risks
+
+- **Real volumes.** Lookups, probes and letters are scripted. No physical drive was unplugged, reconnected or given a new letter.
+- **Drives that are not on screen can wait for a lookup.** While the selected drive has not been identified, the other drives do not write until every lookup has answered. A lookup that never returns therefore holds their writes, as it already holds the request open. The selected drive is not affected.
+- **A selected drive that hangs.** As before, other drives wait for the on-screen drive's outcome unless the selection changes.
+- **Fallback scope.** With unusable settings the app shows and records the system drive and D: (when present), the same defaults as with no settings. A Data drive that the user keeps at another letter is not covered until the settings load, and the warning says which drives are covered.
+- **Reason text.** The reason comes from the loader. A file-system error is shown in the operating system's language and can include the path of the settings file.
+- **Drive cards.** A lookup that throws while the cards are built still replaces all cards with a visible "Drives unavailable" message. That is not silent, and it was not changed here.
+- **Unreadable settings** were reproduced with an exclusive file lock and with a folder in place of the file. Access-control failures were not reproduced.
+- **Scaling and accessibility.** Only 100% scaling; no high contrast or real screen reader.

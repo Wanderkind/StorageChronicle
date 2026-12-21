@@ -699,4 +699,400 @@ public sealed class DashboardTests : IDisposable
         Assert.Equal("C: recorded at 00:10:00 · 30.00 GiB free. A saved reading is not shown yet because history could not reload. Still recording other drives…",
             FreeSpaceRecorder.DescribeProgress([c], "C:\\", true, Invariant, TimeZoneInfo.Utc));
     }
+
+    // ---- T03 review findings R5–R6 --------------------------------------------------------------
+
+    private static readonly TimeSpan GateWait = TimeSpan.FromSeconds(10);
+
+    private static DriveProfile Usb(string name, string enrolledMount, string tag)
+    {
+        string volumeId = $"\\\\?\\Volume{{{tag}}}\\|{tag}|NTFS";
+        return new(DriveProfile.KeyFor(volumeId), DriveRole.Extra, volumeId, name, enrolledMount, DateTimeOffset.MinValue);
+    }
+
+    private static readonly DriveProfile SystemC = new("System", DriveRole.System, null, "C:", "C:\\", DateTimeOffset.MinValue);
+
+    /// <summary>
+    /// A recording over scripted profiles in which every lookup, probe and write can be held and observed.
+    /// Nothing is timed: a test waits for a point to be reached, then releases it.
+    /// </summary>
+    private sealed class GatedRecording : IDisposable
+    {
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ManualResetEventSlim> _events = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _held = new(StringComparer.OrdinalIgnoreCase);
+        public System.Collections.Concurrent.ConcurrentQueue<string> Probed { get; } = new();
+        public System.Collections.Concurrent.ConcurrentQueue<string> Written { get; } = new();
+        public System.Collections.Concurrent.ConcurrentQueue<DriveRecordOutcome> Outcomes { get; } = new();
+        public FreeSpaceRecording Recording { get; }
+        public Task<RecordingResult> Running { get; private set; } = Task.FromResult(new RecordingResult([]));
+
+        public GatedRecording(SqliteSnapshotRepository store, IEnumerable<DriveProfile> profiles, Func<string, string?> find, string? selected,
+            IEnumerable<string> hold, Func<string, VolumeProbe>? probe = null)
+        {
+            foreach (string point in hold)
+                _held.Add(point);
+            Recording = new FreeSpaceRecording(
+                RecordingCandidates.FromProfiles(profiles, id => { Pass("resolve-" + id[11..15]); return find(id); }),
+                mount =>
+                {
+                    Probed.Enqueue(mount);
+                    Pass("probe-" + mount[..1]);
+                    return probe?.Invoke(mount) ?? VolumeProbe.Measured(40 * GiB, 500 * GiB);
+                },
+                () => Base.AddDays(80),
+                measurement =>
+                {
+                    Pass("write-" + measurement.VolumeRoot[..1]);
+                    Written.Enqueue(measurement.VolumeRoot);
+                    return store.RecordVolumeMeasurement(measurement);
+                },
+                selected, outcome => { Outcomes.Enqueue(outcome); Event("done-" + outcome.VolumeRoot[..1]).Set(); });
+        }
+
+        private ManualResetEventSlim Event(string name) => _events.GetOrAdd(name, _ => new ManualResetEventSlim());
+
+        private void Pass(string point)
+        {
+            Event(point + ":reached").Set();
+            if (_held.Contains(point))
+                Assert.True(Event(point + ":release").Wait(TimeSpan.FromSeconds(60)), $"{point} was never released");
+        }
+
+        public void Start() => Running = Recording.RunAsync();
+        public bool Reached(string point) => Event(point + ":reached").Wait(GateWait);
+        public bool HasReached(string point) => Event(point + ":reached").IsSet;
+        public bool Done(string letter) => Event("done-" + letter).Wait(GateWait);
+        public void Release(params string[] points) { foreach (string point in points) Event(point + ":release").Set(); }
+
+        public void Dispose()
+        {
+            foreach (string point in _held) // never leave a worker waiting, whatever the test did
+                Event(point + ":release").Set();
+            try { Running.Wait(TimeSpan.FromSeconds(30)); } catch (AggregateException) { }
+        }
+    }
+
+    /// <summary>
+    /// R5: two enrolled drives whose letters were swapped since enrollment. E: is on screen. The drive now
+    /// mounted at E: must reach its write while the drive that used to be E: is still held.
+    /// </summary>
+    [Fact]
+    public async Task AReassignedLetterGivesPriorityToTheDriveNowAtThatLetter()
+    {
+        var store = SeededHistory("swapped.db");
+        var a = Usb("USB A", "E:\\", "aaaa");   // enrolled as E:, now F:
+        var b = Usb("USB B", "F:\\", "bbbb");   // enrolled as F:, now E:
+        using var run = new GatedRecording(store, [a, b], id => id.Contains("aaaa") ? "F:\\" : "E:\\", "E:\\",
+            ["probe-E", "probe-F", "write-E", "write-F"]);
+        run.Start();
+        Assert.True(run.Reached("probe-E"));
+        Assert.True(run.Reached("probe-F"));
+        run.Release("probe-E");
+        Assert.True(run.Reached("write-E"), "the drive now at E: must reach its write while F: is held");
+        Assert.False(run.HasReached("write-F"));
+        run.Release("write-E");
+        Assert.True(run.Done("E"));
+        Assert.Equal((1L, 0L), (Count(store, "E:\\"), Count(store, "F:\\")));   // E: is stored; F: is still held
+        Assert.False(run.Running.IsCompleted);
+        var first = Assert.Single(run.Outcomes);
+        Assert.Equal(("E:\\", DriveRecordStatus.Saved), (first.VolumeRoot, first.Status));
+        Assert.Equal(first.Saved!.SampleId, FreeSpaceHistory.Build(store.ListVolumeMeasurements(), "E:\\").Latest!.SampleId);
+
+        run.Release("probe-F", "write-F");
+        var result = await run.Running;
+        Assert.Equal((2, 2), (result.Attempted, result.SavedCount));
+        Assert.Equal((1L, 1L), (Count(store, "E:\\"), Count(store, "F:\\")));   // exactly one row per drive
+        Assert.Equal(["F:\\", "E:\\"], result.Outcomes.Select(outcome => outcome.VolumeRoot)); // reported in profile order
+    }
+
+    /// <summary>R5: a drive that moved to a letter no profile mentions still goes first when that letter is on screen.</summary>
+    [Fact]
+    public async Task ADriveAtALetterNoProfileMentionsStillGoesFirstWhenSelected()
+    {
+        var store = SeededHistory("moved.db");
+        using var run = new GatedRecording(store, [SystemC, Usb("USB A", "E:\\", "aaaa")], _ => "G:\\", "G:\\", ["probe-G"]);
+        run.Start();
+        Assert.True(run.Reached("probe-G"));
+        Assert.True(run.Reached("probe-C"));      // C: has answered and now waits for the drive on screen
+        run.Release("probe-G");
+        var result = await run.Running.WaitAsync(GateWait);
+        Assert.Equal(["G:\\", "C:\\"], run.Written);
+        Assert.Equal(2, result.SavedCount);
+        Assert.DoesNotContain("E:\\", run.Probed);  // the enrolled letter is never used
+    }
+
+    /// <summary>R5: the selection moves to a drive whose lookup is still held. That drive writes first once it resolves.</summary>
+    [Fact]
+    public async Task ASelectionMadeDuringAHeldLookupIsHonouredWhenTheLookupFinishes()
+    {
+        var store = SeededHistory("held-lookup.db");
+        using var run = new GatedRecording(store, [SystemC, Usb("USB A", "E:\\", "aaaa")], _ => "F:\\", "C:\\", ["resolve-aaaa", "probe-C"]);
+        run.Start();
+        Assert.True(run.Reached("resolve-aaaa"));
+        Assert.True(run.Reached("probe-C"));
+        run.Recording.Prioritize("F:\\");          // the user selects F: while its lookup is held
+        run.Release("probe-C");
+        run.Release("resolve-aaaa");
+        var result = await run.Running.WaitAsync(GateWait);
+        Assert.Equal(["F:\\", "C:\\"], run.Written);
+        Assert.Equal(2, result.SavedCount);
+    }
+
+    /// <summary>R5: with several probes pending, the latest selection decides who writes first.</summary>
+    [Fact]
+    public async Task TheLatestSelectionWinsWhileSeveralProbesArePending()
+    {
+        var store = SeededHistory("several.db");
+        var data = new DriveProfile("Data", DriveRole.Data, null, "D:", "D:\\", DateTimeOffset.MinValue);
+        using var run = new GatedRecording(store, [SystemC, data, Usb("USB A", "E:\\", "aaaa")], _ => "E:\\", "C:\\", ["probe-C", "probe-D", "probe-E"]);
+        run.Start();
+        Assert.True(run.Reached("probe-C"));
+        Assert.True(run.Reached("probe-D"));
+        Assert.True(run.Reached("probe-E"));
+        run.Recording.Prioritize("D:\\");
+        run.Recording.Prioritize("E:\\");          // the last selection is E:
+        run.Release("probe-C", "probe-D");
+        run.Release("probe-E");
+        var result = await run.Running.WaitAsync(GateWait);
+        Assert.Equal("E:\\", run.Written.First());
+        Assert.Equal(3, result.SavedCount);
+        Assert.Equal((27L, 4L, 1L), (Count(store, "C:\\"), Count(store, "D:\\"), Count(store, "E:\\")));
+    }
+
+    /// <summary>R5: when the drive on screen cannot be found, cannot be measured or is not part of the request, the others still finish.</summary>
+    [Theory]
+    [InlineData("lookup fails")]
+    [InlineData("not connected")]
+    [InlineData("cannot be measured")]
+    [InlineData("not enrolled")]
+    public async Task TheOtherDrivesFinishWhenTheSelectedDriveCannotBeRecorded(string why)
+    {
+        var store = SeededHistory($"selected-{why.Replace(' ', '-')}.db");
+        string? Find(string id) => why switch
+        {
+            "lookup fails" => throw new System.ComponentModel.Win32Exception(5),
+            "not connected" => null,
+            _ => "E:\\",
+        };
+        string selected = why == "not enrolled" ? "Z:\\" : "E:\\";
+        using var run = new GatedRecording(store, [SystemC, Usb("USB A", "E:\\", "aaaa")], Find, selected, ["resolve-aaaa"],
+            mount => mount == "E:\\" && why == "cannot be measured" ? VolumeProbe.NotMeasured("the device is not ready") : VolumeProbe.Measured(40 * GiB, 500 * GiB));
+        run.Start();
+        Assert.True(run.Reached("resolve-aaaa"));
+        Assert.True(run.Reached("probe-C"));
+        Assert.Empty(run.Written);                 // until the lookup answers, the held drive could still be the one on screen
+        run.Release("resolve-aaaa");
+        var result = await run.Running.WaitAsync(GateWait);
+        Assert.Equal(27, Count(store, "C:\\"));    // C: is recorded in every case
+        Assert.Equal(why is "not enrolled" ? 2 : 1, result.SavedCount);
+        Assert.Equal(2, result.Attempted);
+        if (why is "lookup fails" or "not connected")
+        {
+            Assert.DoesNotContain("E:\\", run.Probed);   // an unverified letter is never probed
+            Assert.Equal(0, Count(store, "E:\\"));
+        }
+    }
+
+    /// <summary>R5: two profiles that resolve to the selected mount give one attempt, which still goes first.</summary>
+    [Fact]
+    public async Task DuplicateProfilesAtTheSelectedMountAreRecordedOnceAndFirst()
+    {
+        var store = SeededHistory("twin.db");
+        using var run = new GatedRecording(store, [SystemC, Usb("USB A", "E:\\", "aaaa"), Usb("USB twin", "G:\\", "bbbb")],
+            id => id.Contains("aaaa") ? "F:\\" : "f:\\", "F:\\", ["probe-F"]);
+        run.Start();
+        Assert.True(run.Reached("probe-F"));
+        Assert.True(run.Reached("probe-C"));
+        run.Release("probe-F");
+        var result = await run.Running.WaitAsync(GateWait);
+        Assert.Equal(["F:\\", "C:\\"], run.Written);
+        Assert.Equal((2, 2), (result.Attempted, result.SavedCount));
+        Assert.Equal((1L, 27L), (CountAnyCase(store, "F:\\"), Count(store, "C:\\")));
+        Assert.Single(run.Probed, mount => mount == "F:\\");
+    }
+
+    /// <summary>R5: with nothing on screen, no drive waits for another.</summary>
+    [Fact]
+    public async Task WithNoSelectionNoDriveWaitsForAnother()
+    {
+        var store = SeededHistory("no-selection.db");
+        using var run = new GatedRecording(store, [SystemC, Usb("USB A", "E:\\", "aaaa")], _ => "E:\\", null, ["probe-E"]);
+        run.Start();
+        Assert.True(run.Reached("probe-E"));
+        Assert.True(run.Done("C"));                // C: finishes while E: is still held
+        run.Release("probe-E");
+        Assert.Equal(2, (await run.Running.WaitAsync(GateWait)).SavedCount);
+    }
+
+    // R6: the production loading path, through a real drives.json in a temporary folder.
+
+    private string SettingsFolder(string name) => Directory.CreateDirectory(Path.Combine(_root.FullName, name)).FullName;
+
+    private static string SettingsFile(string folder) => Path.Combine(folder, DriveProfileSet.FileName);
+
+    /// <summary>Writes valid settings with the production writer: C:, D: and one enrolled USB drive last seen at E:.</summary>
+    private static DriveProfile WriteValidSettings(string folder)
+    {
+        var usb = Usb("Fixture USB", "E:\\", "cccc");
+        var data = new DriveProfile("Data", DriveRole.Data, null, "D:", "D:\\", DateTimeOffset.MinValue);
+        new DriveProfileSet(DriveProfileSet.CurrentVersion, "test", [SystemC, data, usb]).Save(folder);
+        return usb;
+    }
+
+    private static Dictionary<string, string> Snapshot(string folder) =>
+        Directory.GetFiles(folder).ToDictionary(Path.GetFileName, path => Convert.ToHexString(File.ReadAllBytes(path)), StringComparer.OrdinalIgnoreCase)!;
+
+    [Fact]
+    public void AnAbsentSettingsFileGivesTheDefaultsWithoutAWarning()
+    {
+        string folder = SettingsFolder("absent");
+        var load = DriveProfileSource.Load(folder, "C:\\", dataDrivePresent: true);
+        Assert.Null(load.Failure);
+        Assert.False(load.Limited);
+        Assert.Null(load.Warning);
+        Assert.Null(load.RecordingNote);
+        Assert.Equal([("System", "C:\\"), ("Data", "D:\\")], load.Profiles.Select(profile => (profile.Key, profile.Mount)));
+        Assert.Equal(["System"], DriveProfileSource.Load(folder, "C:\\", dataDrivePresent: false).Profiles.Select(profile => profile.Key));
+        Assert.Null(DriveProfileSource.Load(Path.Combine(folder, "missing-folder"), "C:\\", true).Failure);   // not even the folder exists yet
+        Assert.Empty(Directory.GetFileSystemEntries(folder));                                                  // loading creates nothing
+    }
+
+    [Fact]
+    public void ValidSettingsLoadEveryEnrolledDriveWithoutAWarning()
+    {
+        string folder = SettingsFolder("valid");
+        var usb = WriteValidSettings(folder);
+        var load = DriveProfileSource.Load(folder, "C:\\", dataDrivePresent: false); // the file decides, not the defaults
+        Assert.Null(load.Failure);
+        Assert.Null(load.Warning);
+        Assert.Equal(["System", "Data", usb.Key], load.Profiles.Select(profile => profile.Key));
+        Assert.Equal(usb.VolumeId, load.Profiles[2].VolumeId);
+    }
+
+    public static TheoryData<string, string> UnusableSettings => new()
+    {
+        { "missing identity", "An enrolled drive is missing its volume identity." },
+        { "blank identity", "An enrolled drive is missing its volume identity." },
+        { "malformed", "The DiskJanitor drive profiles are unreadable. Enrolled drives are paused." },
+        { "empty file", "The DiskJanitor drive profiles are unreadable. Enrolled drives are paused." },
+        { "unknown property", "The DiskJanitor drive profiles are unreadable. Enrolled drives are paused." },
+        { "unsupported version", "Unsupported DiskJanitor drive profile version." },
+        { "no profiles", "Unsupported DiskJanitor drive profile version." },
+        { "wrong role", "A DiskJanitor drive profile has the wrong role." },
+        { "bad mount", "A DiskJanitor drive profile is invalid." },
+        { "duplicate key", "A DiskJanitor drive profile is invalid." },
+        { "json null", "Empty drive profiles." },
+    };
+
+    /// <summary>
+    /// R6: settings that exist but cannot be used are reported, never replaced by silent defaults. Nothing
+    /// from the rejected file is trusted, and neither the file nor its backup is touched.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(UnusableSettings))]
+    public void UnusableSettingsAreReportedAndNeverSilentlyReplacedByDefaults(string damage, string reason)
+    {
+        string folder = SettingsFolder("unusable-" + damage.Replace(' ', '-'));
+        var usb = WriteValidSettings(folder);
+        WriteValidSettings(folder);                                    // the second save keeps a verified backup
+        string file = SettingsFile(folder);
+        string valid = File.ReadAllText(file);
+        string identity = System.Text.Json.JsonSerializer.Serialize(usb.VolumeId);
+        Assert.Contains(identity, valid);
+        File.WriteAllText(file, damage switch
+        {
+            "missing identity" => valid.Replace(identity, "null"),
+            "blank identity" => valid.Replace(identity, "\"  \""),
+            "malformed" => valid[..(valid.Length / 2)],
+            "empty file" => "",
+            "unknown property" => valid.Replace("\"version\"", "\"surprise\": 1, \"version\""),
+            "unsupported version" => valid.Replace("\"version\": 1", "\"version\": 2"),
+            "no profiles" => "{ \"version\": 1, \"migratedFrom\": null, \"profiles\": null }",
+            "wrong role" => valid.Replace("\"role\": \"Extra\"", "\"role\": \"Data\""),
+            "bad mount" => valid.Replace("\"E:\\\\\"", "\"E:\\\\Files\\\\\""),
+            "duplicate key" => valid.Replace("\"key\": \"Data\"", "\"key\": \"System\""),
+            "json null" => "null",
+            _ => throw new ArgumentOutOfRangeException(nameof(damage)),
+        });
+        Assert.NotEqual(valid, File.ReadAllText(file));                // the damage really was applied
+        var before = Snapshot(folder);
+        Assert.Contains(DriveProfileSet.FileName + ".bak", before.Keys);
+
+        var load = DriveProfileSource.Load(folder, "C:\\", dataDrivePresent: true);
+
+        Assert.Equal(reason, load.Failure);
+        Assert.True(load.Limited);
+        Assert.Equal([("System", "C:\\"), ("Data", "D:\\")], load.Profiles.Select(profile => (profile.Key, profile.Mount)));
+        Assert.DoesNotContain(load.Profiles, profile => profile.Role == DriveRole.Extra || profile.Mount == "E:\\");  // nothing from the rejected file
+        Assert.Equal($"Enrolled drive settings could not be loaded: {reason} Only C: and D: can be shown and recorded until drives.json can be read again. The settings file has not been changed.", load.Warning);
+        Assert.Equal("Enrolled drives were not recorded: their settings could not be loaded. This recording covered only C: and D:.", load.RecordingNote);
+        Assert.Equal("C:", DriveProfileSource.Load(folder, "C:\\", dataDrivePresent: false).Scope);
+        Assert.Equal(before, Snapshot(folder));                        // settings and backup byte-identical, nothing added
+
+        // Recording under this load: the old letter E: is never probed, and the count is of what was really covered.
+        var store = SeededHistory("unusable-" + damage.Replace(' ', '-') + ".db");
+        var probed = new List<string>();
+        var result = new FreeSpaceRecording(RecordingCandidates.FromProfiles(load.Profiles, _ => throw new InvalidOperationException("no lookup may happen")),
+            mount => { probed.Add(mount); return VolumeProbe.Measured(40 * GiB, 500 * GiB); }, () => Base.AddDays(90), store.RecordVolumeMeasurement, "C:\\").Run();
+        Assert.Equal(["C:\\", "D:\\"], probed);
+        Assert.Equal((2, 2), (result.Attempted, result.SavedCount));
+        Assert.Equal(0, Count(store, "E:\\"));
+        Assert.Equal("C: recorded at 00:00:00 · 40.00 GiB free · 2 of 2 drives saved. " + load.RecordingNote,
+            FreeSpaceRecorder.Describe(result, "C:\\", Invariant, TimeZoneInfo.Utc) + " " + load.RecordingNote);
+
+        // Putting valid settings back clears the failure on the next load.
+        File.WriteAllText(file, valid);
+        var restored = DriveProfileSource.Load(folder, "C:\\", dataDrivePresent: true);
+        Assert.Null(restored.Failure);
+        Assert.Null(restored.Warning);
+        Assert.Equal(usb.Key, restored.Profiles[^1].Key);
+    }
+
+    /// <summary>R6: a settings file that cannot be opened is a failure too, and loads again once it can be read.</summary>
+    [Fact]
+    public void SettingsThatCannotBeReadAreReportedUntilTheyCanBeReadAgain()
+    {
+        string folder = SettingsFolder("locked");
+        var usb = WriteValidSettings(folder);
+        var before = Snapshot(folder);
+        using (File.Open(SettingsFile(folder), FileMode.Open, FileAccess.ReadWrite, FileShare.None)) // another program holds the file
+        {
+            var load = DriveProfileSource.Load(folder, "C:\\", dataDrivePresent: false);
+            Assert.NotNull(load.Failure);
+            Assert.Equal(["System"], load.Profiles.Select(profile => profile.Key));
+            Assert.StartsWith("Enrolled drive settings could not be loaded: ", load.Warning);
+            Assert.EndsWith(" Only C: can be shown and recorded until drives.json can be read again. The settings file has not been changed.", load.Warning);
+            Assert.Equal("Enrolled drives were not recorded: their settings could not be loaded. This recording covered only C:.", load.RecordingNote);
+        }
+        var readable = DriveProfileSource.Load(folder, "C:\\", dataDrivePresent: false);
+        Assert.Null(readable.Failure);
+        Assert.Equal(usb.Key, readable.Profiles[^1].Key);
+        Assert.Equal(before, Snapshot(folder));
+
+        // A folder where the settings file should be is not "absent" either.
+        string blocked = SettingsFolder("blocked");
+        Directory.CreateDirectory(SettingsFile(blocked));
+        Assert.NotNull(DriveProfileSource.Load(blocked, "C:\\", true).Failure);
+    }
+
+    /// <summary>R6: valid settings with a disconnected drive load cleanly; the drive is then named by the resolver, as before.</summary>
+    [Fact]
+    public void ValidSettingsWithADisconnectedDriveLoadCleanlyAndNameTheDrive()
+    {
+        string folder = SettingsFolder("disconnected");
+        var usb = WriteValidSettings(folder);
+        var load = DriveProfileSource.Load(folder, "C:\\", dataDrivePresent: true);
+        Assert.Null(load.Failure);
+        var store = SeededHistory("disconnected.db");
+        var looked = new List<string>();
+        var probed = new List<string>();
+        var result = new FreeSpaceRecording(RecordingCandidates.FromProfiles(load.Profiles, id => { looked.Add(id); return null; }),
+            mount => { probed.Add(mount); return VolumeProbe.Measured(40 * GiB, 500 * GiB); }, () => Base.AddDays(91), store.RecordVolumeMeasurement, "C:\\").Run();
+        Assert.Equal([usb.VolumeId!], looked);
+        Assert.Equal(["C:\\", "D:\\"], probed);                         // the letter stored at enrollment is not probed
+        Assert.Equal((3, 2), (result.Attempted, result.SavedCount));
+        Assert.Equal("C: recorded at 00:00:00 · 40.00 GiB free · 2 of 3 drives saved. Fixture USB was not recorded (unavailable: not connected).",
+            FreeSpaceRecorder.Describe(result, "C:\\", Invariant, TimeZoneInfo.Utc));
+        Assert.Equal(0, Count(store, "E:\\"));
+    }
 }

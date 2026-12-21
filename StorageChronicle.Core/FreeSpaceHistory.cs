@@ -99,27 +99,27 @@ public sealed record RecordingResult(IReadOnlyList<DriveRecordOutcome> Outcomes)
 
 /// <summary>
 /// One drive to record. <see cref="ResolveMount"/> returns the verified mount, null when the drive is not
-/// connected, or throws when the lookup fails. <see cref="MountHint"/> only orders the work.
+/// connected, or throws when the lookup fails. A candidate carries no drive letter of its own: where the
+/// drive is mounted is known only once <see cref="ResolveMount"/> has answered.
 /// </summary>
-public sealed record RecordingCandidate(string Label, string? MountHint, Func<string?> ResolveMount);
+public sealed record RecordingCandidate(string Label, Func<string?> ResolveMount);
 
 public static class RecordingCandidates
 {
     /// <summary>
     /// Candidates for enrolled drive profiles. The system and data drives use their own mount. An added drive
-    /// is found by its volume identity each time; its stored drive letter is a hint and is never recorded in
-    /// its place. Each lookup runs by itself later, so one failing lookup cannot stop the other drives.
+    /// is found by its volume identity each time; the drive letter stored at enrollment is not used at all,
+    /// neither to record the drive nor to decide which drive is on screen. Each lookup runs by itself later,
+    /// so one failing lookup cannot stop the other drives.
     /// </summary>
     public static IReadOnlyList<RecordingCandidate> FromProfiles(IEnumerable<DriveProfile> profiles, Func<string, string?> findMount) =>
         profiles.Select(profile => profile.Role == DriveRole.Extra
-            ? new RecordingCandidate(SafeLabel(profile.DisplayName), NullIfBlank(profile.Mount),
+            ? new RecordingCandidate(SafeLabel(profile.DisplayName),
                 () => profile.VolumeId is { Length: > 0 } id ? findMount(id) : throw new InvalidDataException("the drive has no stored volume identity"))
-            : new RecordingCandidate(SafeLabel(profile.Mount), profile.Mount, () => profile.Mount)).ToList();
+            : new RecordingCandidate(SafeLabel(profile.Mount), () => profile.Mount)).ToList();
 
     public static IReadOnlyList<RecordingCandidate> FromMounts(IEnumerable<string> mounts) =>
-        mounts.Where(mount => !string.IsNullOrWhiteSpace(mount)).Select(mount => new RecordingCandidate(SafeLabel(mount), mount, () => mount)).ToList();
-
-    private static string? NullIfBlank(string? text) => string.IsNullOrWhiteSpace(text) ? null : text;
+        mounts.Where(mount => !string.IsNullOrWhiteSpace(mount)).Select(mount => new RecordingCandidate(SafeLabel(mount), () => mount)).ToList();
 
     // A name for messages: one line, bounded, never empty.
     private static string SafeLabel(string? name)
@@ -132,21 +132,27 @@ public static class RecordingCandidates
 
 /// <summary>
 /// One recording request: each distinct connected drive is probed and stored once. Drives are worked on
-/// independently, so a slow lookup, probe or write on one drive never delays another, and every drive
-/// reports its outcome as soon as it has one. Writes go through one gate, so the request never contends
-/// with itself for the database. The drive whose history is on screen writes first.
+/// independently, so a slow lookup, probe or write on one drive never delays the drive on screen, and every
+/// drive reports its outcome as soon as it has one. Writes go through one gate, so the request never
+/// contends with itself for the database.
+/// <para>
+/// The drive on screen writes first. Which drive that is, is decided only by verified mounts: a drive is
+/// "on screen" when the mount its lookup returned equals the current selection. Another drive may write
+/// once the on-screen drive has an outcome (whatever it is), or once every lookup has answered and none
+/// of them is the selected drive. The selection can change at any time; every waiting drive then looks again.
+/// </para>
 /// </summary>
 public sealed class FreeSpaceRecording
 {
     private sealed class Unit(RecordingCandidate candidate, int order)
     {
         public RecordingCandidate Candidate { get; } = candidate;
-        public int Order = order; // a duplicate profile listed earlier lends this drive its place in the report
-        public volatile string? Mount;
-        public DriveRecordOutcome? Outcome;
+        public int Order = order;     // a duplicate profile listed earlier lends this drive its place in the report
+        public string? Mount;         // the verified mount; null until resolved, and for a drive that was not found or is a duplicate
+        public bool Resolved;         // the lookup has answered, one way or the other
+        public bool Finished;         // the drive has its outcome
         public bool Duplicate;
-        public bool OnScreenAtStart;
-        public TaskCompletionSource Promoted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public DriveRecordOutcome? Outcome;
     }
 
     private readonly List<Unit> _units;
@@ -156,8 +162,8 @@ public sealed class FreeSpaceRecording
     private readonly Action<DriveRecordOutcome>? _onOutcome;
     private readonly Dictionary<string, Unit> _claimed = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _writeGate = new(1, 1);
-    private readonly TaskCompletionSource _priorityDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private int _priorityRemaining;
+    private readonly object _turns = new(); // guards the fields of every Unit, _claimed and _selected
+    private string? _selected;
 
     /// <param name="priorityMount">The drive whose history is on screen; its reading is stored before any other drive may write.</param>
     /// <param name="onOutcome">Called once per drive, from a worker thread, as soon as that drive has an outcome.</param>
@@ -169,21 +175,17 @@ public sealed class FreeSpaceRecording
         _clock = clock;
         _save = save;
         _onOutcome = onOutcome;
-        foreach (var unit in _units.Where(unit => Matches(unit.Candidate.MountHint, priorityMount)))
-        {
-            _priorityRemaining++;
-            unit.OnScreenAtStart = true;
-            unit.Promoted.TrySetResult();
-        }
-        if (_priorityRemaining == 0)
-            _priorityDone.TrySetResult();
+        _selected = priorityMount;
     }
 
-    /// <summary>Lets the drive now on screen write without waiting for the drive that was on screen at the start.</summary>
+    /// <summary>The selection changed: the drive now on screen goes first, wherever its lookup stands.</summary>
     public void Prioritize(string? mount)
     {
-        foreach (var unit in _units.Where(unit => Matches(unit.Mount ?? unit.Candidate.MountHint, mount)))
-            unit.Promoted.TrySetResult();
+        lock (_turns)
+        {
+            _selected = mount;
+            Monitor.PulseAll(_turns);
+        }
     }
 
     /// <summary>Works on every drive at once and completes when all of them have an outcome.</summary>
@@ -201,9 +203,11 @@ public sealed class FreeSpaceRecording
         return Result();
     }
 
-    private RecordingResult Result() =>
-        new(_units.Where(unit => !unit.Duplicate && unit.Outcome is not null).OrderBy(unit => unit.Order).Select(unit => unit.Outcome!).ToList());
-
+    private RecordingResult Result()
+    {
+        lock (_turns)
+            return new(_units.Where(unit => !unit.Duplicate && unit.Outcome is not null).OrderBy(unit => unit.Order).Select(unit => unit.Outcome!).ToList());
+    }
 
     // "c:" and "c:\" are the drive root "C:\": one spelling per drive, so one history per drive.
     private static string NormalizeRoot(string mount)
@@ -219,18 +223,35 @@ public sealed class FreeSpaceRecording
 
     private void Process(Unit unit, bool concurrent)
     {
+        DriveRecordOutcome? outcome = null;
         try
         {
-            unit.Outcome = Work(unit, concurrent);
-            if (unit.Outcome is { } outcome)
+            outcome = Work(unit, concurrent);
+            // Reported before any waiting drive may write, so the drive on screen is also shown first.
+            if (outcome is not null)
                 _onOutcome?.Invoke(outcome);
         }
         finally
         {
-            // Other drives may write once the on-screen drive has an outcome, whatever it is.
-            if (unit.OnScreenAtStart && Interlocked.Decrement(ref _priorityRemaining) == 0)
-                _priorityDone.TrySetResult();
+            // Whatever happened, this drive no longer holds anyone back.
+            lock (_turns)
+            {
+                unit.Outcome = outcome;
+                unit.Resolved = unit.Finished = true;
+                Monitor.PulseAll(_turns);
+            }
         }
+    }
+
+    // Call with _turns held. True when this drive may take the write gate now.
+    private bool MayWrite(Unit unit)
+    {
+        if (_selected is null || Matches(unit.Mount, _selected))
+            return true;
+        var onScreen = _units.FirstOrDefault(other => Matches(other.Mount, _selected));
+        return onScreen is not null
+            ? onScreen.Finished                          // the drive on screen has its outcome, whatever it is
+            : _units.All(other => other.Resolved);       // no lookup is left that could still turn out to be it
     }
 
     private DriveRecordOutcome? Work(Unit unit, bool concurrent)
@@ -246,7 +267,7 @@ public sealed class FreeSpaceRecording
         if (string.IsNullOrWhiteSpace(mount))
             return new(label, DriveRecordStatus.Unavailable, null, "not connected", Located: false);
         mount = NormalizeRoot(mount);
-        lock (_claimed)
+        lock (_turns)
         {
             if (_claimed.TryGetValue(mount.TrimEnd('\\'), out var owner))
             {
@@ -256,8 +277,11 @@ public sealed class FreeSpaceRecording
                 return null;
             }
             _claimed.Add(mount.TrimEnd('\\'), unit);
+            // From here on this drive is known by its verified mount, so priority is looked at again.
+            unit.Mount = mount;
+            unit.Resolved = true;
+            Monitor.PulseAll(_turns);
         }
-        unit.Mount = mount;
 
         VolumeProbe reading;
         try { reading = _probe(mount); }
@@ -270,7 +294,13 @@ public sealed class FreeSpaceRecording
         var measured = new VolumeMeasurement(mount, _clock(), reading.FreeBytes, reading.CapacityBytes, FreeSpaceRecorder.Source);
 
         if (concurrent)
-            Task.WhenAny(_priorityDone.Task, unit.Promoted.Task).GetAwaiter().GetResult();
+        {
+            lock (_turns)
+            {
+                while (!MayWrite(unit))
+                    Monitor.Wait(_turns);
+            }
+        }
         _writeGate.Wait();
         try
         {

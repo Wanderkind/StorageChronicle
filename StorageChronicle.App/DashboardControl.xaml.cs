@@ -47,6 +47,7 @@ public partial class DashboardControl : UserControl
     private int _feedbackSequence;
     private int _attempts;
     private int _readsStarted, _readsApplied, _readsIgnored, _readsFailed;
+    private long _driveSettingsLoads, _driveSettingsShown;
     private ComparablePair? _pair;
 
     private enum HistoryRead { Refresh, AfterRecord, Retry }
@@ -62,13 +63,15 @@ public partial class DashboardControl : UserControl
         public List<string> Shown { get; } = [];
         public FreeSpaceRecording? Work { get; set; }
         public RecordingStep? Step { get; set; }
+        public string? CoverageNote { get; set; }
         public long? SelectedShownMs { get; set; }
         public long? LastShownMs { get; set; }
         public bool Completed { get; set; }
     }
 
     /// <summary>The latest finished request. <see cref="Selected"/> is fixed so later re-rendering cannot reword it.</summary>
-    private sealed record FinishedRecording(int Attempt, RecordingResult? Result, string? Failure, string? Selected, long? DisplayMs);
+    /// <summary><see cref="CoverageNote"/> says which drives the request could not cover; it is part of the result, not a detail.</summary>
+    private sealed record FinishedRecording(int Attempt, RecordingResult? Result, string? Failure, string? Selected, long? DisplayMs, string? CoverageNote);
 
     public DashboardControl()
     {
@@ -120,9 +123,11 @@ public partial class DashboardControl : UserControl
         var drives = LoadPanel(async () =>
         {
             if (janitor is null) { DrivesList.ItemsSource = null; return; }
-            var profiles = await Task.Run(() => DashboardData.Drives(janitor), token);
+            long settingsLoad = ++_driveSettingsLoads;
+            var load = await Task.Run(() => DashboardData.Drives(janitor), token);
+            ShowDriveSettings(settingsLoad, load);
             var now = DateTime.UtcNow;
-            var cards = await Task.Run(() => profiles.Select(profile => DashboardData.LoadDrive(profile, janitor, now)).ToList(), token);
+            var cards = await Task.Run(() => load.Profiles.Select(profile => DashboardData.LoadDrive(profile, janitor, now)).ToList(), token);
             if (Current()) DrivesList.ItemsSource = cards;
         }, message =>
         {
@@ -191,6 +196,27 @@ public partial class DashboardControl : UserControl
         await Task.WhenAll(drives, history, growth, activity, storage);
         if (Current())
             DashboardStatusText.Text = $"Updated {DateTime.Now:t} from stored evidence. Nothing was scanned or cleaned.";
+    }
+
+    /// <summary>
+    /// Shows or clears the warning that enrolled drive settings could not be loaded. Only a settings load
+    /// changes it, and only a newer load than the one shown, so refreshing other panels, a failed panel or
+    /// an older load that finishes late can neither erase nor resurrect it.
+    /// </summary>
+    private void ShowDriveSettings(long loadId, DriveProfileLoad load)
+    {
+        if (loadId <= _driveSettingsShown)
+            return;
+        _driveSettingsShown = loadId;
+        string warning = load.Warning ?? "";
+        bool changed = warning != DriveSettingsWarningText.Text;
+        DriveSettingsWarningText.Text = warning;
+        DriveSettingsWarningText.Visibility = warning.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        // On the always-visible status line, because a collapsed warning is absent from the automation tree.
+        AutomationProperties.SetItemStatus(DashboardStatusText, FormattableString.Invariant(
+            $"settings={(load.Limited ? "failed" : "loaded")};load={loadId};drives={load.Profiles.Count}"));
+        if (changed && warning.Length > 0)
+            Announcer.Announce(DriveSettingsWarningText);
     }
 
     private static string Mib(long bytes) => (bytes / 1048576d).ToString("N1") + " MiB";
@@ -481,8 +507,15 @@ public partial class DashboardControl : UserControl
         try
         {
             var janitor = TryJanitor();
+            long settingsLoad = ++_driveSettingsLoads;
             var plan = await Task.Run(() => PlanRecording(store, janitor));
             active.Step = plan.Step;
+            if (plan.Settings is { } settings)
+            {
+                // The recording read the settings itself, so the warning shows what this recording could cover.
+                ShowDriveSettings(settingsLoad, settings);
+                active.CoverageNote = settings.RecordingNote;
+            }
             // Outcomes arrive from worker threads in the order they finish, ahead of the completion below.
             active.Work = new FreeSpaceRecording(plan.Candidates, plan.Probe, plan.Clock, plan.Save, SeriesChoice.SelectedItem as string,
                 outcome => Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() => DriveFinished(active, outcome))));
@@ -508,7 +541,7 @@ public partial class DashboardControl : UserControl
             _active = null;
             string? selected = SeriesChoice.SelectedItem as string;
             _last = new(active.Attempt, result, result is null ? failure ?? "the recording stopped unexpectedly" : null, selected,
-                active.SelectedShownMs ?? active.LastShownMs);
+                active.SelectedShownMs ?? active.LastShownMs, active.CoverageNote);
             HistoryStateChanged(recordingFinished: true);
             RecordButton.IsEnabled = true;
             // Disabling the focused button hands keyboard focus to an ancestor (the tab control). Give it
@@ -537,30 +570,44 @@ public partial class DashboardControl : UserControl
     }
 
     private sealed record RecordingPlan(IReadOnlyList<RecordingCandidate> Candidates, Func<string, VolumeProbe> Probe, Func<DateTimeOffset> Clock,
-        Func<VolumeMeasurement, VolumeMeasurement> Save, RecordingStep? Step);
+        Func<VolumeMeasurement, VolumeMeasurement> Save, RecordingStep? Step, DriveProfileLoad? Settings);
 
-    /// <summary>What to record and how. Each enrolled drive is looked up on its own later, so one lookup cannot stop the others.</summary>
+    /// <summary>
+    /// What to record and how. The enrolled drives come from the settings file through the same loader as
+    /// the drive cards, so a file that cannot be used is carried into the result instead of being hidden.
+    /// Each enrolled drive is looked up on its own later, so one lookup cannot stop the others.
+    /// </summary>
     private static RecordingPlan PlanRecording(SqliteSnapshotRepository store, JanitorEnvironment? janitor)
     {
-        if (DashboardFixture.Load(janitor) is { } fixture) // sandbox only: scripted drives, readings and clock
+        var fixture = DashboardFixture.Load(janitor); // sandbox only; null for the installed app
+        var step = fixture?.NextStep();
+        DriveProfileLoad? settings = null;
+        IReadOnlyList<RecordingCandidate> candidates;
+        if (fixture is { UsesDriveSettings: false })
+            candidates = fixture.Candidates();        // scripted drives; the settings file is not consulted
+        else if (janitor is null)
+            candidates = RecordingCandidates.FromMounts([DashboardData.SystemMount]);
+        else
         {
-            var step = fixture.NextStep();
-            return new(fixture.Candidates(), step.Probe, () => step.Utc, measurement =>
+            settings = DashboardData.Drives(janitor);
+            // In the sandbox only the volume query is scripted; loading and resolving are the installed app's own.
+            candidates = RecordingCandidates.FromProfiles(settings.Profiles, fixture is null ? VolumeIdentity.FindMount : fixture.Lookup(settings.Profiles));
+        }
+        if (step is not null) // sandbox only: scripted readings, clock and faults
+        {
+            return new(candidates, step.Probe, () => step.Utc, measurement =>
             {
                 step.BeforeWrite(measurement.VolumeRoot);
                 return step.WriteError(measurement.VolumeRoot) is { } error ? throw new IOException(error) : store.RecordVolumeMeasurement(measurement);
-            }, step);
+            }, step, settings);
         }
-        var candidates = janitor is null
-            ? RecordingCandidates.FromMounts([DashboardData.SystemMount])
-            : RecordingCandidates.FromProfiles(DashboardData.Drives(janitor), VolumeIdentity.FindMount);
         return new(candidates, mount =>
         {
             var drive = new DriveInfo(mount);
             return drive.IsReady
                 ? VolumeProbe.Measured(drive.AvailableFreeSpace, drive.TotalSize)
                 : VolumeProbe.NotMeasured("not connected"); // offline is not zero
-        }, () => DateTimeOffset.UtcNow, store.RecordVolumeMeasurement, null);
+        }, () => DateTimeOffset.UtcNow, store.RecordVolumeMeasurement, null, settings);
     }
 
     /// <summary>Shows the stored history again. It only reads, so it can never add a reading.</summary>
@@ -590,8 +637,9 @@ public partial class DashboardControl : UserControl
         else if (_last is { } last)
         {
             var unshown = _saves.Unshown;
+            // A recording that could not cover the enrolled drives says so in the same line as its count.
             string attemptText = last.Result is { } result
-                ? FreeSpaceRecorder.Describe(result, last.Selected)
+                ? FreeSpaceRecorder.Describe(result, last.Selected) + (last.CoverageNote is { } note ? " " + note : "")
                 : "Could not record free space: " + last.Failure + " The history shown is from before this attempt.";
             text = FreeSpaceRecorder.DescribeFeedback(last.Attempt, attemptText, unshown, _recovered);
             string outcome = last.Result is null ? "Failed"
@@ -600,7 +648,7 @@ public partial class DashboardControl : UserControl
             state = FormattableString.Invariant($"state={outcome};saved={last.Result?.SavedCount ?? 0};attempted={last.Result?.Attempted ?? 0};attempt={last.Attempt}") +
                 (outcome == "Displayed" && last.DisplayMs is { } ms ? FormattableString.Invariant($";displayMs={ms}") : "") +
                 (_recovered.Any(reading => reading.Attempt == last.Attempt) ? ";afterRetry=true" : "") +
-                $";unshown={Ids(unshown)};recovered={Ids(_recovered)}";
+                $";unshown={Ids(unshown)};recovered={Ids(_recovered)};coverage={(last.CoverageNote is null ? "full" : "limited")}";
         }
         else
             return; // nothing has been recorded in this window

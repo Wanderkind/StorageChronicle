@@ -8,6 +8,15 @@ measured and nothing outside the sandbox is written.
 #>
 . (Join-Path $PSScriptRoot 'SqliteFixture.ps1')
 
+# Diagnostics only: keyboard focus can be observed only while the app's window is the foreground window.
+if (-not ('StorageChronicleTests.HistoryNative' -as [type])) {
+    Add-Type -Namespace StorageChronicleTests -Name HistoryNative -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();'
+}
+function Test-HistoryForeground($App) {
+    $App.Process.Refresh()
+    return [StorageChronicleTests.HistoryNative]::GetForegroundWindow() -eq $App.Process.MainWindowHandle
+}
+
 $HistoryInvariant = [Globalization.CultureInfo]::InvariantCulture
 $HistoryGiB = 1073741824L
 $HistoryDot = [string][char]0x00B7 # the app's separator; this file stays ASCII for Windows PowerShell 5.1
@@ -260,9 +269,11 @@ function Invoke-RecordSameDriveUpdatesHistoryWithoutRestart {
         $record.SetFocus()
         Start-Sleep -Milliseconds 800 # let the expander and focus scrolling settle before measuring
         $buttonTop = $record.Current.BoundingRectangle.Top
+        $focusBefore = "focus=$($record.Current.HasKeyboardFocus) foreground=$(Test-HistoryForeground $app)" # reported if the focus check fails
 
         # 1. One click, then only observe. 26 -> 27 in the same window.
         $first = Invoke-HistoryRecord $window
+        $foregroundAfter = Test-HistoryForeground $app
         # Measure before reading table cells: asking UI Automation for a cell scrolls that row into view.
         $kept = [pscustomobject]@{ Focus = $record.Current.HasKeyboardFocus; Enabled = $record.Current.IsEnabled; Top = $record.Current.BoundingRectangle.Top
             Expanded = (FindId $window 'ReadingsExpander').GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Current.ExpandCollapseState }
@@ -272,7 +283,7 @@ function Invoke-RecordSameDriveUpdatesHistoryWithoutRestart {
         Check 'Record 27: the last marker moved to the new value' ($chart27['latestY'] -ne $before['latestY'] -and $chart27['latest'] -ne $before['latest']) "before=$($before['latestX']),$($before['latestY']) after=$($chart27['latestX']),$($chart27['latestY'])"
         Check 'Record 27: one row was stored per saved drive' ((Get-HistoryRows $database $d) -eq 5)
         Check 'Record 27: keyboard focus, the expander and the scroll position are kept' ($kept.Focus -and $kept.Enabled -and $kept.Expanded -eq 'Expanded' -and
-            [Math]::Abs($kept.Top - $buttonTop) -le 2) "focus=$($kept.Focus) expanded=$($kept.Expanded) top=$($kept.Top) was=$buttonTop"
+            [Math]::Abs($kept.Top - $buttonTop) -le 2) "focus=$($kept.Focus) expanded=$($kept.Expanded) top=$($kept.Top) was=$buttonTop | before the click: $focusBefore | app window in the foreground afterwards: $foregroundAfter"
         Write-Host ("Record-to-display latency: {0} ms in the app; chart change observed {1} ms after the click. Rendered marker: {2} at ({3}, {4})." -f
             $first.Status['displayMs'], $first.ObservedMs, $chart27['latest'], $chart27['latestX'], $chart27['latestY'])
 

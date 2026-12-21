@@ -121,6 +121,76 @@ public sealed record DriveProfileSet(int Version, string? MigratedFrom, DrivePro
     }
 }
 
+/// <summary>
+/// The drives the dashboard shows and records, and whether they are the whole picture.
+/// <see cref="Failure"/> is set when the drive settings file exists but could not be used. The
+/// profiles are then only the built-in defaults: nothing from the rejected file is trusted, so no
+/// enrolled drive, no stored drive letter and no count of enrolled drives is taken from it.
+/// </summary>
+public sealed record DriveProfileLoad(IReadOnlyList<DriveProfile> Profiles, string? Failure)
+{
+    /// <summary>True when enrolled drives are missing from <see cref="Profiles"/> because their settings could not be loaded.</summary>
+    public bool Limited => Failure is not null;
+
+    /// <summary>The drives that are covered, for example "C: and D:".</summary>
+    public string Scope
+    {
+        get
+        {
+            var names = Profiles.Select(profile => profile.Mount.TrimEnd('\\').ToUpperInvariant()).Distinct().ToList();
+            return names.Count switch
+            {
+                0 => "no drive",
+                1 => names[0],
+                _ => string.Join(", ", names.Take(names.Count - 1)) + " and " + names[^1],
+            };
+        }
+    }
+
+    /// <summary>What to tell the user for as long as the settings cannot be loaded; null when they loaded.</summary>
+    public string? Warning => Failure is null ? null
+        : $"Enrolled drive settings could not be loaded: {Sentence(Failure)} Only {Scope} can be shown and recorded until {DriveProfileSet.FileName} can be read again. The settings file has not been changed.";
+
+    /// <summary>What a recording made under this load must say about its coverage; null when coverage is complete.</summary>
+    public string? RecordingNote => Failure is null ? null
+        : $"Enrolled drives were not recorded: their settings could not be loaded. This recording covered only {Scope}.";
+
+    private static string Sentence(string text)
+    {
+        text = new string(text.Where(ch => !char.IsControl(ch)).ToArray()).Trim();
+        if (text.Length > 300) text = text[..300] + "…";
+        return text.Length == 0 ? "the file is not usable." : ".!?。…".Contains(text[^1]) ? text : text + ".";
+    }
+}
+
+public static class DriveProfileSource
+{
+    /// <summary>
+    /// Loads the enrolled drives for display and recording. A missing settings file is the normal state
+    /// before any drive is enrolled and gives the defaults with no failure. A file that exists but is
+    /// invalid, corrupt or unreadable gives the same defaults together with the reason, so the caller can
+    /// say that enrolled drives are not covered. Validation is exactly <see cref="DriveProfileSet.Load"/>;
+    /// nothing is repaired, rewritten or deleted here.
+    /// </summary>
+    public static DriveProfileLoad Load(string configurationDirectory, string systemMount, bool dataDrivePresent)
+    {
+        string? failure = null;
+        try
+        {
+            if (DriveProfileSet.Load(configurationDirectory) is { } set)
+                return new(set.Profiles, null);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            failure = ex.Message;
+        }
+        var defaults = new List<DriveProfile> { new("System", DriveRole.System, null, systemMount.TrimEnd('\\'), systemMount, DateTimeOffset.MinValue) };
+        if (dataDrivePresent)
+            defaults.Add(new("Data", DriveRole.Data, null, "D:", @"D:\", DateTimeOffset.MinValue));
+        return new(defaults, failure);
+    }
+}
+
 /// <summary>A mounted volume seen during discovery, with whether DiskJanitor can manage it.</summary>
 public sealed record VolumeCandidate(string Mount, string? VolumeId, string Label, string Type, string FileSystem,
     long? TotalBytes, long? FreeBytes, bool Supported, string Reason);

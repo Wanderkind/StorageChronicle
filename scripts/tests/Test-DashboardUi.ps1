@@ -421,10 +421,13 @@ try {
     Invoke-RecordFirstReadingOnOneDrive
     # T03 review findings R1-R4. Each case has its own sandbox; a case that throws is reported and the rest still run.
     . (Join-Path $PSScriptRoot 'DashboardHistoryReviewCases.ps1')
+    . (Join-Path $PSScriptRoot 'DashboardHistoryDriveCases.ps1')
     foreach ($case in @(
             { Invoke-StaleReadCannotResolvePendingSave 'success' }, { Invoke-StaleReadCannotResolvePendingSave 'error' },
             { Invoke-SelectedDriveShownBeforeSlowDrive }, { Invoke-RetryDisplayKeepsAttemptIdentity },
-            { Invoke-UnavailableEnrolledDrivesAreNamed }, { Invoke-StaleSlowAndFailedReloadTogether })) {
+            { Invoke-UnavailableEnrolledDrivesAreNamed }, { Invoke-StaleSlowAndFailedReloadTogether },
+            # T03 review findings R5-R6.
+            { Invoke-ReassignedDriveLettersKeepPriority }, { Invoke-DriveSettingsFailuresAreVisible })) {
         try { & $case }
         catch {
             $failures++

@@ -33,20 +33,13 @@ internal static class DashboardData
     public static string SystemMount =>
         Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows)) ?? @"C:\";
 
-    /// <summary>Enrolled drives from drives.json, or the system drive and D: when profiles do not exist yet.</summary>
-    public static IReadOnlyList<DriveProfile> Drives(JanitorEnvironment janitor)
-    {
-        try
-        {
-            if (DriveProfileSet.Load(janitor.ConfigurationDirectory) is { } set)
-                return set.Profiles;
-        }
-        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException) { }
-        var drives = new List<DriveProfile> { new("System", DriveRole.System, null, SystemMount.TrimEnd('\\'), SystemMount, DateTimeOffset.MinValue) };
-        if (Directory.Exists(@"D:\"))
-            drives.Add(new("Data", DriveRole.Data, null, "D:", @"D:\", DateTimeOffset.MinValue));
-        return drives;
-    }
+    /// <summary>
+    /// Enrolled drives from drives.json, or the system drive and D: when no profiles exist yet. When the
+    /// file exists but cannot be used, the result carries the reason and only those defaults, so the
+    /// caller can say that enrolled drives are not covered. It is never reported as a normal load.
+    /// </summary>
+    public static DriveProfileLoad Drives(JanitorEnvironment janitor) =>
+        DriveProfileSource.Load(janitor.ConfigurationDirectory, SystemMount, Directory.Exists(@"D:\"));
 
     public static DriveCard LoadDrive(DriveProfile profile, JanitorEnvironment janitor, DateTime nowUtc)
     {

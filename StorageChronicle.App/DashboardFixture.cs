@@ -13,7 +13,13 @@ namespace StorageChronicle.App;
 /// <para>
 /// Drives are given as plain mounts, or as "drives" entries that become enrolled profiles and go
 /// through the same profile-to-mount resolution as the installed app, with a scripted lookup that
-/// can find the drive, miss it or fail.
+/// can find the drive, miss it or fail. With "useDriveSettings" the drives are not scripted at all:
+/// they come from the sandbox's own config\drives.json through the installed app's loader, and only
+/// the volume query is scripted, by display name, in "lookups".
+/// </para>
+/// <para>
+/// Every scripted lookup, probe and write is appended to dashboard-fixture.log in the sandbox root,
+/// so a test can show that a drive was never touched.
 /// </para>
 /// <para>
 /// Gates make ordering observable instead of timed. While dashboard-gates\NAME.hold exists, the
@@ -29,17 +35,52 @@ internal sealed class DashboardFixture
     private sealed record Reading(long? Free, long? Capacity, string? Unavailable, string? WriteError, string? ReloadError);
     private sealed record Step(DateTimeOffset Utc, int WriteDelayMs, string? ReloadError, Dictionary<string, Reading> Drives);
     private sealed record Drive(string? Mount, string? Name, string? Lookup, int LookupError);
-    private sealed record Document(string[]? Mounts, Drive[]? Drives, int RefreshReadDelayMs, Step[]? Steps);
+    private sealed record Document(string[]? Mounts, Drive[]? Drives, int RefreshReadDelayMs, Step[]? Steps, bool UseDriveSettings,
+        Dictionary<string, string>? Lookups);
+    private static readonly object LogLock = new();
 
     private static readonly JsonSerializerOptions Options = new() { PropertyNameCaseInsensitive = true };
     private static readonly TimeSpan GateLimit = TimeSpan.FromMinutes(3);
     private readonly Document _document;
     private readonly string _gates;
+    private readonly string _log;
 
     private DashboardFixture(Document document, string root)
     {
         _document = document;
         _gates = Path.Combine(root, "dashboard-gates");
+        _log = Path.Combine(root, "dashboard-fixture.log");
+    }
+
+    /// <summary>True when the drives come from the sandbox's drives.json through the installed app's loader.</summary>
+    public bool UsesDriveSettings => _document.UseDriveSettings;
+
+    private void Log(string line)
+    {
+        lock (LogLock)
+            File.AppendAllText(_log, line + Environment.NewLine);
+    }
+
+    /// <summary>
+    /// The scripted volume query for profiles that were loaded from the settings file: "missing" or no
+    /// entry means not connected, "error" fails the lookup, anything else is the mount it is found at.
+    /// </summary>
+    public Func<string, string?> Lookup(IReadOnlyList<DriveProfile> profiles)
+    {
+        var names = profiles.Where(profile => profile.VolumeId is not null).ToDictionary(profile => profile.VolumeId!, profile => profile.DisplayName, StringComparer.Ordinal);
+        var lookups = new Dictionary<string, string>(_document.Lookups ?? [], StringComparer.Ordinal);
+        return volumeId =>
+        {
+            string name = names.GetValueOrDefault(volumeId, "");
+            Log("lookup " + name);
+            string answer = lookups.GetValueOrDefault(name, "missing");
+            return answer switch
+            {
+                "missing" => null,
+                "error" => throw new Win32Exception(5),
+                _ => answer,
+            };
+        };
     }
 
     public static DashboardFixture? Load(JanitorEnvironment? janitor)
@@ -109,6 +150,7 @@ internal sealed class DashboardFixture
         return RecordingCandidates.FromProfiles(profiles, id =>
         {
             var drive = lookups[id];
+            Log("lookup " + drive.Name);
             Gate("resolve-" + Letter(drive.Mount));
             if (drive.LookupError != 0)
                 throw new Win32Exception(drive.LookupError);
@@ -127,6 +169,7 @@ internal sealed class DashboardFixture
         return new(step.Utc, Math.Max(0, step.WriteDelayMs),
             mount =>
             {
+                Log("probe " + mount);
                 Gate("probe-" + Letter(mount));
                 return !drives.TryGetValue(mount, out var reading) ? VolumeProbe.NotMeasured("not in the fixture step")
                     : reading.Unavailable is { } reason ? VolumeProbe.NotMeasured(reason)
@@ -134,7 +177,7 @@ internal sealed class DashboardFixture
             },
             mount => drives.TryGetValue(mount, out var reading) ? reading.WriteError : null,
             mount => (drives.TryGetValue(mount, out var reading) ? reading.ReloadError : null) ?? step.ReloadError,
-            mount => Gate("write-" + Letter(mount)));
+            mount => { Log("write " + mount); Gate("write-" + Letter(mount)); });
     }
 }
 
