@@ -43,7 +43,7 @@ git diff --cached --check
 |---|---|---|---:|---|---|---|---|
 | [T01](#t01) | Retention authorization | P0 | 20–30 | — | Done | `7fb0cf7` | Passed |
 | [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Done | `86a0428` | Passed |
-| [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Done | `6ef1426` | Pending |
+| [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Partial | `6ef1426` | Changes requested |
 | [T04](#t04) | Readable chart and overlapping points | P1 | 60 | T03 | Ready | — | Pending |
 | [T05](#t05) | Range and navigation controls | P1 | 60 | T04 | Ready | — | Pending |
 | [T06](#t06) | Dedicated History workspace | P1 | 60 | T05 | Ready | — | Pending |
@@ -257,9 +257,26 @@ Use `scripts/tests/Test-JanitorScheduling.ps1` and `StorageChronicle.Tests/Sched
 - **Boundary** — No chart redesign, schema migration or automatic recording.
 - **Accept when** — Without restarting, resizing or switching tabs, see 26 → 27 → 28 readings and correct marker IDs. Test equal values, partial saves, stale reads and a display retry that inserts nothing.
 
-#### T03 follow-up — Independent review of `7bb8d69`
+#### T03 follow-up — Independent review of `6ef1426`
 
-**Resolved in `6ef1426`; fresh independent review pending.** Both findings are fixed with state and WPF regressions. Evidence is in [the verification record](docs/VERIFICATION_free-space-history.md) under “T03 follow-up 2 — review findings R5–R6” and in [the handoff entry](#t03-r5-r6-handoff). Two notes on the checklist below: the new WPF cases live in `scripts/tests/DashboardHistoryDriveCases.ps1`, and one existing focus check failed in one of six full Dashboard UI runs without recurring; it is described in both records. The text below is the review as issued.
+**Resume T03 with R7 and R8.** R6 and the original swapped-letter reproduction pass. R8 leaves the latest-selection requirement of R5 open when writers are already queued. See [the review evidence](#t03-r7-r8-review). Preserve the R1–R6 regressions and stop before T04.
+
+**R7 · Medium · Required Release build fails on a fresh compilation**
+
+- [ ] On .NET SDK 10.0.403, restore and run `dotnet build StorageChronicle.slnx -c Release --no-restore -warnaserror --no-incremental`. Expect exit 0 and zero warnings. At `6ef1426` this exits 1 with CS8714 in `StorageChronicle.Tests/DashboardTests.cs:943`, function `Snapshot(string folder)`. An incremental build can reuse outputs and hide the error.
+- [ ] Make the filename key selector return a non-null string for each enumerated file. Passing `Path.GetFileName` directly infers a nullable dictionary key. The trailing null suppression on the dictionary does not satisfy the key constraint. Preserve the case-insensitive comparer, byte comparison and full inventory. Keep compiler checks enabled.
+- [ ] Verify the fresh warnings-as-errors build before running focused and full tests. Record SDK, actual command and exit code. Do not rely on a build that skipped compilation.
+
+**R8 · Medium · A queued writer can delay the newly selected drive**
+
+- [ ] Seed one reading each on E:, F:, G: and Z: in the WPF sandbox. Select E:. Hold `write-F`, `probe-G`, `write-G`, `probe-Z` and `write-Z`. Record once. Wait for E:'s new marker, F: inside its write and both held probes. Release `probe-G` so G: queues behind F:. Select Z:, release `probe-Z` and let Z: queue while F: is still held. Release `write-F`. Observe which write gate is reached first. In three review runs G: entered first. Even with `write-Z` released, Z: kept its old row count and marker until G: was released.
+- [ ] Inspect `FreeSpaceRecording.Work`, `MayWrite` and `Prioritize` in `StorageChronicle.Core/FreeSpaceHistory.cs:182,247,296–313`. Eligibility is checked before `_writeGate.Wait()`. A selection change wakes monitor waiters but cannot revoke an earlier decision for a worker already queued on the semaphore. Honor the latest verified selection when granting the next write. Let an in-flight write finish. Avoid holding the writer slot while waiting for another drive's turn.
+- [ ] Add a deterministic state regression that observes admission to the queue and a WPF regression with bounded gates. After F: finishes, Z: must write and display its exact stored ID, count, latest label and table row while G: remains held. Release all holds in cleanup. Verify one new row per distinct successful drive, no starvation or duplicate inserts, a single final announcement and Record re-enabled. Repeat after a selection change to an absent or failing drive.
+- [ ] Rerun focused and full .NET tests and the isolated Windows UI suites sequentially. Preserve the original 26 → 27 → 28 case, recovery, focus and configuration checks. Update verification evidence and this tracker with the implementation SHA, counts, skips, failures and exit codes. Request a fresh independent review before T04.
+
+#### Earlier T03 follow-up — Independent review of `7bb8d69`
+
+**Reviewed at `62ca85f`.** The original R5–R6 scenarios passed. See R7–R8 above for outstanding work. The original checklist below records the previous assignment. The [verification record](docs/VERIFICATION_free-space-history.md) and [implementation handoff](#t03-r5-r6-handoff) describe the WPF cases in `scripts/tests/DashboardHistoryDriveCases.ps1` and the earlier intermittent focus failure.
 
 **Resume T03 with R5, then R6.** The original R1–R4 scenarios passed. R5 extends R2 to reassigned drive letters. R6 covers a configuration failure before the R4 resolver runs. Preserve the passing cases. See [the latest independent review](#t03-r5-r6-review) for evidence. T04 waits for a fresh review of both fixes.
 
@@ -841,6 +858,18 @@ Independent review: Pending
   - Unreadable settings were reproduced with a file lock and with a folder in place of the file, not with access-control failures.
   - Only 100% scaling; no high contrast or real screen reader.
 - **Next step** — Obtain a fresh independent review of `6ef1426`. The next eligible assignment is [T04](#t04).
+
+<a id="t03-r7-r8-review"></a>
+
+#### 2026-12-21 · T03 follow-up 2 independent review · Codex
+
+- **Partial / Changes requested** — Reviewed local `main` at `62ca85f`, implementation `6ef1426` against `646c792`. This supersedes the preceding Pending review and T04 handoff. Only this tracker changed. Resume [T03](#t03) with R7 and R8.
+- **Build** — SDK 10.0.403. Restore exited 0. The requested Release build with `--no-restore -warnaserror` and a second run adding `--no-incremental` each exited 1 with CS8714 at `DashboardTests.cs:943`. A fresh diagnostic build without `-warnaserror` exited 0 with that one warning and supplied the binaries for all runs. A later incremental strict build exited 0 with no diagnostics. The claimed clean build did not reproduce on fresh compilation.
+- **Tests** — Each `dotnet test` run discovered one test assembly. Dashboard 50/50, full solution 383/383, zero failures or skips. Windows PowerShell 5.1 UI harnesses ran sequentially. Dashboard 448/448, layout 42/42 at 100%, Snapshot Manager 74/74, enrolled-drive 8/8. All matched claimed counts, no failures or reported skips, exit 0 each. Working tree, cached and implementation-range whitespace checks exited 0. Compared with `646c792`, .NET tests were additive, the previous focus assertion gained diagnostics and the existing UI cases remained enabled. Both `Invoke-ReassignedDriveLettersKeepPriority` and `Invoke-DriveSettingsFailuresAreVisible` ran.
+- **R5 and R8** — The supplied swapped-letter case displayed E: marker `m:5` while F: was held. In my own two-drive fixture E: showed two rows and marker `m:3`, equal to SQLite, while F: had one row. Eight requests covered empty selection, swapped mounts, four distinct drives plus a case-insensitive duplicate, eight selection changes, a throwing lookup, no matching mount, a failed write and an unavailable probe. Each finished with one announcement, one row per success and Record enabled. In the separate four-drive queued-writer test, G: won ahead of newly selected Z: in 3/3 runs. Z: stayed at `m:2`, `m:8` and `m:12` respectively until G: finished, then advanced to `m:8`, `m:12` and `m:16`. Four unique rows and one announcement per request. No data loss observed.
+- **R6 passed** — My WPF fixture used the real loader with temporary settings, backup and SQLite. Absent settings gave defaults without a warning. Valid and restored settings recorded 3/3. Missing identity, malformed JSON, wrong version, wrong role, duplicate key, invalid mount and exclusive lock each reported limited C: and D: scope, 2/2 actual attempts, no rejected USB lookup, probe or row, and byte-identical files. The warning survived panel refresh, manual refresh, tab navigation and unlocking. A successful reload cleared it. Migration and Add Drive surface errors. The engine rejects unusable Extra profiles. No other silent fallback found in those paths.
+- **Earlier guarantees and focus** — Observed 26 → 27 → 28 with `m:26` → `m:31` → `m:33`, accessible rows, stale success/error rejection, read-only retry, correct attempt recovery, slow-drive priority in both directions and repeat-activation protection. Three additional isolated same-window runs passed 300/300 checks. Each recorded foreground and focus true before and after, expanded table and unchanged button top at 432 px. Minimizing my sandbox window made focus false and restoring it made focus true with no new row. The earlier failure is consistent with foreground loss, though its cause remains unproven. Focus alone did not warrant reopening T03.
+- **Non-blocking observations and limits** — If no verified drive matches the selection, waiting for the last outstanding lookup is reasonable because it could still match. Selecting a resolved drive released its write immediately. A genuinely hung OS call can still keep Record disabled. The read-only system-drive and D: fallback clearly names its scope. A local error may include the settings path, so redact it in shared diagnostics. Synthetic volume lookups and file locks only. No physical remount, permanent device hang, ACL changes, other scaling, high contrast or real screen reader tested.
 
 [repair]: docs/superpowers/plans/2026-12-12-storagechronicle-v0.2.2-repairs.md
 [chart]: docs/superpowers/plans/2026-12-15-free-space-history.md
