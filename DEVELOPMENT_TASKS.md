@@ -43,7 +43,7 @@ git diff --cached --check
 |---|---|---|---:|---|---|---|---|
 | [T01](#t01) | Retention authorization | P0 | 20–30 | — | Done | `7fb0cf7` | Passed |
 | [T02](#t02) | Retry and sign-in safety | P0 | 60 | — | Done | `86a0428` | Passed |
-| [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Done | `1703e15` | Pending |
+| [T03](#t03) | Immediate history refresh | P0 | 45–60 | — | Done | `1703e15` | Passed |
 | [T04](#t04) | Readable chart and overlapping points | P1 | 60 | T03 | Ready | — | Pending |
 | [T05](#t05) | Range and navigation controls | P1 | 60 | T04 | Ready | — | Pending |
 | [T06](#t06) | Dedicated History workspace | P1 | 60 | T05 | Ready | — | Pending |
@@ -257,11 +257,23 @@ Use `scripts/tests/Test-JanitorScheduling.ps1` and `StorageChronicle.Tests/Sched
 - **Boundary** — No chart redesign, schema migration or automatic recording.
 - **Accept when** — Without restarting, resizing or switching tabs, see 26 → 27 → 28 readings and correct marker IDs. Test equal values, partial saves, stale reads and a display retry that inserts nothing.
 
-#### T03 follow-up — Independent review of `6ef1426`
+#### T03 non-blocking follow-ups — Independent review of `1703e15`
 
-**Resolved in `1703e15`; fresh independent review pending.** Both findings are fixed with state and WPF regressions, and every required check passed, including the fresh `--no-incremental` build. Evidence is in [the verification record](docs/VERIFICATION_free-space-history.md) under “T03 follow-up 3 — review findings R7–R8” and in [the handoff entry](#t03-r7-r8-handoff). The R8 WPF case is `Invoke-QueuedWritersFollowLatestSelection` in `scripts/tests/DashboardHistoryDriveCases.ps1`. The text below is the review as issued.
+**Done / Passed on `1d5870a`.** R1–R8 passed [independent review](#t03-final-review). The next assignment is [T04](#t04). Address R9 and R10 separately before the T15 integration gate. Neither blocks T04.
 
-**Resume T03 with R7 and R8.** R6 and the original swapped-letter reproduction pass. R8 leaves the latest-selection requirement of R5 open when writers are already queued. See [the review evidence](#t03-r7-r8-review). Preserve the R1–R6 regressions and stop before T04.
+**R9 · Low — Keep diagnostic failures from stalling a recording**
+
+- [ ] In `StorageChronicle.Core/FreeSpaceHistory.cs`, isolate failures from the optional `FreeSpaceRecording.Trace` callback. In the sandbox, `DashboardFixture.Log` can throw during a file append. A failure at `ready` can leave a finished drive marked as waiting. A failure at `writing` can leave the write turn occupied. A failure at `written` can hide a successful save. Always release waiting and writer state and wake other drives. Preserve actual save errors and expose diagnostic failures separately.
+- [ ] Add bounded regressions with E: selected and F: already waiting. Inject an `IOException` on E: at each stage in separate runs. Verify completion, one outcome and one committed row per successful drive, no overlapping writes, and no loss of the R8 ordering guarantees. The installed app leaves the hook unset.
+
+**R10 · Low — Make window startup and drive selection failures diagnosable**
+
+- [ ] In `scripts/tests/Test-DashboardUi.ps1`, wait for a valid sandbox window and Dashboard controls with a bounded timeout. Handle transient windows and early process exit. Never pass a zero handle to UI Automation. Report the scenario, elapsed time, handle and process state on failure.
+- [ ] In `scripts/tests/DashboardHistoryCases.ps1`, make `Select-HistoryDrive` fail the affected case if the requested drive is still unconfirmed at the deadline. Capture requested and actual selections, chart drive, foreground and focus state. Release gates and close the sandbox even on failure. Exercise missed selection and startup failures, then repeat R2 and R8 and run the full Dashboard suite. Keep existing assertions. The cause of the intermittent selection changes remains unconfirmed.
+
+#### Completed T03 follow-up — Independent review of `6ef1426`
+
+**Resolved in `1703e15` and verified on `1d5870a`.** See the [original review](#t03-r7-r8-review), [implementation handoff](#t03-r7-r8-handoff) and [verification record](docs/VERIFICATION_free-space-history.md). Preserve the R1–R8 regressions, including `Invoke-QueuedWritersFollowLatestSelection` in `scripts/tests/DashboardHistoryDriveCases.ps1`.
 
 **R7 · Medium · Required Release build fails on a fresh compilation**
 
@@ -893,6 +905,16 @@ Independent review: Pending
   - The trace hook runs under the recording's lock; only the sandbox sets it.
   - Only 100% scaling; no high contrast or real screen reader.
 - **Next step** — Obtain a fresh independent review of `1703e15`. The next eligible assignment is [T04](#t04).
+
+<a id="t03-final-review"></a>
+
+#### 2026-12-24 · T03 follow-up 3 independent review · Codex
+
+- **Done / Passed** — Reviewed `main` at `1d5870a`, implementation `1703e15` against `5a4fc0c`. R1–R8 passed. This supersedes the preceding Pending review. Only the tracker changed during sign-off.
+- **R7 and regression checks** — SDK 10.0.403. Restore and fresh Release build with `--no-restore -warnaserror --no-incremental` exited 0 with zero warnings and errors. Dashboard tests passed 60/60 within the full 393/393 .NET suite, no skips. Layout passed 42/42, Snapshot Manager 74/74 and enrolled drives 8/8. Git whitespace checks passed.
+- **Same-window refresh and R8** — Verified 26 → 27 → 28 readings, including identical values in the same second, markers `m:31` and `m:33`, and retained focus. In three independent WPF recordings, G: was waiting behind F: when Z: became the final selection. Z: displayed its committed SQLite row (`m:8`, `m:12`, `m:16` respectively) before G: was released, including after extra selection changes. Each request saved four rows without duplicates, announced completion once and re-enabled Record.
+- **R9 and R10 evidence** — Injecting a trace exception at `ready` or `writing` left the two-drive request unfinished after five seconds. At `written` the request faulted despite both saves. The first Dashboard run reported 428 passes and 12 failures (exit 12), including a zero window handle and R2 showing D: after requesting C:. The unchanged sequential rerun passed 481/481 (exit 0), giving 998 distinct passing checks across the suites. The earlier Z: to Q: jump did not recur in the independent probe. No external cause was established.
+- **Limits and next step** — Used synthetic drives, isolated settings and temporary SQLite databases. Physical device failures, other scaling settings, high contrast and a real screen reader remain unverified. Track R9 and R10 before T15. Proceed to [T04](#t04).
 
 [repair]: docs/superpowers/plans/2026-12-12-storagechronicle-v0.2.2-repairs.md
 [chart]: docs/superpowers/plans/2026-12-15-free-space-history.md
